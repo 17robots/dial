@@ -24,5 +24,10 @@ release:
 fmt:
     {{dyn}} fmt .
 
+site:
+    mkdir -p build
+    {{dyn}} build site --release --output build/dial-site
+    ./build/dial-site . build/site
+
 verify: vet test release
     ./scripts/smoke.sh ./build/dial

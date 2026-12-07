@@ -1,0 +1,9 @@
+// Pages in reading order for the Dial documentation site.
+Guide
+  docs/getting-started.md  Getting started
+  docs/secrets-and-sops.md  KV secrets, dial run & SOPS
+  docs/kms-and-pki.md  Transit KMS & Internal PKI CA
+  docs/personal-vault.md  Personal Passwords & 2FA TOTP
+Reference
+  docs/cli.md  CLI & API reference
+  SECURITY.md  Security & cryptography
