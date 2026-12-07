@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Dial — Secrets, KMS, PKI &amp; Password Vault</title>
+<style>
+  :root {
+    --bg: #0b0f17; --panel: #121826; --panel2: #182032; --border: #263147;
+    --text: #e6edf7; --muted: #8fa0bc; --accent: #58a6ff; --green: #3fb950;
+    --red: #f85149; --amber: #d29922; --purple: #a371f7; --term: #070a10;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; background: var(--panel); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 99px; font-weight: 600; background: #1e2d4a; color: var(--accent); border: 1px solid #2b4470; display: inline-block; }
+  .badge.ok { background: #132c1d; color: var(--green); border-color: #215736; }
+  .badge.err { background: #361618; color: var(--red); border-color: #6b2429; }
+  .badge.warn { background: #33270d; color: var(--amber); border-color: #644b15; }
+  nav { display: flex; gap: 6px; padding: 10px 24px; background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  nav button { background: transparent; color: var(--muted); border: 1px solid transparent; padding: 7px 14px; border-radius: 7px; cursor: pointer; font-weight: 600; font-size: 13px; }
+  nav button.active { background: var(--panel2); color: var(--text); border-color: var(--border); }
+  nav button:hover { color: var(--text); }
+  main { max-width: 1360px; margin: 22px auto; padding: 0 24px 60px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; }
+  .card h3 { margin: 0 0 10px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 18px; }
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
+  .stat { font-size: 26px; font-weight: 700; }
+  .sub { font-size: 12px; color: var(--muted); }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; margin-bottom: 18px; }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 13px; }
+  th { background: var(--panel2); color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  tr:last-child td { border-bottom: none; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  input, select, textarea { background: var(--bg); color: var(--text); border: 1px solid var(--border); padding: 8px 11px; border-radius: 7px; font-size: 13px; }
+  textarea { width: 100%; min-height: 90px; font-family: var(--mono); font-size: 12px; }
+  .btn { background: var(--panel2); color: var(--text); border: 1px solid var(--border); padding: 6px 11px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600; }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
+  .btn.primary:hover { background: #388bfd; color: #fff; }
+  .btn.success { background: #1c6b35; border-color: #2ea043; color: #fff; }
+  .btn.danger { border-color: #6b2429; color: var(--red); }
+  .btn.danger:hover { background: #361618; }
+  .hidden { display: none !important; }
+  .totp-pill { display: inline-flex; align-items: center; gap: 8px; background: #10243d; border: 1px solid #264d7d; padding: 4px 10px; border-radius: 8px; font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--accent); cursor: pointer; }
+  .totp-sec { font-size: 11px; color: var(--muted); font-weight: 600; }
+  .box { max-width: 480px; margin: 70px auto; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 26px; }
+  .toast { position: fixed; bottom: 20px; right: 20px; background: var(--panel2); border: 1px solid var(--border); padding: 11px 16px; border-radius: 8px; font-size: 13px; box-shadow: 0 8px 30px rgba(0,0,0,0.45); z-index: 99; max-width: 520px; }
+  pre { background: var(--term); border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow: auto; font-family: var(--mono); font-size: 12px; max-height: 260px; white-space: pre-wrap; word-break: break-all; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>DIAL</span>
+    <span class="badge">Secrets · KMS · PKI · Vault v0.1</span>
+    <span id="hdr-seal" class="badge warn">checking…</span>
+  </div>
+  <div class="row">
+    <button id="btn-seal" class="btn danger hidden" onclick="sealVault()">Seal Vault</button>
+    <button id="btn-refresh" class="btn hidden" onclick="refreshAll()">Refresh</button>
+    <button id="btn-logout" class="btn hidden" onclick="logout()">Sign out</button>
+  </div>
+</header>
+
+<div id="view-unseal" class="box hidden">
+  <h2 style="margin:0 0 8px;">Unseal Dial Vault</h2>
+  <p id="unseal-msg" class="sub" style="margin:0 0 16px;line-height:1.5;">Vault is sealed. Provide Shamir key shares to reconstruct the master key in memory.</p>
+  <div id="unseal-form" class="row" style="flex-direction:column;align-items:stretch;gap:10px;">
+    <input id="inp-share" type="password" placeholder="dial-share-v1:1:..." onkeydown="if(event.key==='Enter')submitShare()" />
+    <button class="btn primary" onclick="submitShare()">Submit Shamir Share</button>
+    <div id="unseal-err" class="sub" style="color:var(--red)"></div>
+  </div>
+  <div id="init-form" class="hidden" style="margin-top:14px;">
+    <div class="row" style="margin-bottom:10px;">
+      <label class="sub">Shares: <input id="init-n" type="number" value="5" min="1" max="15" style="width:70px;" /></label>
+      <label class="sub">Threshold: <input id="init-k" type="number" value="3" min="1" max="15" style="width:70px;" /></label>
+    </div>
+    <button class="btn success" style="width:100%;" onclick="initVault()">Initialize New Vault</button>
+    <pre id="init-output" class="hidden" style="margin-top:12px;"></pre>
+  </div>
+</div>
+
+<div id="view-login" class="box hidden">
+  <h2 style="margin:0 0 8px;">Sign in to Dial</h2>
+  <p class="sub" style="margin:0 0 16px;line-height:1.5;">Enter your Dial bearer token (<code>dlt1...</code> or root token). Stored in <code>sessionStorage</code> only.</p>
+  <div class="row" style="flex-direction:column;align-items:stretch;gap:10px;">
+    <input id="inp-token" type="password" placeholder="Dial token..." onkeydown="if(event.key==='Enter')login()" />
+    <button class="btn primary" onclick="login()">Unlock Console</button>
+    <div id="login-err" class="sub" style="color:var(--red)"></div>
+  </div>
+</div>
+
+<div id="view-app" class="hidden">
+  <nav>
+    <button class="active" data-tab="vault" onclick="switchTab('vault')">Passwords &amp; 2FA TOTP</button>
+    <button data-tab="kv" onclick="switchTab('kv')">KV Secrets</button>
+    <button data-tab="transit" onclick="switchTab('transit')">Transit KMS</button>
+    <button data-tab="pki" onclick="switchTab('pki')">Internal PKI CA</button>
+    <button data-tab="audit" onclick="switchTab('audit')">Tokens &amp; Audit</button>
+  </nav>
+  <main>
+    <section id="tab-vault">
+      <div class="card">
+        <h3>Add Login / 2FA Item</h3>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="v-title" placeholder="Title (e.g. GitHub)" />
+          <input id="v-user" placeholder="Username / Email" />
+          <input id="v-url" placeholder="https://github.com" />
+          <input id="v-folder" placeholder="Folder (e.g. Personal)" value="General" style="width:150px;" />
+        </div>
+        <div class="row">
+          <input id="v-pass" type="password" placeholder="Password" style="flex:1;min-width:200px;" />
+          <button class="btn" onclick="genPassInto('v-pass')">Generate 24-char</button>
+          <input id="v-totp" placeholder="2FA TOTP Base32 or otpauth:// URI (optional)" style="flex:1;min-width:220px;" />
+          <button class="btn primary" onclick="addVaultItem()">Save Item</button>
+        </div>
+      </div>
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <input id="v-search" placeholder="Search passwords &amp; TOTP..." oninput="renderVault()" style="min-width:280px;" />
+        <span id="v-count" class="sub"></span>
+      </div>
+      <table>
+        <thead><tr><th>Title</th><th>Username</th><th>URL</th><th>2FA TOTP (Live)</th><th>Actions</th></tr></thead>
+        <tbody id="tbl-vault"></tbody>
+      </table>
+    </section>
+
+    <section id="tab-kv" class="hidden">
+      <div class="card">
+        <h3>Write Versioned KV Secret</h3>
+        <div class="row">
+          <input id="kv-ns" placeholder="Namespace" value="prod" style="width:130px;" />
+          <input id="kv-path" placeholder="Path (e.g. api/db_url)" style="min-width:220px;" />
+          <input id="kv-val" type="password" placeholder="Secret value..." style="flex:1;min-width:220px;" />
+          <input id="kv-ttl" type="number" placeholder="TTL secs (0=none)" value="0" style="width:140px;" />
+          <button class="btn primary" onclick="putKv()">Save Secret</button>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Namespace / Path</th><th>Version</th><th>TTL / Expiry</th><th>Updated By</th><th>Actions</th></tr></thead>
+        <tbody id="tbl-kv"></tbody>
+      </table>
+    </section>
+
+    <section id="tab-transit" class="hidden">
+      <div class="split">
+        <div class="card">
+          <h3>Transit KMS Keys (Vault-Compatible)</h3>
+          <div class="row" style="margin-bottom:12px;">
+            <input id="tk-name" placeholder="Key name (e.g. desk-kek)" />
+            <select id="tk-type">
+              <option value="chacha20-poly1305">chacha20-poly1305 (AEAD)</option>
+              <option value="ed25519">ed25519 (Signing)</option>
+            </select>
+            <button class="btn primary" onclick="createTransitKey()">Create Key</button>
+          </div>
+          <table>
+            <thead><tr><th>Key Name</th><th>Type</th><th>Latest Ver</th><th>Actions</th></tr></thead>
+            <tbody id="tbl-transit"></tbody>
+          </table>
+        </div>
+        <div class="card">
+          <h3>Live Encrypt / Decrypt / Rewrap Tester</h3>
+          <div class="row" style="margin-bottom:8px;">
+            <input id="tr-key" placeholder="Key name (e.g. desk-kek)" style="flex:1;" />
+          </div>
+          <textarea id="tr-in" placeholder="Plaintext (or vault:v1:... ciphertext for decrypt/rewrap)"></textarea>
+          <div class="row" style="margin:8px 0;">
+            <button class="btn primary" onclick="transitOp('encrypt')">Encrypt</button>
+            <button class="btn" onclick="transitOp('decrypt')">Decrypt</button>
+            <button class="btn success" onclick="transitOp('rewrap')">Rewrap to Latest</button>
+          </div>
+          <pre id="tr-out">(output appears here)</pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-pki" class="hidden">
+      <div class="split">
+        <div class="card">
+          <h3>Internal Root Certificate Authority (Ed25519 X.509 v3)</h3>
+          <div class="row" style="margin-bottom:10px;">
+            <input id="ca-cn" placeholder="CA Common Name" value="Dial Internal Root CA" style="flex:1;" />
+            <button class="btn primary" onclick="initCa()">Init / Rotate CA</button>
+          </div>
+          <pre id="ca-pem">(no CA initialized yet)</pre>
+        </div>
+        <div class="card">
+          <h3>Issue Short-Lived TLS / mTLS Certificate</h3>
+          <div class="row" style="margin-bottom:8px;">
+            <input id="cert-cn" placeholder="CN (e.g. api.home.arpa)" style="flex:1;" />
+            <input id="cert-ttl" type="number" value="86400" style="width:120px;" />
+          </div>
+          <div class="row" style="margin-bottom:8px;">
+            <input id="cert-sans" placeholder="SANs comma-separated (e.g. api.home.arpa,localhost)" style="flex:1;" />
+            <button class="btn success" onclick="issueCert()">Issue Cert</button>
+          </div>
+          <pre id="cert-out">(issued certificate &amp; private key PEM appear here)</pre>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Serial</th><th>Common Name</th><th>SANs</th><th>Fingerprint</th><th>Expires</th><th>Status</th><th>Actions</th></tr></thead>
+        <tbody id="tbl-certs"></tbody>
+      </table>
+    </section>
+
+    <section id="tab-audit" class="hidden">
+      <div class="card">
+        <h3>Mint Path-Scoped RBAC Token</h3>
+        <div class="row">
+          <input id="tok-sub" placeholder="Subject (e.g. ci-deploy)" />
+          <input id="tok-pol" placeholder="Policies (e.g. read:prod/,transit)" value="read,transit" style="min-width:240px;" />
+          <input id="tok-ttl" type="number" value="86400" style="width:120px;" />
+          <button class="btn primary" onclick="mintToken()">Mint Token</button>
+        </div>
+        <pre id="tok-out" class="hidden" style="margin-top:10px;"></pre>
+      </div>
+      <table>
+        <thead><tr><th>Token ID</th><th>Subject</th><th>Policies</th><th>Expires</th><th>Status</th><th>Actions</th></tr></thead>
+        <tbody id="tbl-tokens"></tbody>
+      </table>
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <h3 style="margin:0;font-size:14px;">SHA-256 Tamper-Evident Audit Chain</h3>
+        <button class="btn primary" onclick="verifyAudit()">Verify Audit Chain</button>
+      </div>
+      <div id="audit-banner" class="card hidden"></div>
+      <table>
+        <thead><tr><th>ID</th><th>Subject</th><th>Action</th><th>Path</th><th>Outcome</th><th>Detail</th><th>Entry Hash</th></tr></thead>
+        <tbody id="tbl-audit"></tbody>
+      </table>
+    </section>
+  </main>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+let token = sessionStorage.getItem("dial_token") || "";
+let vaultItems = [];
+let totpTimer = null;
+
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtTime(ts) { return ts ? new Date(ts * 1000).toLocaleString() : "never"; }
+function toast(m) {
+  const el = document.getElementById("toast");
+  el.textContent = m; el.classList.remove("hidden");
+  clearTimeout(el._t); el._t = setTimeout(() => el.classList.add("hidden"), 4000);
+}
+async function api(method, path, body) {
+  const headers = {};
+  if (token) { headers["Authorization"] = "Bearer " + token; headers["X-Vault-Token"] = token; }
+  const opts = { method, headers };
+  if (body !== undefined) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+  const r = await fetch(path, opts);
+  const txt = await r.text();
+  let d = null;
+  try { d = JSON.parse(txt); } catch (_) { d = { raw: txt }; }
+  if (!r.ok) throw new Error((d && d.error) || ("HTTP " + r.status));
+  return d;
+}
+
+async function checkHealth() {
+  const h = await api("GET", "/v1/sys/health");
+  const b = document.getElementById("hdr-seal");
+  if (!h.initialized) {
+    b.className = "badge warn"; b.textContent = "uninitialized";
+    showView("unseal");
+    document.getElementById("unseal-form").classList.add("hidden");
+    document.getElementById("init-form").classList.remove("hidden");
+    document.getElementById("unseal-msg").textContent = "Vault is not initialized yet. Generate Shamir key shares and initial root token below.";
+    return;
+  }
+  if (h.sealed) {
+    b.className = "badge err"; b.textContent = `SEALED (${h.unseal_progress}/${h.threshold})`;
+    showView("unseal");
+    document.getElementById("unseal-form").classList.remove("hidden");
+    document.getElementById("init-form").classList.add("hidden");
+    document.getElementById("unseal-msg").textContent = `Vault is sealed. Progress: ${h.unseal_progress} of ${h.threshold} Shamir shares submitted.`;
+    return;
+  }
+  b.className = "badge ok"; b.textContent = "UNSEALED";
+  if (token) {
+    try { await api("GET", "/v1/kv/list"); enterApp(); } catch (_) { showView("login"); }
+  } else {
+    showView("login");
+  }
+}
+
+function showView(v) {
+  for (const id of ["view-unseal", "view-login", "view-app"]) document.getElementById(id).classList.toggle("hidden", id !== "view-" + v);
+  for (const id of ["btn-seal", "btn-refresh", "btn-logout"]) document.getElementById(id).classList.toggle("hidden", v !== "app");
+}
+
+async function initVault() {
+  const n = parseInt(document.getElementById("init-n").value, 10) || 5;
+  const k = parseInt(document.getElementById("init-k").value, 10) || 3;
+  try {
+    const r = await api("POST", "/v1/sys/init", { shares: n, threshold: k });
+    const out = document.getElementById("init-output");
+    out.classList.remove("hidden");
+    out.textContent = "SAVE THESE IMMEDIATELY (shown once):\n\nRoot Token:\n" + r.root_token + "\n\nShamir Shares:\n" + r.shares.join("\n");
+    token = r.root_token;
+    sessionStorage.setItem("dial_token", token);
+    toast("Vault initialized and unsealed! Save your Shamir shares.");
+  } catch (e) { toast("Init failed: " + e.message); }
+}
+
+async function submitShare() {
+  const inp = document.getElementById("inp-share");
+  const sh = inp.value.trim();
+  if (!sh) return;
+  try {
+    const r = await api("POST", "/v1/sys/unseal", { share: sh });
+    inp.value = "";
+    document.getElementById("unseal-err").textContent = "";
+    if (!r.sealed) { toast("Vault unsealed!"); checkHealth(); }
+    else { toast(`Share accepted (${r.unseal_progress}/${r.threshold})`); checkHealth(); }
+  } catch (e) { document.getElementById("unseal-err").textContent = e.message; }
+}
+
+async function sealVault() {
+  if (!confirm("Seal the vault and zero the master key in memory?")) return;
+  await api("POST", "/v1/sys/seal", {});
+  if (totpTimer) clearInterval(totpTimer);
+  checkHealth();
+}
+
+async function login() {
+  token = document.getElementById("inp-token").value.trim();
+  if (!token) return;
+  try {
+    await api("GET", "/v1/kv/list");
+    sessionStorage.setItem("dial_token", token);
+    document.getElementById("login-err").textContent = "";
+    enterApp();
+  } catch (e) { document.getElementById("login-err").textContent = "Auth failed: " + e.message; }
+}
+
+function logout() {
+  sessionStorage.removeItem("dial_token"); token = "";
+  if (totpTimer) clearInterval(totpTimer);
+  showView("login");
+}
+
+function enterApp() {
+  showView("app");
+  refreshAll();
+  if (totpTimer) clearInterval(totpTimer);
+  totpTimer = setInterval(refreshVaultTotp, 3000);
+}
+
+function switchTab(name) {
+  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("active", b.dataset.tab === name);
+  for (const s of document.querySelectorAll("main > section")) s.classList.toggle("hidden", s.id !== "tab-" + name);
+}
+
+/* --- Personal Password & 2FA TOTP Vault --- */
+function genPassInto(id) {
+  const chars = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_=+";
+  const arr = new Uint8Array(24);
+  crypto.getRandomValues(arr);
+  const pw = [...arr].map(x => chars[x % chars.length]).join("");
+  const el = document.getElementById(id);
+  el.value = pw; el.type = "text";
+  navigator.clipboard?.writeText(pw).catch(() => {});
+  toast("Generated 24-char password & copied to clipboard");
+}
+
+async function addVaultItem() {
+  const body = {
+    title: document.getElementById("v-title").value.trim(),
+    username: document.getElementById("v-user").value.trim(),
+    url: document.getElementById("v-url").value.trim(),
+    folder: document.getElementById("v-folder").value.trim() || "General",
+    secret: document.getElementById("v-pass").value,
+    totp_secret: document.getElementById("v-totp").value.trim(),
+  };
+  if (!body.title) { toast("Title is required"); return; }
+  await api("POST", "/v1/vault/items", body);
+  for (const id of ["v-title", "v-user", "v-url", "v-pass", "v-totp"]) document.getElementById(id).value = "";
+  toast("Saved encrypted vault item");
+  refreshAll();
+}
+
+async function copyVaultSecret(id) {
+  const r = await api("GET", `/v1/vault/items/${encodeURIComponent(id)}/reveal`);
+  await navigator.clipboard?.writeText(r.secret || "");
+  toast(`Copied password for '${r.title}'`);
+}
+
+async function deleteVaultItem(id) {
+  if (!confirm("Delete this vault item?")) return;
+  await api("DELETE", `/v1/vault/items/${encodeURIComponent(id)}`);
+  toast("Deleted vault item");
+  refreshAll();
+}
+
+function copyText(txt, label) {
+  navigator.clipboard?.writeText(txt).then(() => toast(`Copied ${label}`)).catch(() => {});
+}
+
+function renderVault() {
+  const q = (document.getElementById("v-search").value || "").toLowerCase();
+  const list = q ? vaultItems.filter(x => (x.title + " " + x.username + " " + x.url + " " + x.folder).toLowerCase().includes(q)) : vaultItems;
+  document.getElementById("v-count").textContent = `${list.length} item(s)`;
+  document.getElementById("tbl-vault").innerHTML = list.length ? list.map(x => {
+    const totpHtml = x.totp_code
+      ? `<span class="totp-pill" title="Click to copy TOTP" onclick="copyText('${esc(x.totp_code)}','2FA code')">${esc(x.totp_code.slice(0,3))} ${esc(x.totp_code.slice(3))}<span class="totp-sec">${x.totp_remaining}s</span></span>`
+      : `<span class="sub">—</span>`;
+    return `<tr>
+      <td><b>${esc(x.title)}</b> <span class="badge">${esc(x.folder)}</span></td>
+      <td class="mono">${esc(x.username)}</td>
+      <td class="mono">${esc(x.url)}</td>
+      <td>${totpHtml}</td>
+      <td class="row">
+        <button class="btn primary" onclick="copyVaultSecret('${esc(x.id)}')">Copy Password</button>
+        <button class="btn danger" onclick="deleteVaultItem('${esc(x.id)}')">Delete</button>
+      </td>
+    </tr>`;
+  }).join("") : `<tr><td colspan="5" class="sub">No password items stored yet.</td></tr>`;
+}
+
+async function refreshVaultTotp() {
+  if (!token) return;
+  try {
+    const v = await api("GET", "/v1/vault/items");
+    vaultItems = v.items || [];
+    renderVault();
+  } catch (_) {}
+}
+
+/* --- KV Secrets --- */
+async function putKv() {
+  const ns = document.getElementById("kv-ns").value.trim() || "default";
+  const path = document.getElementById("kv-path").value.trim();
+  const value = document.getElementById("kv-val").value;
+  const ttl = parseInt(document.getElementById("kv-ttl").value, 10) || 0;
+  if (!path) { toast("Path is required"); return; }
+  const r = await api("POST", "/v1/kv", { namespace: ns, path, value, ttl_secs: ttl });
+  document.getElementById("kv-val").value = "";
+  toast(`Saved ${ns}/${path} (v${r.version})`);
+  refreshAll();
+}
+async function revealKv(ns, path) {
+  const r = await api("GET", `/v1/kv/get?ns=${encodeURIComponent(ns)}&path=${encodeURIComponent(path)}`);
+  await navigator.clipboard?.writeText(r.value || "");
+  toast(`${ns}/${path} (v${r.version}): copied to clipboard`);
+}
+async function deleteKv(ns, path) {
+  if (!confirm(`Delete ${ns}/${path}?`)) return;
+  await api("POST", "/v1/kv/delete", { namespace: ns, path });
+  toast(`Deleted ${ns}/${path}`);
+  refreshAll();
+}
+
+/* --- Transit KMS --- */
+async function createTransitKey() {
+  const name = document.getElementById("tk-name").value.trim();
+  const key_type = document.getElementById("tk-type").value;
+  if (!name) return;
+  await api("POST", `/v1/transit/keys/${encodeURIComponent(name)}`, { type: key_type });
+  document.getElementById("tk-name").value = "";
+  toast(`Created transit key '${name}'`);
+  refreshAll();
+}
+async function rotateTransitKey(name) {
+  const r = await api("POST", `/v1/transit/keys/${encodeURIComponent(name)}/rotate`, {});
+  toast(`Rotated '${name}' -> v${r.latest_version}`);
+  refreshAll();
+}
+async function transitOp(op) {
+  const name = document.getElementById("tr-key").value.trim();
+  const raw = document.getElementById("tr-in").value;
+  if (!name) { toast("Enter a transit key name"); return; }
+  try {
+    let body = {};
+    if (op === "encrypt") body = { plaintext: btoa(unescape(encodeURIComponent(raw))) };
+    else body = { ciphertext: raw.trim() };
+    const r = await api("POST", `/v1/transit/${op}/${encodeURIComponent(name)}`, body);
+    if (op === "decrypt" && r.data && r.data.plaintext) {
+      document.getElementById("tr-out").textContent = decodeURIComponent(escape(atob(r.data.plaintext)));
+    } else {
+      document.getElementById("tr-out").textContent = JSON.stringify(r, null, 2);
+    }
+  } catch (e) { document.getElementById("tr-out").textContent = "Error: " + e.message; }
+}
+
+/* --- Internal PKI --- */
+async function initCa() {
+  const cn = document.getElementById("ca-cn").value.trim() || "Dial Internal Root CA";
+  const r = await api("POST", "/v1/pki/init", { common_name: cn });
+  document.getElementById("ca-pem").textContent = r.cert_pem || "";
+  toast("Internal Root CA initialized");
+  refreshAll();
+}
+async function issueCert() {
+  const cn = document.getElementById("cert-cn").value.trim();
+  const ttl = parseInt(document.getElementById("cert-ttl").value, 10) || 86400;
+  const sans = document.getElementById("cert-sans").value.split(",").map(s => s.trim()).filter(Boolean);
+  if (!cn) { toast("Enter Common Name"); return; }
+  const r = await api("POST", "/v1/pki/issue", { common_name: cn, sans, ttl_secs: ttl });
+  document.getElementById("cert-out").textContent = (r.cert_pem || "") + "\n" + (r.key_pem || "");
+  toast(`Issued cert #${r.serial} for ${cn}`);
+  refreshAll();
+}
+async function revokeCert(serial) {
+  await api("POST", "/v1/pki/revoke", { serial });
+  toast(`Revoked cert #${serial}`);
+  refreshAll();
+}
+
+/* --- Tokens & Audit --- */
+async function mintToken() {
+  const subject = document.getElementById("tok-sub").value.trim() || "service";
+  const policies = document.getElementById("tok-pol").value.trim() || "read";
+  const ttl_secs = parseInt(document.getElementById("tok-ttl").value, 10) || 0;
+  const r = await api("POST", "/v1/auth/token/create", { subject, policies, ttl_secs });
+  const pre = document.getElementById("tok-out");
+  pre.classList.remove("hidden");
+  pre.textContent = `Token (shown once): ${r.token}\nID: ${r.id} · Policies: ${r.policies}`;
+  refreshAll();
+}
+async function revokeToken(id) {
+  await api("POST", "/v1/auth/token/revoke", { id });
+  toast(`Revoked token ${id}`);
+  refreshAll();
+}
+async function verifyAudit() {
+  const b = document.getElementById("audit-banner");
+  b.classList.remove("hidden");
+  try {
+    const r = await api("GET", "/v1/audit/verify");
+    b.innerHTML = `<span class="badge ok">CHAIN INTACT</span> &nbsp; <b>${r.checked}</b> entries verified · head <span class="mono">${esc(r.head_hash)}</span>`;
+  } catch (e) {
+    b.innerHTML = `<span class="badge err">TAMPER DETECTED</span> &nbsp; ${esc(e.message)}`;
+  }
+}
+
+async function refreshAll() {
+  if (!token) return;
+  try {
+    const [v, kv, tr, ca, certs, toks, aud] = await Promise.all([
+      api("GET", "/v1/vault/items").catch(() => ({ items: [] })),
+      api("GET", "/v1/kv/list").catch(() => ({ secrets: [] })),
+      api("GET", "/v1/transit/keys").catch(() => ({ keys: [] })),
+      api("GET", "/v1/pki/ca").catch(() => ({ cert_pem: "" })),
+      api("GET", "/v1/pki/certs").catch(() => ({ certs: [] })),
+      api("GET", "/v1/auth/tokens").catch(() => ({ tokens: [] })),
+      api("GET", "/v1/audit").catch(() => ({ audit: [] })),
+    ]);
+    vaultItems = v.items || [];
+    renderVault();
+
+    document.getElementById("tbl-kv").innerHTML = (kv.secrets || []).map(s => `<tr>
+      <td class="mono"><b>${esc(s.namespace)}/${esc(s.path)}</b></td>
+      <td class="mono">v${s.version}</td>
+      <td class="mono">${s.expires_at ? fmtTime(s.expires_at) : 'permanent'}</td>
+      <td class="mono">${esc(s.created_by)}</td>
+      <td class="row">
+        <button class="btn primary" onclick="revealKv('${esc(s.namespace)}','${esc(s.path)}')">Copy</button>
+        <button class="btn danger" onclick="deleteKv('${esc(s.namespace)}','${esc(s.path)}')">Delete</button>
+      </td>
+    </tr>`).join("") || `<tr><td colspan="5" class="sub">No KV secrets stored yet.</td></tr>`;
+
+    document.getElementById("tbl-transit").innerHTML = (tr.keys || []).map(k => `<tr>
+      <td class="mono"><b>${esc(k.name)}</b></td>
+      <td><span class="badge">${esc(k.key_type)}</span></td>
+      <td class="mono">v${k.latest_version}</td>
+      <td><button class="btn" onclick="rotateTransitKey('${esc(k.name)}')">Rotate</button></td>
+    </tr>`).join("") || `<tr><td colspan="4" class="sub">No transit keys created yet.</td></tr>`;
+
+    if (ca.cert_pem) document.getElementById("ca-pem").textContent = ca.cert_pem;
+    document.getElementById("tbl-certs").innerHTML = (certs.certs || []).map(c => `<tr>
+      <td class="mono">#${c.serial}</td>
+      <td class="mono"><b>${esc(c.common_name)}</b></td>
+      <td class="mono">${esc(c.sans)}</td>
+      <td class="mono">${esc((c.fingerprint || "").slice(0, 16))}…</td>
+      <td class="mono">${fmtTime(c.not_after)}</td>
+      <td><span class="badge ${c.revoked ? 'err' : 'ok'}">${c.revoked ? 'revoked' : 'active'}</span></td>
+      <td>${c.revoked ? '' : `<button class="btn danger" onclick="revokeCert(${c.serial})">Revoke</button>`}</td>
+    </tr>`).join("") || `<tr><td colspan="7" class="sub">No certificates issued yet.</td></tr>`;
+
+    document.getElementById("tbl-tokens").innerHTML = (toks.tokens || []).map(t => `<tr>
+      <td class="mono">${esc(t.id)}</td>
+      <td class="mono"><b>${esc(t.subject)}</b></td>
+      <td class="mono">${esc(t.policies)}</td>
+      <td class="mono">${fmtTime(t.expires_at)}</td>
+      <td><span class="badge ${t.revoked ? 'err' : 'ok'}">${t.revoked ? 'revoked' : 'active'}</span></td>
+      <td>${t.revoked || t.id === 'root' ? '' : `<button class="btn danger" onclick="revokeToken('${esc(t.id)}')">Revoke</button>`}</td>
+    </tr>`).join("");
+
+    document.getElementById("tbl-audit").innerHTML = (aud.audit || []).map(a => `<tr>
+      <td class="mono">#${a.id}</td>
+      <td class="mono">${esc(a.subject)}</td>
+      <td class="mono">${esc(a.action)}</td>
+      <td class="mono">${esc(a.path)}</td>
+      <td><span class="badge ${a.outcome === 'ok' ? 'ok' : 'err'}">${esc(a.outcome)}</span></td>
+      <td>${esc(a.detail)}</td>
+      <td class="mono" style="color:var(--purple)">${esc((a.entry_hash || "").slice(0, 14))}…</td>
+    </tr>`).join("");
+  } catch (e) { toast("Refresh error: " + e.message); }
+}
+
+checkHealth();
+</script>
+</body>
+</html>

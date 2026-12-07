@@ -1,0 +1,2 @@
+// Embedded zero-dependency Dial Enterprise Vault & Password Manager Web Console.
+pub const DialWebUiHtml: []const u8 = #load("web_ui.html")

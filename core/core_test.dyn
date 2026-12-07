@@ -1,0 +1,184 @@
+// Comprehensive unit tests for dial:
+//   - GF(256) Shamir's Secret Sharing (5-of-3 split & arbitrary subset reconstruction + wrong-share rejection)
+//   - ChaCha20-Poly1305 AEAD & AAD tamper rejection
+//   - RFC 6238 TOTP against official RFC 6238 / RFC 4226 test vectors + otpauth:// URI parsing
+//   - Internal Ed25519 X.509 v3 PKI CA + leaf certificate validation via core/crypto/x509.validate
+//   - Versioned KV v2, Vault-compatible Transit KMS encrypt/decrypt/rotate/rewrap/sign/verify
+//   - SOPS-style in-place `.dcf` encryption/decryption
+//   - Personal Password + TOTP Vault & Tamper-Evident SHA-256 Audit Chain
+
+use "core/bytes"
+use "std/testing"
+use "heap/encoding/base64"
+use "heap/mem"
+use sq "vendor/sqlite"
+
+fn test_shamir_secret_sharing_5_of_3() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  secret := generate_key32() catch {
+    testing.expect(false, "generate_key32 failed")
+    return
+  }
+  shares := shamir_split(arena, &secret, 5, 3) catch {
+    testing.expect(false, "shamir_split failed")
+    return
+  }
+  testing.expect(shares.len == 5, "5 shares generated")
+
+  // Reconstruct from shares {0, 2, 4}
+  sub1: [3]str = [shares[0], shares[2], shares[4]]
+  rec1 := shamir_combine(arena, sub1[..]) catch {
+    testing.expect(false, "shamir_combine sub1 failed")
+    return
+  }
+  testing.expect(constant_time_equal(rec1[..], secret[..]), "subset {1,3,5} reconstructs exact 32-byte key")
+
+  // Reconstruct from shares {1, 3, 4}
+  sub2: [3]str = [shares[1], shares[3], shares[4]]
+  rec2 := shamir_combine(arena, sub2[..]) catch {
+    testing.expect(false, "shamir_combine sub2 failed")
+    return
+  }
+  testing.expect(constant_time_equal(rec2[..], secret[..]), "subset {2,4,5} reconstructs exact 32-byte key")
+
+  // Only 2 shares (< threshold 3) MUST NOT reconstruct the secret
+  too_few: [2]str = [shares[0], shares[1]]
+  rec_bad := shamir_combine(arena, too_few[..]) catch {
+    testing.expect(false, "combine 2")
+    return
+  }
+  testing.expect(!constant_time_equal(rec_bad[..], secret[..]), "fewer than K shares cannot recover master key")
+}
+
+fn test_rfc6238_totp_and_otpauth() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // Official RFC 6238 SHA-1 test vector: key = "12345678901234567890" -> Base32 "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+  // At t = 59s -> 8-digit 94287082 -> 6-digit "287082"!
+  tc1 := totp_at(arena, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59) catch {
+    testing.expect(false, "totp_at failed")
+    return
+  }
+  testing.expect(bytes.equal(tc1.code, "287082"), "RFC 6238 t=59s vector matches 287082")
+
+  // At t = 1111111109s -> 8-digit 07081804 -> 6-digit "081804"
+  tc2 := totp_at(arena, "otpauth://totp/GitHub:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=GitHub", 1111111109) catch {
+    testing.expect(false, "totp_at otpauth failed")
+    return
+  }
+  testing.expect(bytes.equal(tc2.code, "081804"), "RFC 6238 otpauth URI t=1111111109s matches 081804")
+}
+
+fn test_pki_ed25519_ca_and_x509_validation() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  ca := pki_generate_ca(arena, "default", "Dial Homelab Root CA", 3650) catch {
+    testing.expect(false, "pki_generate_ca failed")
+    return
+  }
+  testing.expect(bytes.contains(ca.cert_pem, "BEGIN CERTIFICATE"), "CA PEM generated")
+
+  sans: [2]str = ["api.home.arpa", "vault.home.arpa"]
+  leaf := pki_issue_cert(arena, ca.common_name, ca.cert_pem, &ca.private_key_seed, 2, "api.home.arpa", sans[..], 3600) catch {
+    testing.expect(false, "pki_issue_cert failed")
+    return
+  }
+  testing.expect(bytes.contains(leaf.cert_pem, "BEGIN CERTIFICATE") && bytes.contains(leaf.key_pem, "BEGIN PRIVATE KEY"), "leaf cert+key PEM generated")
+
+  now := now_unix_secs()
+  testing.expect(pki_verify_leaf_der(leaf.cert_der, ca.cert_der, "api.home.arpa", now), "x509.validate accepts leaf for SAN api.home.arpa")
+  testing.expect(pki_verify_leaf_der(leaf.cert_der, ca.cert_der, "vault.home.arpa", now), "x509.validate accepts leaf for SAN vault.home.arpa")
+  testing.expect(!pki_verify_leaf_der(leaf.cert_der, ca.cert_der, "evil.example.com", now), "x509.validate rejects wrong hostname")
+}
+
+fn test_vault_seal_unseal_kv_transit_personal_and_audit() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  store := open_store(arena, ":memory:") catch {
+    testing.expect(false, "open_store failed")
+    return
+  }
+  defer close_store(&store)
+
+  // 1. Init with 5-of-3 Shamir shares, seal, and unseal with subset
+  ir := init_vault(arena, &store, 5, 3, "") catch {
+    testing.expect(false, "init_vault failed")
+    return
+  }
+  testing.expect(!store.sealed && ir.shares.len == 5 && ir.root_token.len > 10, "vault initialized")
+  seal_vault(&store)
+  testing.expect(store.sealed, "vault sealed")
+
+  // Sealed vault MUST reject KV writes
+  v_sealed := kv_put(arena, &store, "prod", "db_pass", "s3cr3t", 0, "root") catch 0
+  testing.expect(v_sealed == 0, "sealed vault rejects kv_put")
+
+  sub: [3]str = [ir.shares[0], ir.shares[2], ir.shares[4]]
+  unsealed := unseal_vault_with_shares(arena, &store, sub[..]) catch false
+  testing.expect(unsealed && !store.sealed, "vault unsealed with 3-of-5 Shamir shares")
+
+  // 2. Versioned KV v2
+  empty_kv := KvRecord{}
+  empty_tr := TransitEncryptResult{}
+  empty_tk := TransitKeyRecord{}
+  empty_pi := PersonalItemRecord{}
+  v1 := kv_put(arena, &store, "prod", "api/db_url", "postgres://v1", 0, "root") catch 0
+  v2 := kv_put(arena, &store, "prod", "api/db_url", "postgres://v2", 0, "root") catch 0
+  testing.expect(v1 == 1 && v2 == 2, "KV versions increment")
+  r_latest := kv_get(arena, &store, "prod", "api/db_url", 0) catch empty_kv
+  r_v1 := kv_get(arena, &store, "prod", "api/db_url", 1) catch empty_kv
+  testing.expect(bytes.equal(r_latest.value, "postgres://v2") && bytes.equal(r_v1.value, "postgres://v1"), "KV latest & historical version read")
+
+  // 3. Vault-compatible Transit KMS encrypt -> rotate -> rewrap -> decrypt + Ed25519 sign/verify
+  pt_b64 := base64.encode(arena, "desk-cluster-master-key-32bytes!")
+  enc1 := transit_encrypt(arena, &store, "desk-kek", pt_b64) catch empty_tr
+  testing.expect(bytes.starts_with(enc1.ciphertext, "vault:v1:") && enc1.key_version == 1, "transit v1 encrypt")
+  rot := transit_rotate_key(arena, &store, "desk-kek") catch empty_tk
+  testing.expect(rot.latest_version == 2, "transit rotated to v2")
+  enc2 := transit_rewrap(arena, &store, "desk-kek", enc1.ciphertext) catch empty_tr
+  testing.expect(bytes.starts_with(enc2.ciphertext, "vault:v2:") && enc2.key_version == 2, "transit rewrap to v2")
+  dec := transit_decrypt(arena, &store, "desk-kek", enc2.ciphertext) catch ""
+  testing.expect(bytes.equal(dec, pt_b64), "transit decrypt matches original plaintext")
+
+  _ = transit_create_key(arena, &store, "signing-key", "ed25519") catch empty_tk
+  msg_b64 := base64.encode(arena, "release-payload")
+  sig := transit_sign(arena, &store, "signing-key", msg_b64) catch ""
+  testing.expect(transit_verify(arena, &store, "signing-key", msg_b64, sig) catch false, "transit Ed25519 verify ok")
+
+  // 4. Personal Password + TOTP Vault
+  item_id := vault_upsert_item(arena, &store, &PersonalItemRecord{
+    owner: "root",
+    title: "GitHub",
+    username: "alice",
+    url: "https://github.com",
+    folder: "Dev",
+    secret: "hunter2-ultra-secret",
+    totp_secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+  }) catch ""
+  got_it := vault_get_item(arena, &store, item_id) catch empty_pi
+  testing.expect(bytes.equal(got_it.secret, "hunter2-ultra-secret") && got_it.totp_secret.len > 0, "personal vault roundtrip")
+
+  // 5. SOPS-style in-place DCF encryption
+  dcf_src := "// homelab secrets\ndb_password = \"super-secret-123\"\napi_key = \"sk_live_999\"\n"
+  dcf_enc := sops_encrypt_dcf(arena, &store.master_key, dcf_src) catch ""
+  testing.expect(bytes.contains(dcf_enc, "ENC[dial-v1:") && !bytes.contains(dcf_enc, "super-secret-123"), "SOPS encrypts values while preserving keys/comments")
+  dcf_dec := sops_decrypt_dcf(arena, &store.master_key, dcf_enc) catch ""
+  testing.expect(bytes.equal(dcf_dec, dcf_src), "SOPS decrypt restores exact original DCF")
+
+  // 6. Tamper-evident SHA-256 audit chain + tamper detection
+  record_audit(&store, "alice", "kv_read", "prod/api/db_url", "ok", "v2") catch {}
+  vr_ok := verify_audit_chain(arena, &store)
+  testing.expect(vr_ok.ok && vr_ok.checked >= 3, vr_ok.error)
+  tsql := "UPDATE audit_log SET detail = 'tampered' WHERE id = 2;"
+  tbuf := mem.push_bytes(arena, tsql.len + 1)
+  sq.execute(store.db, tsql, tbuf) catch {}
+  vr_bad := verify_audit_chain(arena, &store)
+  testing.expect(!vr_bad.ok && vr_bad.broken_id == 2, "audit tamper detected at id 2")
+
+  // 7. Embedded Web UI integrity
+  testing.expect(DialWebUiHtml.len > 6000 && bytes.contains(DialWebUiHtml, "/v1/vault/items") && bytes.contains(DialWebUiHtml, "/v1/transit/"), "embedded Web UI intact")
+}

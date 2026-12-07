@@ -1,0 +1,19 @@
+// Mutation fuzz targets for dial's untrusted-input parsers (Shamir shares, Base32/TOTP, SOPS DCF, AEAD envelopes).
+
+use "heap/mem"
+
+fn fuzz_shamir_and_aead_parsers(data: []const u8) {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  s := data
+  arr: [1]str = [s]
+  empty_k: [32]u8
+  empty_b: []u8
+  empty_tc := TotpCode{}
+  _ = shamir_combine(arena, arr[..]) catch empty_k
+  key: [32]u8
+  _ = aead_open_str(arena, &key, "aad", s) catch empty_b
+  _ = base32_decode(arena, s) catch empty_b
+  _ = totp_at(arena, s, 1700000000) catch empty_tc
+  _ = sops_decrypt_dcf(arena, &key, s) catch ""
+}

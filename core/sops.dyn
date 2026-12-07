@@ -1,0 +1,92 @@
+// SOPS-style Git-safe in-place DCF file encryption (`dial encrypt` / `dial decrypt`).
+// Encrypts quoted string values in any `.dcf` file into `"ENC[dial-v1:<nonce>:<tag>:<ct>]"`
+// while keeping keys, structure, and comments readable & diffable in Git!
+
+use "core/bytes"
+use "core/io"
+use "heap/mem"
+use "heap/strings"
+
+// Encrypts every double-quoted string value after `=` in a `.dcf` file in-place using `key`.
+// Leaves already-encrypted `ENC[dial-v1:...]` values untouched so re-running is idempotent.
+pub fn sops_encrypt_dcf(arena: *mem.Arena, key: *const [32]u8, src: []const u8) str!io.IoErr {
+  b := strings.Builder{}
+  pos: usize = 0
+  for pos < src.len {
+    nl := pos
+    for nl < src.len && src[nl] != '\n' { nl += 1 }
+    line := src[pos..nl]
+    has_nl := nl < src.len && src[nl] == '\n'
+    pos = nl + 1
+
+    trimmed := trim_ascii(line)
+    if trimmed.len == 0 || bytes.starts_with(trimmed, "//") || bytes.starts_with(trimmed, "#") {
+      strings.append(arena, &b, line)
+      if has_nl { strings.append(arena, &b, "\n") }
+      continue
+    }
+
+    eq := find_byte(line, '=')
+    if eq >= line.len {
+      strings.append(arena, &b, line)
+      if has_nl { strings.append(arena, &b, "\n") }
+      continue
+    }
+    key_name := trim_ascii(line[..eq])
+    val_part := trim_ascii(line[eq + 1..])
+    if val_part.len >= 2 && val_part[0] == '"' && val_part[val_part.len - 1] == '"' {
+      inner := val_part[1..val_part.len - 1]
+      if !bytes.starts_with(inner, "ENC[dial-v1:") {
+        aad := strings.format(arena, "sops:dcf:{}", key_name)
+        env := try aead_seal_str(arena, key, aad, inner)
+        // Preserve original leading indentation + key
+        lead := line[..eq + 1]
+        strings.append(arena, &b, lead)
+        strings.append(arena, &b, " \"ENC[")
+        strings.append(arena, &b, env)
+        strings.append(arena, &b, "]\"")
+        if has_nl { strings.append(arena, &b, "\n") }
+        continue
+      }
+    }
+    strings.append(arena, &b, line)
+    if has_nl { strings.append(arena, &b, "\n") }
+  }
+  return strings.bytes(&b)
+}
+
+// Decrypts every `"ENC[dial-v1:...]"` value in a `.dcf` file in-place using `key`.
+pub fn sops_decrypt_dcf(arena: *mem.Arena, key: *const [32]u8, src: []const u8) str!io.IoErr {
+  b := strings.Builder{}
+  pos: usize = 0
+  for pos < src.len {
+    nl := pos
+    for nl < src.len && src[nl] != '\n' { nl += 1 }
+    line := src[pos..nl]
+    has_nl := nl < src.len && src[nl] == '\n'
+    pos = nl + 1
+
+    eq := find_byte(line, '=')
+    if eq >= line.len {
+      strings.append(arena, &b, line)
+      if has_nl { strings.append(arena, &b, "\n") }
+      continue
+    }
+    key_name := trim_ascii(line[..eq])
+    val_part := trim_ascii(line[eq + 1..])
+    if val_part.len > 15 && bytes.starts_with(val_part, "\"ENC[dial-v1:") && bytes.ends_with(val_part, "]\"") {
+      env := val_part[5..val_part.len - 2]
+      aad := strings.format(arena, "sops:dcf:{}", key_name)
+      plain := try aead_open_str(arena, key, aad, env)
+      strings.append(arena, &b, line[..eq + 1])
+      strings.append(arena, &b, " \"")
+      strings.append(arena, &b, plain)
+      strings.append(arena, &b, "\"")
+      if has_nl { strings.append(arena, &b, "\n") }
+      continue
+    }
+    strings.append(arena, &b, line)
+    if has_nl { strings.append(arena, &b, "\n") }
+  }
+  return strings.bytes(&b)
+}

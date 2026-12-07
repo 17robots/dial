@@ -1,0 +1,375 @@
+// Pure-Dyn cryptographic primitives for dial:
+//   - ChaCha20-Poly1305 AEAD envelope encryption (`dial-v1:<nonce>:<tag>:<ct>`)
+//   - SHA-256 hex, constant-time equality, HMAC-SHA256 revocable tokens
+//   - OWASP Argon2id password/passphrase key derivation
+//   - CSPRNG password & passphrase generator
+//   - Pure-Dyn RFC 3174 SHA-1 + HMAC-SHA1 + RFC 6238 TOTP (2FA authenticator compatible!)
+
+use "core/bytes"
+use aead "core/crypto/chacha20poly1305"
+use "core/crypto/hmac"
+use "core/crypto/password"
+use "core/crypto/sha256"
+use "core/io"
+use "core/parse"
+use "heap/encoding/base64"
+use "heap/mem"
+use "heap/strings"
+use "std/crypto/random"
+use "std/time"
+
+pub fn now_unix_secs() i64 {
+  return time.realtime_now().seconds
+}
+
+pub fn trim_ascii(s: []const u8) []const u8 {
+  a: usize = 0
+  b := s.len
+  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+  return s[a..b]
+}
+
+pub fn find_byte(s: []const u8, needle: u8) usize {
+  for i in 0..s.len {
+    if s[i] == needle { return i }
+  }
+  return s.len
+}
+
+pub fn hex_nibble(c: u8) u8 {
+  if c >= '0' && c <= '9' { return c - '0' }
+  if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+  if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+  return 255
+}
+
+pub fn hex_encode(arena: *mem.Arena, data: []const u8) str {
+  digits := "0123456789abcdef"
+  out := mem.push_bytes(arena, data.len * 2)
+  for i in 0..data.len {
+    b := data[i]
+    out[i * 2] = digits[b >> 4]
+    out[i * 2 + 1] = digits[b & 0x0F]
+  }
+  return out
+}
+
+pub fn hex_decode(arena: *mem.Arena, s: []const u8) []u8!io.IoErr {
+  if (s.len % 2) != 0 { fail .InvalidInput }
+  n := s.len / 2
+  out := mem.push_bytes(arena, n)
+  for i in 0..n {
+    hi := hex_nibble(s[i * 2])
+    lo := hex_nibble(s[i * 2 + 1])
+    if hi > 15 || lo > 15 { fail .InvalidInput }
+    out[i] = (hi << 4) | lo
+  }
+  return out
+}
+
+pub fn sha256_hex(arena: *mem.Arena, data: []const u8) str {
+  digest: [32]u8
+  _ = sha256.sum(digest[..], data)
+  return hex_encode(arena, digest[..])
+}
+
+pub fn constant_time_equal(a: []const u8, b: []const u8) bool {
+  if a.len != b.len { return false }
+  diff: u8 = 0
+  for i in 0..a.len {
+    diff |= a[i] ^ b[i]
+  }
+  return diff == 0
+}
+
+pub fn generate_key32() [32]u8!io.IoErr {
+  key: [32]u8
+  random.fill(key[..]) catch { fail .InvalidInput }
+  return key
+}
+
+pub fn random_hex(arena: *mem.Arena, nbytes: usize) str {
+  buf := mem.push_bytes(arena, nbytes)
+  random.fill(buf) catch {}
+  return hex_encode(arena, buf)
+}
+
+// Encrypts plaintext using ChaCha20-Poly1305 AEAD bound to `aad` -> `dial-v1:<nonce_b64>:<tag_b64>:<ct_b64>`.
+pub fn aead_seal_str(arena: *mem.Arena, key: *const [32]u8, aad: str, plain: []const u8) str!io.IoErr {
+  nonce: [12]u8
+  random.fill(nonce[..]) catch { fail .InvalidInput }
+  tag: [16]u8
+  cipher := mem.push_bytes(arena, plain.len)
+  aead.seal(cipher, tag[..], plain, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
+  return strings.format(
+    arena,
+    "dial-v1:{}:{}:{}",
+    base64.encode(arena, nonce[..]),
+    base64.encode(arena, tag[..]),
+    base64.encode(arena, cipher),
+  )
+}
+
+// Authenticates and decrypts a `dial-v1:` AEAD envelope bound to `aad`.
+pub fn aead_open_str(arena: *mem.Arena, key: *const [32]u8, aad: str, envelope: []const u8) []u8!io.IoErr {
+  prefix := "dial-v1:"
+  if !bytes.starts_with(envelope, prefix) { fail .InvalidInput }
+  rest := envelope[prefix.len..]
+  c1 := find_byte(rest, ':')
+  if c1 >= rest.len { fail .InvalidInput }
+  n_b64 := rest[..c1]
+  rest2 := rest[c1 + 1..]
+  c2 := find_byte(rest2, ':')
+  if c2 >= rest2.len { fail .InvalidInput }
+  t_b64 := rest2[..c2]
+  c_b64 := rest2[c2 + 1..]
+
+  nonce := base64.decode(arena, n_b64) catch { fail .InvalidInput }
+  tag := base64.decode(arena, t_b64) catch { fail .InvalidInput }
+  cipher := base64.decode(arena, c_b64) catch { fail .InvalidInput }
+  if nonce.len != 12 || tag.len != 16 { fail .InvalidInput }
+
+  plain := mem.push_bytes(arena, cipher.len)
+  aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch { fail .PermissionDenied }
+  return plain
+}
+
+// Derives a 32-byte key from a passphrase + salt using OWASP Argon2id.
+pub fn derive_key_argon2id(arena: *mem.Arena, passphrase: str, salt: []const u8) [32]u8!io.IoErr {
+  params := password.Argon2Recommended
+  words := password.argon2id_workspace_words(params)
+  ws := mem.push_array<u64>(arena, words)
+  out: [32]u8
+  password.argon2id(out[..], passphrase, salt, params, ws) catch { fail .InvalidInput }
+  return out
+}
+
+// Generates a CSPRNG high-entropy password of `length` characters (default 24, min 8, max 128).
+pub fn generate_password(arena: *mem.Arena, length: usize, symbols: bool) str {
+  n := length
+  if n < 8 { n = 8 }
+  if n > 128 { n = 128 }
+  alphabet := "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+  if symbols {
+    alphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_=+"
+  }
+  rbuf := mem.push_bytes(arena, n * 2)
+  random.fill(rbuf) catch {}
+  out := mem.push_bytes(arena, n)
+  for i in 0..n {
+    out[i] = alphabet[#cast(usize, rbuf[i]) % alphabet.len]
+  }
+  return out
+}
+
+// --- Pure-Dyn RFC 3174 SHA-1 + HMAC-SHA1 + RFC 6238 TOTP (Google Authenticator / Bitwarden compatible) ---
+
+fn rol32(v: u32, bits: u32) u32 {
+  shift_r := 32 - bits
+  lo := (#cast(u64, v) << #cast(u64, bits)) & 0xFFFFFFFF
+  return (lo | (v >> shift_r)) & 0xFFFFFFFF
+}
+
+fn add32_wrap(a: u32, b: u32) u32 {
+  return (#cast(u64, a) + #cast(u64, b)) & 0xFFFFFFFF
+}
+
+pub fn sha1_sum(dst: []u8, msg: []const u8) {
+  h0: u32 = 0x67452301
+  h1: u32 = 0xEFCDAB89
+  h2: u32 = 0x98BADCFE
+  h3: u32 = 0x10325476
+  h4: u32 = 0xC3D2E1F0
+
+  bit_len: u64 = #cast(u64, msg.len) * 8
+  // Total padded length: multiple of 64 bytes with 0x80 + zeros + 8-byte big-endian bit length
+  rem := (msg.len + 9) % 64
+  pad_zeros: usize = 0
+  if rem != 0 { pad_zeros = 64 - rem }
+  total := msg.len + 1 + pad_zeros + 8
+  blocks := total / 64
+
+  w: [80]u32
+  blk: [64]u8
+  for b_idx in 0..blocks {
+    base := b_idx * 64
+    for j in 0..64 {
+      pos := base + j
+      if pos < msg.len {
+        blk[j] = msg[pos]
+      } else if pos == msg.len {
+        blk[j] = 0x80
+      } else if pos >= total - 8 {
+        shift := #cast(u64, (total - 1 - pos) * 8)
+        blk[j] = (bit_len >> shift) & 0xFF
+      } else {
+        blk[j] = 0
+      }
+    }
+    for i in 0..16 {
+      w[i] = (#cast(u32, blk[i * 4]) << 24) | (#cast(u32, blk[i * 4 + 1]) << 16) | (#cast(u32, blk[i * 4 + 2]) << 8) | #cast(u32, blk[i * 4 + 3])
+    }
+    for i in 16..80 {
+      x := w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]
+      w[i] = rol32(x, 1)
+    }
+
+    a := h0
+    b := h1
+    c := h2
+    d := h3
+    e := h4
+    for i in 0..80 {
+      f: u32 = 0
+      k: u32 = 0
+      if i < 20 {
+        f = (b & c) | ((~b) & d)
+        k = 0x5A827999
+      } else if i < 40 {
+        f = b ^ c ^ d
+        k = 0x6ED9EBA1
+      } else if i < 60 {
+        f = (b & c) | (b & d) | (c & d)
+        k = 0x8F1BBCDC
+      } else {
+        f = b ^ c ^ d
+        k = 0xCA62C1D6
+      }
+      tmp := add32_wrap(add32_wrap(add32_wrap(add32_wrap(rol32(a, 5), f), e), k), w[i])
+      e = d
+      d = c
+      c = rol32(b, 30)
+      b = a
+      a = tmp
+    }
+    h0 = add32_wrap(h0, a)
+    h1 = add32_wrap(h1, b)
+    h2 = add32_wrap(h2, c)
+    h3 = add32_wrap(h3, d)
+    h4 = add32_wrap(h4, e)
+  }
+
+  hs: [5]u32 = [h0, h1, h2, h3, h4]
+  for i in 0..5 {
+    dst[i * 4] = (hs[i] >> 24) & 0xFF
+    dst[i * 4 + 1] = (hs[i] >> 16) & 0xFF
+    dst[i * 4 + 2] = (hs[i] >> 8) & 0xFF
+    dst[i * 4 + 3] = hs[i] & 0xFF
+  }
+}
+
+pub fn hmac_sha1(arena: *mem.Arena, dst: []u8, key: []const u8, msg: []const u8) {
+  kblk: [64]u8
+  if key.len > 64 {
+    sha1_sum(kblk[..20], key)
+  } else {
+    for i in 0..key.len { kblk[i] = key[i] }
+  }
+  inner := mem.push_bytes(arena, 64 + msg.len)
+  for i in 0..64 { inner[i] = kblk[i] ^ 0x36 }
+  for i in 0..msg.len { inner[64 + i] = msg[i] }
+  ihash: [20]u8
+  sha1_sum(ihash[..], inner)
+
+  outer: [84]u8
+  for i in 0..64 { outer[i] = kblk[i] ^ 0x5C }
+  for i in 0..20 { outer[64 + i] = ihash[i] }
+  sha1_sum(dst, outer[..])
+}
+
+// RFC 4648 Base32 decoder (case-insensitive, ignores spaces/hyphens/padding).
+pub fn base32_decode(arena: *mem.Arena, input: str) []u8!io.IoErr {
+  out := mem.push_bytes(arena, (input.len * 5) / 8 + 1)
+  n: usize = 0
+  acc: u32 = 0
+  bits: u32 = 0
+  for c in input {
+    if c == ' ' || c == '-' || c == '=' || c == '\t' || c == '\n' || c == '\r' { continue }
+    val: u32 = 255
+    if c >= 'A' && c <= 'Z' {
+      val = c - 'A'
+    } else if c >= 'a' && c <= 'z' {
+      val = c - 'a'
+    } else if c >= '2' && c <= '7' {
+      val = c - '2' + 26
+    } else {
+      fail .InvalidInput
+    }
+    acc = ((acc & 0xFFFF) << 5) | val
+    bits += 5
+    if bits >= 8 {
+      bits -= 8
+      out[n] = (acc >> bits) & 0xFF
+      n += 1
+    }
+  }
+  return out[..n]
+}
+
+// Extracts the Base32 secret from either a raw secret string or an `otpauth://totp/...?secret=XXX` URI.
+pub fn extract_totp_secret(raw: str) str {
+  t := trim_ascii(raw)
+  if bytes.starts_with(t, "otpauth://") {
+    pos := bytes.find(t, "secret=") catch { return t }
+    rest := t[pos + 7..]
+    amp := find_byte(rest, '&')
+    return rest[..amp]
+  }
+  return t
+}
+
+pub struct TotpCode {
+  code: str,
+  remaining_secs: i64,
+  period: i64,
+}
+
+// Computes an RFC 6238 6-digit TOTP code at `unix_secs` with 30-second step.
+pub fn totp_at(arena: *mem.Arena, secret_or_uri: str, unix_secs: i64) TotpCode!io.IoErr {
+  sec_b32 := extract_totp_secret(secret_or_uri)
+  key := try base32_decode(arena, sec_b32)
+  if key.len == 0 { fail .InvalidInput }
+  period: i64 = 30
+  counter: u64 = #cast(u64, unix_secs / period)
+  ctr_bytes: [8]u8
+  for i in 0..8 {
+    shift := #cast(u64, (7 - i) * 8)
+    ctr_bytes[i] = (counter >> shift) & 0xFF
+  }
+  mac: [20]u8
+  hmac_sha1(arena, mac[..], key, ctr_bytes[..])
+  offset: usize = mac[19] & 0x0F
+  bin_code: u32 = ((#cast(u32, mac[offset] & 0x7F)) << 24) | (#cast(u32, mac[offset + 1]) << 16) | (#cast(u32, mac[offset + 2]) << 8) | #cast(u32, mac[offset + 3])
+  otp := bin_code % 1000000
+  // Zero-pad to 6 digits
+  buf: [6]u8
+  v := otp
+  for i in 0..6 {
+    buf[5 - i] = #cast(u8, '0' + (v % 10))
+    v /= 10
+  }
+  rem := period - (unix_secs % period)
+  return TotpCode{
+    code: strings.clone(arena, buf[..]),
+    remaining_secs: rem,
+    period: period,
+  }
+}
+
+pub fn totp_now(arena: *mem.Arena, secret_or_uri: str) TotpCode!io.IoErr {
+  return try totp_at(arena, secret_or_uri, now_unix_secs())
+}
+
+// Verifies an HMAC-SHA256 bearer token signature or constant-time hash.
+pub fn token_hash(arena: *mem.Arena, raw_token: str) str {
+  return sha256_hex(arena, raw_token)
+}
+
+pub fn mint_bearer_token(arena: *mem.Arena, key: *const [32]u8, token_id: str, subject: str) str {
+  nonce := random_hex(arena, 12)
+  body := strings.format(arena, "dlt1.{}.{}.{}", token_id, subject, nonce)
+  mac: [32]u8
+  _ = hmac.sha256(mac[..], key.*[..], body)
+  return strings.format(arena, "{}.{}", body, hex_encode(arena, mac[..16]))
+}

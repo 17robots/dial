@@ -1,0 +1,639 @@
+// dial CLI: single-binary interface for Secrets, Transit KMS, Internal PKI,
+// Doppler-style `dial run`, SOPS-style `dial encrypt/decrypt`, and Personal Passwords + TOTP.
+
+use "core/bytes"
+use "core/parse"
+use "heap/container/array"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/process"
+use core "../core"
+
+pub const Version: str = "0.1.0"
+
+fn find_flag(args: [][]const u8, flag: str, fallback: str) str {
+  i: usize = 0
+  for i < args.len {
+    if bytes.equal(args[i], flag) && i + 1 < args.len {
+      return args[i + 1]
+    }
+    i += 1
+  }
+  return fallback
+}
+
+fn has_flag(args: [][]const u8, flag: str) bool {
+  for a in args {
+    if bytes.equal(a, flag) { return true }
+  }
+  return false
+}
+
+fn env_or(arena: *mem.Arena, key: str, fallback: str) str {
+  empty_e: []u8
+  v := process.environment(arena, key) catch empty_e
+  if v.len > 0 { return core.trim_ascii(v) }
+  return fallback
+}
+
+fn resolve_server(arena: *mem.Arena, args: [][]const u8) str {
+  s := find_flag(args, "--server", "")
+  if s.len > 0 { return s }
+  s = env_or(arena, "DIAL_ADDR", "")
+  if s.len > 0 { return s }
+  return env_or(arena, "VAULT_ADDR", "http://127.0.0.1:8200")
+}
+
+fn resolve_token(arena: *mem.Arena, args: [][]const u8) str {
+  t := find_flag(args, "--token", "")
+  if t.len > 0 { return t }
+  t = env_or(arena, "DIAL_TOKEN", "")
+  if t.len > 0 { return t }
+  return env_or(arena, "VAULT_TOKEN", "")
+}
+
+pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len < 2 {
+    print_usage()
+    return 0
+  }
+  cmd := args[1]
+  rest := args[2..]
+  if bytes.equal(cmd, "help") || bytes.equal(cmd, "-h") || bytes.equal(cmd, "--help") {
+    print_usage()
+    return 0
+  }
+  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") {
+    console.println("dial {}", Version)
+    return 0
+  }
+  if bytes.equal(cmd, "server") { return cmd_server(arena, rest) }
+  if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
+  if bytes.equal(cmd, "unseal") { return cmd_unseal(arena, rest) }
+  if bytes.equal(cmd, "seal") { return cmd_seal(arena, rest) }
+  if bytes.equal(cmd, "status") { return cmd_status(arena, rest) }
+  if bytes.equal(cmd, "kv") { return cmd_kv(arena, rest) }
+  if bytes.equal(cmd, "run") { return cmd_run(arena, rest) }
+  if bytes.equal(cmd, "encrypt") { return cmd_sops(arena, rest, true) }
+  if bytes.equal(cmd, "decrypt") { return cmd_sops(arena, rest, false) }
+  if bytes.equal(cmd, "transit") { return cmd_transit(arena, rest) }
+  if bytes.equal(cmd, "pki") { return cmd_pki(arena, rest) }
+  if bytes.equal(cmd, "vault") { return cmd_vault(arena, rest) }
+  if bytes.equal(cmd, "totp") { return cmd_totp(arena, rest) }
+  if bytes.equal(cmd, "gen") { return cmd_gen(arena, rest) }
+  if bytes.equal(cmd, "token") { return cmd_token(arena, rest) }
+  if bytes.equal(cmd, "audit") { return cmd_audit(arena, rest) }
+
+  console.eprintln("error: unknown command '{}'", cmd)
+  print_usage()
+  return 2
+}
+
+fn print_usage() {
+  console.println("dial {} — Pure-Dyn Secrets Manager, Vault-Compatible KMS, Internal PKI & Password Vault", Version)
+  console.println("")
+  console.println("Usage:")
+  console.println("  dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--root-token TOK] [--state PATH] [--ui]")
+  console.println("  dial init     [--shares 5] [--threshold 3] [--server URL]")
+  console.println("  dial unseal   <share> [--server URL]")
+  console.println("  dial seal     [--server URL --token TOK]")
+  console.println("  dial status   [--server URL]")
+  console.println("  dial kv       set|get|list|rm <ns/path> [value] [--ttl SECS]")
+  console.println("  dial run      [--ns prod] [--server URL --token TOK] -- <cmd...>")
+  console.println("  dial encrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]")
+  console.println("  dial decrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]")
+  console.println("  dial transit  create|encrypt|decrypt|rotate|rewrap <key> [value]")
+  console.println("  dial pki      init|ca|issue|certs|revoke ...")
+  console.println("  dial vault    list|add|get|rm ...                  Personal Passwords + 2FA TOTP")
+  console.println("  dial totp     <base32-or-otpauth-uri>              Compute live 6-digit RFC 6238 TOTP")
+  console.println("  dial gen      [length] [--no-symbols]              Generate CSPRNG password")
+  console.println("  dial token    create|list|revoke ...")
+  console.println("  dial audit    [--verify]")
+}
+
+fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
+  port_s := find_flag(args, "--port", "8200")
+  port := parse.value<u16>(port_s) catch 8200
+  bind_addr := find_flag(args, "--bind", "127.0.0.1")
+  state_path := find_flag(args, "--state", ".dial/vault.db")
+  dev_mode := has_flag(args, "--dev")
+  root_override := find_flag(args, "--root-token", "")
+  if root_override.len == 0 && dev_mode { root_override = "dial-dev-root" }
+  ui_on := has_flag(args, "--ui") || dev_mode
+  webhook := find_flag(args, "--audit-webhook", "")
+  unseal_file := find_flag(args, "--unseal-key-file", "")
+
+  store := core.open_store(arena, state_path) catch {
+    console.eprintln("error: failed to open dial store '{}'", state_path)
+    return 1
+  }
+  defer core.close_store(&store)
+
+  if dev_mode && !store.initialized {
+    ir := core.init_vault(arena, &store, 1, 1, root_override) catch {
+      console.eprintln("error: dev init failed")
+      return 1
+    }
+    console.println("dial dev mode initialized:")
+    console.println("  Root Token : {}", ir.root_token)
+    console.println("  Unseal Key : {}", ir.shares[0])
+    if ui_on { console.println("  Web Console: http://{}:{}/ui", bind_addr, port) }
+  } else if unseal_file.len > 0 && store.initialized && store.sealed {
+    raw := fs.read_all(arena, unseal_file, 4096) catch {
+      console.eprintln("error: cannot read --unseal-key-file '{}'", unseal_file)
+      return 1
+    }
+    shares: [1]str = [core.trim_ascii(raw)]
+    ok := core.unseal_vault_with_shares(arena, &store, shares[..]) catch false
+    if !ok {
+      console.eprintln("error: auto-unseal key file did not match vault master key")
+      return 1
+    }
+    console.println("dial: auto-unsealed from '{}'", unseal_file)
+  }
+
+  cfg := core.DialServerConfig{
+    bind_addr: bind_addr,
+    port: port,
+    enable_ui: ui_on,
+    audit_webhook: webhook,
+  }
+  core.serve_dial(&store, &cfg) catch {
+    console.eprintln("error: dial server exited with error")
+    return 1
+  }
+  return 0
+}
+
+fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
+  srv := resolve_server(arena, args)
+  sn := parse.value<i64>(find_flag(args, "--shares", "5")) catch 5
+  tk := parse.value<i64>(find_flag(args, "--threshold", "3")) catch 3
+  body := strings.format(arena, "{{\"shares\":{},\"threshold\":{}}}", sn, tk)
+  resp := core.dial_api_request(arena, srv, "", "POST", "/v1/sys/init", body) catch {
+    console.eprintln("error: cannot reach dial server at {}", srv)
+    return 1
+  }
+  console.println("{}", resp.body)
+  if !resp.ok { return 1 }
+  return 0
+}
+
+fn cmd_unseal(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len < 1 {
+    console.eprintln("usage: dial unseal <share> [--server URL]")
+    return 2
+  }
+  srv := resolve_server(arena, args)
+  body := strings.format(arena, "{{\"share\":{}}}", json.write_string(arena, args[0]))
+  resp := core.dial_api_request(arena, srv, "", "POST", "/v1/sys/unseal", body) catch {
+    console.eprintln("error: cannot reach dial server at {}", srv)
+    return 1
+  }
+  console.println("{}", resp.body)
+  if !resp.ok { return 1 }
+  return 0
+}
+
+fn cmd_seal(arena: *mem.Arena, args: [][]const u8) i32 {
+  srv := resolve_server(arena, args)
+  tok := resolve_token(arena, args)
+  resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/sys/seal", "{}") catch {
+    console.eprintln("error: cannot reach dial server at {}", srv)
+    return 1
+  }
+  console.println("{}", resp.body)
+  if !resp.ok { return 1 }
+  return 0
+}
+
+fn cmd_status(arena: *mem.Arena, args: [][]const u8) i32 {
+  srv := resolve_server(arena, args)
+  resp := core.dial_api_request(arena, srv, "", "GET", "/v1/sys/health", "") catch {
+    console.eprintln("error: cannot reach dial server at {}", srv)
+    return 1
+  }
+  console.println("{}", resp.body)
+  if !resp.ok { return 1 }
+  return 0
+}
+
+struct NsPath {
+  ns: str,
+  path: str,
+}
+
+fn split_ns_path(raw: str) NsPath {
+  sl := core.find_byte(raw, '/')
+  if sl > 0 && sl + 1 < raw.len {
+    return NsPath{ ns: raw[..sl], path: raw[sl + 1..] }
+  }
+  return NsPath{ ns: "default", path: raw }
+}
+
+fn cmd_kv(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len < 1 {
+    console.eprintln("usage: dial kv set|get|list|rm ...")
+    return 2
+  }
+  sub := args[0]
+  srv := resolve_server(arena, args)
+  tok := resolve_token(arena, args)
+  if bytes.equal(sub, "set") || bytes.equal(sub, "put") {
+    if args.len < 3 {
+      console.eprintln("usage: dial kv set <ns/path> <value> [--ttl SECS]")
+      return 2
+    }
+    sp := split_ns_path(args[1])
+    ttl := parse.value<i64>(find_flag(args, "--ttl", "0")) catch 0
+    body := strings.format(arena, "{{\"namespace\":{},\"path\":{},\"value\":{},\"ttl_secs\":{}}}", json.write_string(arena, sp.ns), json.write_string(arena, sp.path), json.write_string(arena, args[2]), ttl)
+    resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/kv", body) catch {
+      console.eprintln("error: request failed")
+      return 1
+    }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "get") {
+    if args.len < 2 {
+      console.eprintln("usage: dial kv get <ns/path> [--version N]")
+      return 2
+    }
+    sp := split_ns_path(args[1])
+    ver := find_flag(args, "--version", "0")
+    q := strings.format(arena, "/v1/kv/get?ns={}&path={}&version={}", sp.ns, sp.path, ver)
+    resp := core.dial_api_request(arena, srv, tok, "GET", q, "") catch {
+      console.eprintln("error: request failed")
+      return 1
+    }
+    if !resp.ok {
+      console.eprintln("{}", resp.body)
+      return 1
+    }
+    if has_flag(args, "--json") {
+      console.println("{}", resp.body)
+      return 0
+    }
+    parsed := json.parse(arena, resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    console.println("{}", json.get<str>(parsed, "value") catch "")
+    return 0
+  }
+  if bytes.equal(sub, "list") || bytes.equal(sub, "ls") {
+    ns := find_flag(args, "--ns", "")
+    q: str = "/v1/kv/list"
+    if ns.len > 0 { q = strings.format(arena, "/v1/kv/list?ns={}", ns) }
+    resp := core.dial_api_request(arena, srv, tok, "GET", q, "") catch {
+      console.eprintln("error: request failed")
+      return 1
+    }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "rm") || bytes.equal(sub, "delete") {
+    if args.len < 2 { return 2 }
+    sp := split_ns_path(args[1])
+    body := strings.format(arena, "{{\"namespace\":{},\"path\":{}}}", json.write_string(arena, sp.ns), json.write_string(arena, sp.path))
+    resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/kv/delete", body) catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  return 2
+}
+
+// Doppler-style secret env injection (`dial run --ns prod -- <cmd...>`): zero .env files written to disk!
+fn cmd_run(arena: *mem.Arena, args: [][]const u8) i32 {
+  srv := resolve_server(arena, args)
+  tok := resolve_token(arena, args)
+  ns := find_flag(args, "--ns", "default")
+  sep_idx: usize = args.len
+  for i in 0..args.len {
+    if bytes.equal(args[i], "--") {
+      sep_idx = i
+      break
+    }
+  }
+  if sep_idx + 1 >= args.len {
+    console.eprintln("usage: dial run [--ns prod] [--server URL --token TOK] -- <cmd...>")
+    return 2
+  }
+  cmd_args := args[sep_idx + 1..]
+
+  q := strings.format(arena, "/v1/kv/list?ns={}", ns)
+  lresp := core.dial_api_request(arena, srv, tok, "GET", q, "") catch {
+    console.eprintln("error: cannot fetch secrets from {}", srv)
+    return 1
+  }
+  if !lresp.ok {
+    console.eprintln("error: {}", lresp.body)
+    return 1
+  }
+
+  env := array.make<[]const u8>(arena)
+  inherit_keys: [6]str = ["PATH", "HOME", "USER", "TERM", "LANG", "SHELL"]
+  empty_e: []u8
+  for k in inherit_keys {
+    v := process.environment(arena, k) catch empty_e
+    if v.len > 0 { array.push(&env, strings.format(arena, "{}={}", k, v)) }
+  }
+
+  parsed := json.parse(arena, lresp.body) catch nil
+  if parsed != nil {
+    arr := json.object_get(parsed, "secrets")
+    if json.is_array(arr) {
+      it := arr.first
+      for it != nil {
+        if json.is_object(it) {
+          p := json.get<str>(it, "path") catch ""
+          if p.len > 0 {
+            gq := strings.format(arena, "/v1/kv/get?ns={}&path={}", ns, p)
+            gresp := core.dial_api_request(arena, srv, tok, "GET", gq, "") catch {
+              it = it.next
+              continue
+            }
+            if gresp.ok {
+              gp := json.parse(arena, gresp.body) catch nil
+              if gp != nil {
+                val := json.get<str>(gp, "value") catch ""
+                // Convert path `api/db_url` -> `API_DB_URL`
+                eb := strings.Builder{}
+                for ch in p {
+                  if ch >= 'a' && ch <= 'z' {
+                    one: [1]u8 = [ch - 32]
+                    strings.append(arena, &eb, one[..])
+                  } else if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
+                    one: [1]u8 = [ch]
+                    strings.append(arena, &eb, one[..])
+                  } else {
+                    strings.append(arena, &eb, "_")
+                  }
+                }
+                array.push(&env, strings.format(arena, "{}={}", strings.bytes(&eb), val))
+              }
+            }
+          }
+        }
+        it = it.next
+      }
+    }
+  }
+
+  empty_e2: []u8
+  found_exe := process.find_executable(arena, cmd_args[0]) catch empty_e2
+  exe: str = found_exe
+  if exe.len == 0 { exe = cmd_args[0] }
+  child := process.spawn(arena, exe, cmd_args, process.Options{ environment: env.items, group: false }) catch {
+    console.eprintln("error: failed to spawn '{}'", cmd_args[0])
+    return 1
+  }
+  ex := process.wait(child, false) catch { return 1 }
+  return #cast(i32, ex.code)
+}
+
+fn cmd_sops(arena: *mem.Arena, args: [][]const u8, is_encrypt: bool) i32 {
+  if args.len < 1 {
+    console.eprintln("usage: dial encrypt|decrypt <file.dcf> [--key HEX | --key-file PATH] [-i]")
+    return 2
+  }
+  path := args[0]
+  key_hex := find_flag(args, "--key", "")
+  key_file := find_flag(args, "--key-file", "")
+  if key_hex.len == 0 && key_file.len > 0 {
+    raw_k := fs.read_all(arena, key_file, 1024) catch {
+      console.eprintln("error: cannot read key file '{}'", key_file)
+      return 1
+    }
+    key_hex = core.trim_ascii(raw_k)
+  }
+  if key_hex.len == 0 {
+    key_hex = env_or(arena, "DIAL_SOPS_KEY", "")
+  }
+  if key_hex.len != 64 {
+    console.eprintln("error: provide a 64-hex-char 32-byte key via --key, --key-file, or DIAL_SOPS_KEY")
+    return 2
+  }
+  kbytes := core.hex_decode(arena, key_hex) catch {
+    console.eprintln("error: invalid hex key")
+    return 2
+  }
+  key: [32]u8
+  for i in 0..32 { key[i] = kbytes[i] }
+
+  src := fs.read_all(arena, path, 16 * mem.MiB) catch {
+    console.eprintln("error: cannot read '{}'", path)
+    return 1
+  }
+  out: str = ""
+  if is_encrypt {
+    out = core.sops_encrypt_dcf(arena, &key, src) catch {
+      console.eprintln("error: encryption failed")
+      return 1
+    }
+  } else {
+    out = core.sops_decrypt_dcf(arena, &key, src) catch {
+      console.eprintln("error: decryption/authentication failed (wrong key or tampered ciphertext)")
+      return 1
+    }
+  }
+  if has_flag(args, "-i") || has_flag(args, "--in-place") {
+    fs.write_all(path, out) catch {
+      console.eprintln("error: failed to write '{}'", path)
+      return 1
+    }
+    console.println("updated '{}'", path)
+    return 0
+  }
+  console.print("{}", out)
+  return 0
+}
+
+fn cmd_transit(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len < 2 {
+    console.eprintln("usage: dial transit create|encrypt|decrypt|rotate|rewrap <key> [value]")
+    return 2
+  }
+  sub := args[0]
+  key_name := args[1]
+  srv := resolve_server(arena, args)
+  tok := resolve_token(arena, args)
+  if bytes.equal(sub, "create") {
+    kt := find_flag(args, "--type", "chacha20-poly1305")
+    body := strings.format(arena, "{{\"type\":{}}}", json.write_string(arena, kt))
+    resp := core.dial_api_request(arena, srv, tok, "POST", strings.format(arena, "/v1/transit/keys/{}", key_name), body) catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "rotate") {
+    resp := core.dial_api_request(arena, srv, tok, "POST", strings.format(arena, "/v1/transit/keys/{}/rotate", key_name), "{}") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if args.len < 3 { return 2 }
+  val := args[2]
+  if bytes.equal(sub, "encrypt") {
+    body := strings.format(arena, "{{\"plaintext\":{}}}", json.write_string(arena, base64.encode(arena, val)))
+    resp := core.dial_api_request(arena, srv, tok, "POST", strings.format(arena, "/v1/transit/encrypt/{}", key_name), body) catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "decrypt") || bytes.equal(sub, "rewrap") {
+    body := strings.format(arena, "{{\"ciphertext\":{}}}", json.write_string(arena, val))
+    resp := core.dial_api_request(arena, srv, tok, "POST", strings.format(arena, "/v1/transit/{}/{}", sub, key_name), body) catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  return 2
+}
+
+fn cmd_pki(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len < 1 {
+    console.eprintln("usage: dial pki init|ca|issue|certs|revoke ...")
+    return 2
+  }
+  sub := args[0]
+  srv := resolve_server(arena, args)
+  tok := resolve_token(arena, args)
+  if bytes.equal(sub, "init") {
+    cn := find_flag(args, "--cn", "Dial Internal Root CA")
+    body := strings.format(arena, "{{\"common_name\":{}}}", json.write_string(arena, cn))
+    resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/pki/init", body) catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "ca") {
+    resp := core.dial_api_request(arena, srv, tok, "GET", "/v1/pki/ca", "") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "issue") {
+    if args.len < 2 { return 2 }
+    cn := args[1]
+    ttl := parse.value<i64>(find_flag(args, "--ttl", "86400")) catch 86400
+    body := strings.format(arena, "{{\"common_name\":{},\"ttl_secs\":{}}}", json.write_string(arena, cn), ttl)
+    resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/pki/issue", body) catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "certs") {
+    resp := core.dial_api_request(arena, srv, tok, "GET", "/v1/pki/certs", "") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  return 2
+}
+
+fn cmd_vault(arena: *mem.Arena, args: [][]const u8) i32 {
+  sub: str = "list"
+  if args.len > 0 { sub = args[0] }
+  srv := resolve_server(arena, args)
+  tok := resolve_token(arena, args)
+  if bytes.equal(sub, "list") {
+    resp := core.dial_api_request(arena, srv, tok, "GET", "/v1/vault/items", "") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "add") {
+    if args.len < 3 {
+      console.eprintln("usage: dial vault add <title> <password> [--user U] [--url URL] [--totp SECRET]")
+      return 2
+    }
+    user := find_flag(args, "--user", "")
+    url := find_flag(args, "--url", "")
+    totp := find_flag(args, "--totp", "")
+    body := strings.format(arena, "{{\"title\":{},\"secret\":{},\"username\":{},\"url\":{},\"totp_secret\":{}}}", json.write_string(arena, args[1]), json.write_string(arena, args[2]), json.write_string(arena, user), json.write_string(arena, url), json.write_string(arena, totp))
+    resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/vault/items", body) catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "get") && args.len >= 2 {
+    resp := core.dial_api_request(arena, srv, tok, "GET", strings.format(arena, "/v1/vault/items/{}/reveal", args[1]), "") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  return 2
+}
+
+fn cmd_totp(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len < 1 {
+    console.eprintln("usage: dial totp <base32-secret-or-otpauth-uri>")
+    return 2
+  }
+  tc := core.totp_now(arena, args[0]) catch {
+    console.eprintln("error: invalid Base32 TOTP secret")
+    return 1
+  }
+  console.println("{} ({}s remaining)", tc.code, tc.remaining_secs)
+  return 0
+}
+
+fn cmd_gen(arena: *mem.Arena, args: [][]const u8) i32 {
+  len: usize = 24
+  if args.len > 0 && !bytes.starts_with(args[0], "-") {
+    len = parse.value<usize>(args[0]) catch 24
+  }
+  pw := core.generate_password(arena, len, !has_flag(args, "--no-symbols"))
+  console.println("{}", pw)
+  return 0
+}
+
+fn cmd_token(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len < 1 { return 2 }
+  sub := args[0]
+  srv := resolve_server(arena, args)
+  tok := resolve_token(arena, args)
+  if bytes.equal(sub, "create") {
+    subj := find_flag(args, "--subject", "service")
+    pols := find_flag(args, "--policies", "read,transit")
+    ttl := parse.value<i64>(find_flag(args, "--ttl", "0")) catch 0
+    body := strings.format(arena, "{{\"subject\":{},\"policies\":{},\"ttl_secs\":{}}}", json.write_string(arena, subj), json.write_string(arena, pols), ttl)
+    resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/auth/token/create", body) catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "list") {
+    resp := core.dial_api_request(arena, srv, tok, "GET", "/v1/auth/tokens", "") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  if bytes.equal(sub, "revoke") && args.len >= 2 {
+    body := strings.format(arena, "{{\"id\":{}}}", json.write_string(arena, args[1]))
+    resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/auth/token/revoke", body) catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
+  return 2
+}
+
+fn cmd_audit(arena: *mem.Arena, args: [][]const u8) i32 {
+  srv := resolve_server(arena, args)
+  tok := resolve_token(arena, args)
+  path: str = "/v1/audit"
+  if has_flag(args, "--verify") { path = "/v1/audit/verify" }
+  resp := core.dial_api_request(arena, srv, tok, "GET", path, "") catch { return 1 }
+  console.println("{}", resp.body)
+  if !resp.ok { return 1 }
+  return 0
+}
