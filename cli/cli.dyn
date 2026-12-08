@@ -13,7 +13,7 @@ use "std/fs"
 use "std/process"
 use core "../core"
 
-pub const Version: str = "0.1.1"
+pub const Version: str = "0.1.2"
 
 fn find_flag(args: [][]const u8, flag: str, fallback: str) str {
   i: usize = 0
@@ -101,7 +101,7 @@ fn print_usage() {
   console.println("  dial seal     [--server URL --token TOK]")
   console.println("  dial status   [--server URL]")
   console.println("  dial kv       set|get|list|rm <ns/path> [value] [--ttl SECS]")
-  console.println("  dial run      [--ns prod] [--server URL --token TOK] -- <cmd...>")
+  console.println("  dial run      [--ns prod | --file f.dcf --key-file K] -- <cmd...>  Inject secrets into any command")
   console.println("  dial encrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]")
   console.println("  dial decrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]")
   console.println("  dial transit  create|encrypt|decrypt|rotate|rewrap <key> [value]")
@@ -307,10 +307,41 @@ fn cmd_kv(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 // Doppler-style secret env injection (`dial run --ns prod -- <cmd...>`): zero .env files written to disk!
+fn env_name_upper(arena: *mem.Arena, p: str) str {
+  eb := strings.Builder{}
+  for ch in p {
+    if ch >= 'a' && ch <= 'z' {
+      one: [1]u8 = [ch - 32]
+      strings.append(arena, &eb, one[..])
+    } else if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
+      one: [1]u8 = [ch]
+      strings.append(arena, &eb, one[..])
+    } else {
+      strings.append(arena, &eb, "_")
+    }
+  }
+  return strings.bytes(&eb)
+}
+
+fn expand_home_path(arena: *mem.Arena, p: str) str {
+  if bytes.starts_with(p, "~/") {
+    empty_h: []u8
+    home := process.environment(arena, "HOME") catch empty_h
+    if home.len > 0 { return strings.format(arena, "{}{}", home, p[1..]) }
+  }
+  return p
+}
+
 fn cmd_run(arena: *mem.Arena, args: [][]const u8) i32 {
   srv := resolve_server(arena, args)
   tok := resolve_token(arena, args)
   ns := find_flag(args, "--ns", "default")
+  sops_file := find_flag(args, "--file", "")
+  key_file := find_flag(args, "--key-file", "")
+  key_hex := find_flag(args, "--key", "")
+  if key_file.len == 0 { key_file = env_or(arena, "DIAL_KEY_FILE", "") }
+  if key_hex.len == 0 { key_hex = env_or(arena, "DIAL_KEY", "") }
+
   sep_idx: usize = args.len
   for i in 0..args.len {
     if bytes.equal(args[i], "--") {
@@ -319,66 +350,106 @@ fn cmd_run(arena: *mem.Arena, args: [][]const u8) i32 {
     }
   }
   if sep_idx + 1 >= args.len {
-    console.eprintln("usage: dial run [--ns prod] [--server URL --token TOK] -- <cmd...>")
+    console.eprintln("usage: dial run [--ns prod | --file secrets.dcf --key-file K] [--server URL --token TOK] -- <cmd...>")
     return 2
   }
   cmd_args := args[sep_idx + 1..]
 
-  q := strings.format(arena, "/v1/kv/list?ns={}", ns)
-  lresp := core.dial_api_request(arena, srv, tok, "GET", q, "") catch {
-    console.eprintln("error: cannot fetch secrets from {}", srv)
-    return 1
-  }
-  if !lresp.ok {
-    console.eprintln("error: {}", lresp.body)
-    return 1
-  }
-
   env := array.make<[]const u8>(arena)
-  inherit_keys: [6]str = ["PATH", "HOME", "USER", "TERM", "LANG", "SHELL"]
+  inherit_keys: [15]str = [
+    "PATH", "HOME", "USER", "TERM", "LANG", "SHELL", "TMPDIR",
+    "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
+    "DIAL_ADDR", "DIAL_TOKEN", "DOOR_ADDR", "DOOR_TOKEN", "DESK_ADDR",
+  ]
   empty_e: []u8
   for k in inherit_keys {
     v := process.environment(arena, k) catch empty_e
     if v.len > 0 { array.push(&env, strings.format(arena, "{}={}", k, v)) }
   }
 
-  parsed := json.parse(arena, lresp.body) catch nil
-  if parsed != nil {
-    arr := json.object_get(parsed, "secrets")
-    if json.is_array(arr) {
-      it := arr.first
-      for it != nil {
-        if json.is_object(it) {
-          p := json.get<str>(it, "path") catch ""
-          if p.len > 0 {
-            gq := strings.format(arena, "/v1/kv/get?ns={}&path={}", ns, p)
-            gresp := core.dial_api_request(arena, srv, tok, "GET", gq, "") catch {
-              it = it.next
-              continue
-            }
-            if gresp.ok {
-              gp := json.parse(arena, gresp.body) catch nil
-              if gp != nil {
-                val := json.get<str>(gp, "value") catch ""
-                // Convert path `api/db_url` -> `API_DB_URL`
-                eb := strings.Builder{}
-                for ch in p {
-                  if ch >= 'a' && ch <= 'z' {
-                    one: [1]u8 = [ch - 32]
-                    strings.append(arena, &eb, one[..])
-                  } else if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
-                    one: [1]u8 = [ch]
-                    strings.append(arena, &eb, one[..])
-                  } else {
-                    strings.append(arena, &eb, "_")
-                  }
+  if sops_file.len > 0 {
+    // Mode 1: Decrypt SOPS-encrypted `.dcf` file in memory & inject every key into the child process!
+    if key_hex.len == 0 && key_file.len > 0 {
+      raw_k := fs.read_all(arena, expand_home_path(arena, key_file), 1024) catch {
+        console.eprintln("error: cannot read key file '{}'", key_file)
+        return 1
+      }
+      key_hex = core.trim_ascii(raw_k)
+    }
+    raw_dcf := fs.read_all(arena, expand_home_path(arena, sops_file), 4 * mem.MiB) catch {
+      console.eprintln("error: cannot read secrets file '{}'", sops_file)
+      return 1
+    }
+    plain_dcf: []const u8 = raw_dcf
+    if bytes.contains(raw_dcf, "ENC[dial-v1:") {
+      kb := core.hex_decode(arena, key_hex) catch {
+        console.eprintln("error: invalid or missing hex key (pass --key-file or set DIAL_KEY_FILE)")
+        return 1
+      }
+      if kb.len != 32 {
+        console.eprintln("error: key must be 32 bytes (64 hex chars)")
+        return 1
+      }
+      k32: [32]u8
+      for i in 0..32 { k32[i] = kb[i] }
+      plain_dcf = core.sops_decrypt_dcf(arena, &k32, raw_dcf) catch {
+        console.eprintln("error: failed to decrypt '{}'", sops_file)
+        return 1
+      }
+    }
+    pos: usize = 0
+    for pos < plain_dcf.len {
+      nl := pos
+      for nl < plain_dcf.len && plain_dcf[nl] != '\n' { nl += 1 }
+      line := core.trim_ascii(plain_dcf[pos..nl])
+      pos = nl + 1
+      if line.len == 0 || bytes.starts_with(line, "//") || bytes.starts_with(line, "#") { continue }
+      eq := core.find_byte(line, '=')
+      if eq == 0 || eq >= line.len { continue }
+      kname := core.trim_ascii(line[..eq])
+      if kname.len >= 2 && kname[0] == '"' && kname[kname.len - 1] == '"' { kname = kname[1..kname.len - 1] }
+      vpart := core.trim_ascii(line[eq + 1..])
+      if vpart.len >= 2 && vpart[0] == '"' && vpart[vpart.len - 1] == '"' { vpart = vpart[1..vpart.len - 1] }
+      if kname.len > 0 {
+        array.push(&env, strings.format(arena, "{}={}", env_name_upper(arena, kname), vpart))
+      }
+    }
+  } else {
+    // Mode 2: Live `dial` server KV namespace injection
+    q := strings.format(arena, "/v1/kv/list?ns={}", ns)
+    lresp := core.dial_api_request(arena, srv, tok, "GET", q, "") catch {
+      console.eprintln("error: cannot fetch secrets from {}", srv)
+      return 1
+    }
+    if !lresp.ok {
+      console.eprintln("error: {}", lresp.body)
+      return 1
+    }
+    parsed := json.parse(arena, lresp.body) catch nil
+    if parsed != nil {
+      arr := json.object_get(parsed, "secrets")
+      if json.is_array(arr) {
+        it := arr.first
+        for it != nil {
+          if json.is_object(it) {
+            p := json.get<str>(it, "path") catch ""
+            if p.len > 0 {
+              gq := strings.format(arena, "/v1/kv/get?ns={}&path={}", ns, p)
+              gresp := core.dial_api_request(arena, srv, tok, "GET", gq, "") catch {
+                it = it.next
+                continue
+              }
+              if gresp.ok {
+                gp := json.parse(arena, gresp.body) catch nil
+                if gp != nil {
+                  val := json.get<str>(gp, "value") catch ""
+                  array.push(&env, strings.format(arena, "{}={}", env_name_upper(arena, p), val))
                 }
-                array.push(&env, strings.format(arena, "{}={}", strings.bytes(&eb), val))
               }
             }
           }
+          it = it.next
         }
-        it = it.next
       }
     }
   }
