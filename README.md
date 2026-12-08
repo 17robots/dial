@@ -34,4 +34,7 @@ dial run --ns prod -- env
 # Generate a live 2FA code or 24-char password
 dial totp "otpauth://totp/GitHub:me?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
 dial gen 24
+
+# Upgrade later to the newest release (SHA-256 verified; mise installs use `mise upgrade`)
+dial self-update            # or: dial self-update --check, dial self-update 1.2.3
 ```

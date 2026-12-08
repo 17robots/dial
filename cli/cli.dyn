@@ -68,6 +68,9 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     console.println("dial {}", core.dial_version())
     return 0
   }
+  if bytes.equal(cmd, "self-update") {
+    return core.run_self_update(arena, "17robots/dial", "dial", core.dial_version(), rest, "Restart running dial servers to pick up the new binary.")
+  }
   if bytes.equal(cmd, "server") { return cmd_server(arena, rest) }
   if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
   if bytes.equal(cmd, "unseal") { return cmd_unseal(arena, rest) }
@@ -110,6 +113,7 @@ fn print_usage() {
   console.println("  dial gen      [length] [--no-symbols] [--hex]      Generate CSPRNG password or hex key")
   console.println("  dial token    create|list|revoke ...")
   console.println("  dial audit    [--verify]")
+  console.println("  dial self-update [VERSION] [--check] [--force]   Upgrade this dial binary to the latest release")
 }
 
 fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {

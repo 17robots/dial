@@ -7,7 +7,7 @@
 Install the prebuilt native binary via `mise`:
 
 ```bash
-mise use -g github:17robots/dial@0.2.1
+mise use -g github:17robots/dial@latest
 dial version
 ```
 
