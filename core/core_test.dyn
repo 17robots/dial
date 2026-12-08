@@ -235,3 +235,23 @@ fn test_auto_unseal_keyfile_init_and_reboot_recovery() {
   vr := verify_audit_chain(arena, &st2)
   testing.expect(vr.ok, vr.error)
 }
+
+fn test_dev_unseal_key_file_is_private() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  _ = fs.make_directory_all(".dial-test") catch {}
+  kp := dev_unseal_path(arena, ".dial-test/dev.db")
+  testing.expect(bytes.equal(kp, ".dial-test/dev.db.dev-unseal"), "dev key sits beside the database")
+  _ = fs.remove(kp) catch {}
+  write_private_file(kp, "dial-share-v1:1:abc\n") catch { testing.expect(false, "write dev key") }
+  info := fs.metadata(kp) catch {
+    testing.expect(false, "stat dev key")
+    return
+  }
+  testing.expect((info.mode & 0o777) == 0o600, "dev key is owner-only")
+  empty_raw: []u8
+  raw := fs.read_all(arena, kp, 4096) catch empty_raw
+  testing.expect(bytes.equal(trim_ascii(raw), "dial-share-v1:1:abc"), "dev key round-trips")
+  _ = fs.remove(kp) catch {}
+  _ = fs.remove_directory(".dial-test") catch {}
+}

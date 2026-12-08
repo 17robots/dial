@@ -30,6 +30,7 @@ dial server --dev
 - **HTTP API**: `http://127.0.0.1:8200`
 - **Web Console**: `http://127.0.0.1:8200/ui`
 - **Dev Root Token**: `dial-dev-root`
+- **Restarts**: the dev unseal key is saved beside the database (`.dial/vault.db.dev-unseal`, mode 0600), so a restarted dev server unseals itself. Dev mode is for local and homelab use only.
 
 Export environment variables in another terminal:
 

@@ -143,3 +143,19 @@ pub fn bootstrap_auto_unseal(
   }
   return AutoUnsealBootResult{ ok: true, mode: mode, freshly_initialized: false }
 }
+
+/// Where `dial server --dev` keeps its single unseal share: beside the vault database, so a
+/// restarted dev server (reboot, crash, systemd `Restart=always`) unseals itself. Dev mode
+/// already uses a fixed root token, so this adds no exposure; never use --dev in production.
+pub fn dev_unseal_path(arena: *mem.Arena, state_path: str) str {
+  return strings.format(arena, "{}.dev-unseal", state_path)
+}
+
+/// Writes `text` to `path` readable only by its owner (mode 0600 from creation, no window).
+pub fn write_private_file(path: str, text: []const u8) !io.IoErr {
+  f := try fs.create(path)
+  defer fs.close(&f)
+  try fs.set_permissions(&f, 0o600)
+  try fs.write(&f, text)
+}
+

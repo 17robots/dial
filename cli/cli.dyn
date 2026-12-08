@@ -162,7 +162,29 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     console.println("dial dev mode initialized:")
     console.println("  Root Token : {}", ir.root_token)
     console.println("  Unseal Key : {}", ir.shares[0])
+    if !bytes.equal(state_path, ":memory:") {
+      kp := core.dev_unseal_path(arena, state_path)
+      core.write_private_file(kp, strings.format(arena, "{}\n", ir.shares[0])) catch {
+        console.eprintln("warning: could not save the dev unseal key to '{}'; restarts will start sealed", kp)
+      }
+      console.println("  Saved to   : {} (restarts unseal automatically)", kp)
+    }
     if ui_on { console.println("  Web Console: http://{}:{}/ui", bind_addr, port) }
+  } else if dev_mode && store.initialized && store.sealed && unseal_file.len == 0 {
+    kp := core.dev_unseal_path(arena, state_path)
+    empty_raw: []u8
+    raw := fs.read_all(arena, kp, 4096) catch empty_raw
+    if raw.len == 0 {
+      console.eprintln("warning: dev vault is sealed and '{}' is missing; unseal it with `dial unseal`", kp)
+    } else {
+      shares: [1]str = [core.trim_ascii(raw)]
+      ok := core.unseal_vault_with_shares(arena, &store, shares[..]) catch false
+      if ok {
+        console.println("dial dev mode: unsealed from '{}'", kp)
+      } else {
+        console.eprintln("warning: '{}' does not unseal this vault; unseal it with `dial unseal`", kp)
+      }
+    }
   } else if unseal_file.len > 0 && store.initialized && store.sealed {
     raw := fs.read_all(arena, unseal_file, 4096) catch {
       console.eprintln("error: cannot read --unseal-key-file '{}'", unseal_file)
