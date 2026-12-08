@@ -38,3 +38,9 @@ dial gen 24
 # Upgrade later to the newest release (SHA-256 verified; mise installs use `mise upgrade`)
 dial self-update            # or: dial self-update --check, dial self-update 1.2.3
 ```
+
+## Upgrading
+
+- **0.3.0 changes the vault format one way.** The first unseal by dial 0.3.0 or later re-seals the seal canary and starts the keyed audit chain. After that, older releases (0.2.x) cannot unseal the vault. If you might need to roll back, copy `vault.db` (with the server stopped) *before* you upgrade, and roll back only to that copy. `dial self-update` to a version below 0.3.0 warns about this and needs `--force`.
+- **Token subjects.** Personal vault items belong to a token's subject. Earlier releases gave a token created without `--subject` the subject `service`, so every such token shares the same personal vault items. Re-issue those tokens: a token created without a subject now gets one of its own (`tok-<id>`), and reusing a subject an active token already holds needs `--shared-subject`. Existing tokens keep their subjects, and their items are not moved.
+- **Door access certificates.** A token without `admin` can now issue `/v1/pki/access-cert` only for its own subject (and principal). Issue certificates for other identities with an `admin` token.

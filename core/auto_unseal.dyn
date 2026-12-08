@@ -132,10 +132,12 @@ pub fn bootstrap_auto_unseal(
       }
     }
     if !ok {
+      msg: str = "auto-unseal wrap key did not decrypt vault master key"
+      if store.unseal_refusal.len > 0 { msg = store.unseal_refusal }
       return AutoUnsealBootResult{
         ok: false,
         mode: mode,
-        error: "auto-unseal wrap key did not decrypt vault master key",
+        error: msg,
       }
     }
   }
@@ -152,13 +154,19 @@ pub fn dev_unseal_path(arena: *mem.Arena, state_path: str) str {
 /// Writes `text` to `path` readable only by its owner (mode 0600 from creation, no window).
 /// A new file is created 0600 by the open itself; an existing file is truncated and its
 /// permissions set to 0600 before anything is written.
+// Writes `text` to a new owner-only (0600) file at `path`. A file already there is removed
+// and created afresh, so its old permissions do not carry over; a symbolic link there is
+// refused rather than followed, so the secrets cannot be redirected to another file.
 pub fn write_private_file(path: str, text: []const u8) !io.IoErr {
   f := fs.create_private(path) catch err {
     case err {
       .AlreadyExists => {
-        g := try fs.create(path)
+        info := try fs.link_metadata(path)
+        if fs.is_symbolic_link(info) || !fs.is_file(info) { fail .PermissionDenied }
+        try fs.remove(path)
+        // create_private is exclusive: a link planted after the remove fails here.
+        g := try fs.create_private(path)
         defer fs.close(&g)
-        try fs.set_permissions(&g, 0o600)
         try fs.write(&g, text)
         return
       }

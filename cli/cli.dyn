@@ -58,6 +58,39 @@ fn has_flag(args: [][]const u8, flag: str) bool {
   return false
 }
 
+// The first release whose vault format earlier releases cannot open.
+const VaultFormatFloor: str = "0.3.0"
+
+// `dial self-update <VERSION>` below 0.3.0 installs a release that cannot unseal a vault
+// this release has opened, so it needs --force. Prints why and returns false when refused.
+fn self_update_downgrade_ok(args: [][]const u8) bool {
+  want: str = ""
+  force := false
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if bytes.equal(a, "--force") {
+      force = true
+    } else if bytes.equal(a, "--check") || bytes.equal(a, "-h") || bytes.equal(a, "--help") {
+      return true
+    } else if bytes.equal(a, "--version") && i + 1 < args.len {
+      i += 1
+      want = args[i]
+    } else if a.len > 0 && a[0] != '-' && want.len == 0 {
+      want = a
+    }
+    i += 1
+  }
+  if want.len > 0 && (want[0] == 'v' || want[0] == 'V') { want = want[1..] }
+  if want.len == 0 || bytes.equal(want, "latest") { return true }
+  if core.self_update_compare(want, VaultFormatFloor) >= 0 { return true }
+  console.eprintln("warning: dial {} cannot unseal a vault that dial {} or later has unsealed (the seal canary and audit chain were upgraded).", want, VaultFormatFloor)
+  console.eprintln("  Roll back only with a database backup taken before the upgrade.")
+  if force { return true }
+  console.eprintln("  Pass --force to install dial {} anyway.", want)
+  return false
+}
+
 fn env_or(arena: *mem.Arena, key: str, fallback: str) str {
   empty_e: []u8
   v := process.environment(arena, key) catch empty_e
@@ -97,6 +130,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     return 0
   }
   if bytes.equal(cmd, "self-update") {
+    if !self_update_downgrade_ok(rest) { return 1 }
     return core.run_self_update(arena, "17robots/dial", "dial", core.dial_version(), rest, "Restart running dial servers to pick up the new binary.")
   }
   if bytes.equal(cmd, "server") { return cmd_server(arena, rest) }
@@ -139,7 +173,7 @@ fn print_usage() {
   console.println("  dial vault    list|add|get|rm ...                  Personal Passwords + 2FA TOTP")
   console.println("  dial totp     <base32-or-otpauth-uri>              Compute live 6-digit RFC 6238 TOTP")
   console.println("  dial gen      [length] [--no-symbols] [--hex]      Generate CSPRNG password or hex key")
-  console.println("  dial token    create|list|revoke ...")
+  console.println("  dial token    create [--subject S] [--shared-subject] [--policies P] [--ttl SECS] | list | revoke <id>")
   console.println("  dial audit    [--verify [--state PATH]]")
   console.println("  dial self-update [VERSION] [--check] [--force]   Upgrade this dial binary to the latest release")
 }
@@ -220,6 +254,8 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
       ok := core.unseal_vault_with_shares(arena, &store, shares[..]) catch false
       if ok {
         console.println("dial dev mode: unsealed from '{}'", kp)
+      } else if store.unseal_refusal.len > 0 {
+        console.eprintln("error: {}; the vault stays sealed", store.unseal_refusal)
       } else {
         console.eprintln("warning: '{}' does not unseal this vault; unseal it with `dial unseal`", kp)
       }
@@ -232,6 +268,10 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     shares: [1]str = [core.trim_ascii(raw)]
     ok := core.unseal_vault_with_shares(arena, &store, shares[..]) catch false
     if !ok {
+      if store.unseal_refusal.len > 0 {
+        console.eprintln("error: {}", store.unseal_refusal)
+        return 1
+      }
       console.eprintln("error: auto-unseal key file did not match vault master key")
       return 1
     }
@@ -734,6 +774,12 @@ fn cmd_vault(arena: *mem.Arena, args: [][]const u8) i32 {
     if !resp.ok { return 1 }
     return 0
   }
+  if bytes.equal(sub, "rm") && args.len >= 2 {
+    resp := core.dial_api_request(arena, srv, tok, "DELETE", strings.format(arena, "/v1/vault/items/{}", enc(arena, args[1])), "") catch { return 1 }
+    console.println("{}", resp.body)
+    if !resp.ok { return 1 }
+    return 0
+  }
   return 2
 }
 
@@ -783,10 +829,13 @@ fn cmd_token(arena: *mem.Arena, args: [][]const u8) i32 {
   srv := resolve_server(arena, args)
   tok := resolve_token(arena, args)
   if bytes.equal(sub, "create") {
-    subj := find_flag(args, "--subject", "service")
+    // Without --subject the server gives the token a subject of its own ("tok-<id>").
+    subj := find_flag(args, "--subject", "")
     pols := find_flag(args, "--policies", "read,transit")
     ttl := parse.value<i64>(find_flag(args, "--ttl", "0")) catch 0
-    body := strings.format(arena, "{{\"subject\":{},\"policies\":{},\"ttl_secs\":{}}}", json.write_string(arena, subj), json.write_string(arena, pols), ttl)
+    shared_s: str = "false"
+    if has_flag(args, "--shared-subject") { shared_s = "true" }
+    body := strings.format(arena, "{{\"subject\":{},\"policies\":{},\"ttl_secs\":{},\"shared_subject\":{}}}", json.write_string(arena, subj), json.write_string(arena, pols), ttl, shared_s)
     resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/auth/token/create", body) catch { return 1 }
     console.println("{}", resp.body)
     if !resp.ok { return 1 }
@@ -816,8 +865,9 @@ fn cmd_audit(arena: *mem.Arena, args: [][]const u8) i32 {
       console.eprintln("error: no dial database at '{}'", state)
       return 1
     }
-    store := core.open_store(arena, state) catch {
-      console.eprintln("error: failed to open dial store '{}'", state)
+    // Read-only: verifying never changes the file, and works on a read-only copy.
+    store := core.open_store_read_only(arena, state) catch {
+      console.eprintln("error: failed to open dial store '{}' read-only", state)
       return 1
     }
     defer core.close_store(&store)

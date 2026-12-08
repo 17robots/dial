@@ -8,6 +8,7 @@ use "core/crypto/ed25519"
 use "core/crypto/hmac"
 use "core/io"
 use "core/parse"
+use cstr "heap/c"
 use "heap/container/array"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
@@ -50,6 +51,8 @@ pub struct DialStore {
   // The seal canary is a dial-v2 envelope: this vault has run the keyed audit chain, so a
   // missing audit head is tampering, never a log written by an earlier release.
   audit_pinned: bool,
+  // Why the last unseal attempt refused a key that opened the canary ("" otherwise).
+  unseal_refusal: str,
 }
 
 pub struct KvRecord {
@@ -120,6 +123,8 @@ pub struct PersonalItemRecord {
   notes: str,
   favorite: bool,
   updated_at: i64,
+  // A field failed to decrypt: a listing leaves the unreadable fields out and sets this.
+  corrupt: bool,
 }
 
 pub struct AuditRecord {
@@ -231,6 +236,56 @@ pub fn open_store(arena: *mem.Arena, db_path: str) DialStore!io.IoErr {
   }
 }
 
+extern fn dial_sqlite_open_v2 "sqlite3_open_v2"(name: cstr.string, database: *rawptr, flags: i32, vfs: cstr.string) i32
+
+// SQLITE_OPEN_READONLY: no write, no create, no journal or schema change.
+const SqliteOpenReadOnly: i32 = 0x1
+
+// Opens an existing database read-only and sealed, for offline inspection (`dial audit
+// --verify --state`). Nothing is created, chmodded or migrated, so it works on a
+// read-only forensic copy and never changes the file it checks.
+pub fn open_store_read_only(arena: *mem.Arena, db_path: str) DialStore!io.IoErr {
+  if !fs.exists(db_path) { fail .NotFound }
+  pbuf := mem.push_bytes(arena, db_path.len + 1)
+  path := cstr.string_into(pbuf, db_path) catch { fail .InvalidInput }
+  raw: rawptr = nil
+  code := dial_sqlite_open_v2(path, &raw, SqliteOpenReadOnly, nil)
+  if code != 0 {
+    if raw != nil { sq.close(raw) }
+    fail .PermissionDenied
+  }
+  db: sq.Database = raw
+  sq.busy_timeout(db, 5000) catch {}
+  prag := "PRAGMA query_only = ON;"
+  p_buf := mem.push_bytes(arena, prag.len + 1)
+  sq.execute(db, prag, p_buf) catch {}
+  initd := false
+  sn: u8 = 0
+  tk: u8 = 0
+  pinned := false
+  q := sq.prepare(db, "SELECT shares_n, threshold_k, canary_enc FROM seal_meta WHERE id = 1") catch err {
+    sq.close(db)
+    fail err
+  }
+  defer sq.finalize(&q.statement)
+  if try sq.next(&q.statement) {
+    initd = true
+    sn = #cast(u8, sq.integer(&q.statement, 0))
+    tk = #cast(u8, sq.integer(&q.statement, 1))
+    pinned = bytes.starts_with(sq.text(arena, &q.statement, 2), "dial-v2:")
+  }
+  return DialStore{
+    db: db,
+    db_path: strings.clone(arena, db_path),
+    sealed: true,
+    initialized: initd,
+    shares_n: sn,
+    threshold_k: tk,
+    open: true,
+    audit_pinned: pinned,
+  }
+}
+
 pub fn close_store(store: *DialStore) {
   if !store.open { return }
   // Zero master key bytes in memory on close
@@ -293,8 +348,44 @@ pub fn unseal_vault_with_shares(arena: *mem.Arena, store: *DialStore, shares: []
   return try unseal_vault_with_key(arena, store, &cand)
 }
 
+pub const UnsealRollbackRefusal: str = "the seal canary predates data written by dial 0.3.0 or later; the database has been partially rolled back"
+
+// Whether any stored secret is a dial-v2 envelope, which only dial 0.3.0 or later writes.
+fn store_has_v2_data(store: *const DialStore) bool!io.IoErr {
+  q := try sq.prepare(
+    store.db,
+    "SELECT 1 FROM kv_secrets WHERE value_enc LIKE 'dial-v2:%' UNION ALL SELECT 1 FROM transit_keys WHERE versions_enc LIKE 'dial-v2:%' UNION ALL SELECT 1 FROM pki_ca WHERE key_seed_enc LIKE 'dial-v2:%' UNION ALL SELECT 1 FROM personal_items WHERE secret_enc LIKE 'dial-v2:%' OR totp_enc LIKE 'dial-v2:%' OR notes_enc LIKE 'dial-v2:%' LIMIT 1",
+  )
+  defer sq.finalize(&q.statement)
+  return try sq.next(&q.statement)
+}
+
+// A dial-v1 canary on a store that dial 0.3.0 or later has written to means the canary was
+// put back from an older copy: the first unseal by 0.3.0 replaces it with a dial-v2 canary
+// before anything else is written. Keyed audit rows without their head mean the same.
+fn legacy_canary_rolled_back(arena: *mem.Arena, store: *const DialStore) bool!io.IoErr {
+  if try store_has_v2_data(store) { return true }
+  if try audit_has_v2_rows(store) {
+    head := try load_audit_head(arena, store)
+    if !head.found { return true }
+  }
+  return false
+}
+
+fn set_canary(store: *const DialStore, canary: str) !io.IoErr {
+  up := try sq.prepare(store.db, "UPDATE seal_meta SET canary_enc = ? WHERE id = 1")
+  defer sq.finalize(&up.statement)
+  try sq.bind_text(&up.statement, 1, canary)
+  _ = try sq.step(&up.statement)
+}
+
+// Unseals with `key` when it opens the canary. A store from an earlier release has its
+// canary upgraded and its legacy audit rows adopted in one transaction; the in-memory
+// state changes only once that has committed. A key that opens a canary which has been
+// rolled back is refused (false, with `store.unseal_refusal` saying why).
 pub fn unseal_vault_with_key(arena: *mem.Arena, store: *DialStore, key: *const [32]u8) bool!io.IoErr {
   if !store.initialized { fail .NotFound }
+  store.unseal_refusal = ""
   q := try sq.prepare(store.db, "SELECT canary_enc FROM seal_meta WHERE id = 1")
   defer sq.finalize(&q.statement)
   if !(try sq.next(&q.statement)) { fail .NotFound }
@@ -303,19 +394,48 @@ pub fn unseal_vault_with_key(arena: *mem.Arena, store: *DialStore, key: *const [
     return false
   }
   if !constant_time_equal(plain, CanaryPlaintext) { return false }
+  if bytes.starts_with(canary_enc, "dial-v2:") {
+    store.master_key = key.*
+    store.sealed = false
+    record_audit(store, "system", "vault_unseal", "sys/unseal", "ok", "unsealed") catch {}
+    return true
+  }
+
+  if try legacy_canary_rolled_back(arena, store) {
+    store.unseal_refusal = UnsealRollbackRefusal
+    return false
+  }
+  upgraded := try seal_canary_v2(arena, key)
+  ak := audit_key_of(key)
+  ts := now_unix_secs()
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  try sq.begin(store.db, .Immediate)
+  set_canary(store, upgraded) catch err {
+    sq.rollback(store.db) catch {}
+    fail err
+  }
+  // This first keyed entry adopts the legacy rows as the chain's prefix.
+  empty_h: []u8
+  eh := audit_append(a, store, &ak, "system", "vault_unseal", "sys/unseal", "ok", "unsealed", ts) catch empty_h
+  if eh.len == 0 {
+    // The chain refused the entry; upgrade the canary anyway, without a partial entry.
+    sq.rollback(store.db) catch {}
+    try sq.begin(store.db, .Immediate)
+    set_canary(store, upgraded) catch err {
+      sq.rollback(store.db) catch {}
+      fail err
+    }
+  }
+  sq.commit(store.db) catch err {
+    sq.rollback(store.db) catch {}
+    fail err
+  }
   store.master_key = key.*
   store.sealed = false
-  // On a store from an earlier release this first keyed entry adopts the legacy rows.
-  record_audit(store, "system", "vault_unseal", "sys/unseal", "ok", "unsealed") catch {}
-  if !bytes.starts_with(canary_enc, "dial-v2:") {
-    upgraded := seal_canary_v2(arena, key) catch ""
-    if upgraded.len > 0 {
-      up := try sq.prepare(store.db, "UPDATE seal_meta SET canary_enc = ? WHERE id = 1")
-      defer sq.finalize(&up.statement)
-      try sq.bind_text(&up.statement, 1, upgraded)
-      _ = try sq.step(&up.statement)
-      store.audit_pinned = true
-    }
+  store.audit_pinned = true
+  if store.audit_webhook_url.len > 0 {
+    emit_audit_webhook(store.audit_webhook_url, "system", "vault_unseal", "sys/unseal", "ok", "unsealed", eh, ts)
   }
   return true
 }
@@ -428,8 +548,12 @@ fn emit_audit_webhook(url: str, subject: str, action: str, path: str, outcome: s
 const AuditV2Prefix: str = "v2:"
 
 fn audit_key(store: *const DialStore) [32]u8 {
+  return audit_key_of(&store.master_key)
+}
+
+fn audit_key_of(mk: *const [32]u8) [32]u8 {
   k: [32]u8
-  _ = hmac.sha256(k[..], store.master_key[..], "dial:audit-chain:v2")
+  _ = hmac.sha256(k[..], mk.*[..], "dial:audit-chain:v2")
   return k
 }
 
@@ -473,7 +597,16 @@ struct AuditHead {
   mac: str,
 }
 
+fn table_exists(store: *const DialStore, name: str) bool!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, name)
+  return try sq.next(&q.statement)
+}
+
 fn load_audit_head(arena: *mem.Arena, store: *const DialStore) AuditHead!io.IoErr {
+  // A database an earlier release wrote, opened read-only, has no audit_head table yet.
+  if !(try table_exists(store, "audit_head")) { return AuditHead{} }
   q := try sq.prepare(store.db, "SELECT last_id, last_hash, entry_count, mac FROM audit_head WHERE id = 1")
   defer sq.finalize(&q.statement)
   if !(try sq.next(&q.statement)) { return AuditHead{} }
@@ -510,6 +643,7 @@ fn audit_append(a: *mem.Arena, store: *const DialStore, key: *const [32]u8, subj
     // vault has v2 rows or a v2 canary (rows rewritten as legacy cannot be adopted then).
     if store.audit_pinned { fail .PermissionDenied }
     if try audit_has_v2_rows(store) { fail .PermissionDenied }
+    if try store_has_v2_data(store) { fail .PermissionDenied }
     lq := try sq.prepare(store.db, "SELECT id, entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
     defer sq.finalize(&lq.statement)
     if try sq.next(&lq.statement) {
@@ -710,6 +844,10 @@ pub fn verify_audit_chain(arena: *mem.Arena, store: *const DialStore) AuditVerif
     }
   } else if seen_v2 || store.audit_pinned {
     return audit_broken(arena, mode, checked, last_id, "audit head missing: the chain's authenticated head was deleted")
+  } else if store_has_v2_data(store) catch false {
+    // Only dial 0.3.0 or later writes dial-v2 data, and it keys the chain first: an
+    // unkeyed log beside such data had its keyed rows, head and canary rolled back.
+    return audit_broken(arena, mode, checked, last_id, strings.format(arena, "audit head missing: {}", UnsealRollbackRefusal))
   } else if checked > 0 {
     note = "no authenticated head yet: entries were written by an earlier release with unkeyed hashes; the next audited operation adds one"
   }
@@ -756,6 +894,16 @@ pub fn create_token_raw(
   try sq.bind_i64(&prep.statement, 6, now)
   _ = try sq.step(&prep.statement)
   return TokenRecord{ id: id, subject: subject, policies: policies, token_hash: th, expires_at: exp, revoked: false, created_at: now }
+}
+
+// Whether an active (unrevoked, unexpired) token already carries `subject`.
+pub fn subject_in_use(store: *const DialStore, subject: str) bool!io.IoErr {
+  try require_unsealed(store)
+  q := try sq.prepare(store.db, "SELECT 1 FROM tokens WHERE subject = ? AND revoked = 0 AND (expires_at = 0 OR expires_at >= ?) LIMIT 1")
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, subject)
+  try sq.bind_i64(&q.statement, 2, now_unix_secs())
+  return try sq.next(&q.statement)
 }
 
 pub fn lookup_token(arena: *mem.Arena, store: *const DialStore, raw_token: str) TokenRecord!io.IoErr {
@@ -1037,7 +1185,7 @@ fn load_transit_versions_json(arena: *mem.Arena, store: *const DialStore, name: 
 // exists returns it unchanged, unless a different type was asked for (AlreadyExists).
 pub fn transit_create_key(arena: *mem.Arena, store: *const DialStore, name: str, key_type: str) TransitKeyRecord!io.IoErr {
   try require_unsealed(store)
-  if name.len == 0 { fail .InvalidInput }
+  try validate_path_name(name, false)
   kt := try transit_validate_type(key_type)
   empty_tk := TransitKeyRecord{}
   existing := transit_get_key_meta(arena, store, name) catch empty_tk
@@ -1404,7 +1552,8 @@ pub fn vault_upsert_item(arena: *mem.Arena, store: *const DialStore, item: *cons
   id := item.id
   if id.len == 0 { id = strings.format(arena, "itm_{}", try random_hex(arena, 8)) }
   owner := item.owner
-  if owner.len == 0 { owner = "root" }
+  // An empty subject owns nothing: it is never treated as root.
+  if owner.len == 0 { fail .PermissionDenied }
   existing := try vault_item_owner(arena, store, id)
   if existing.len > 0 && !bytes.equal(existing, owner) {
     if !see_all { fail .PermissionDenied }
@@ -1442,16 +1591,30 @@ pub fn vault_upsert_item(arena: *mem.Arena, store: *const DialStore, item: *cons
   return id
 }
 
+// Reads one item row. When `reveal`, a field that fails to decrypt fails the whole read
+// with InvalidInput. A listing (`reveal` false) never fails on one bad item: the
+// unreadable fields are left out and `corrupt` is set, so one item cannot hide the rest.
 fn vault_row(arena: *mem.Arena, store: *const DialStore, st: *const sq.Statement, reveal: bool) PersonalItemRecord!io.IoErr {
   id := sq.text(arena, st, 0)
   ow := sq.text(arena, st, 1)
-  sec_plain: str = ""
-  notes_plain: str = ""
-  if reveal {
-    sec_plain = try vault_open_field(arena, store, ow, id, "secret", sq.text(arena, st, 6))
-    notes_plain = try vault_open_field(arena, store, ow, id, "notes", sq.text(arena, st, 8))
+  corrupt := false
+  sec_plain := vault_open_field(arena, store, ow, id, "secret", sq.text(arena, st, 6)) catch {
+    corrupt = true
+    break ""
   }
-  totp_plain := try vault_open_field(arena, store, ow, id, "totp", sq.text(arena, st, 7))
+  totp_plain := vault_open_field(arena, store, ow, id, "totp", sq.text(arena, st, 7)) catch {
+    corrupt = true
+    break ""
+  }
+  notes_plain := vault_open_field(arena, store, ow, id, "notes", sq.text(arena, st, 8)) catch {
+    corrupt = true
+    break ""
+  }
+  if reveal && corrupt { fail .InvalidInput }
+  if !reveal {
+    sec_plain = ""
+    notes_plain = ""
+  }
   return PersonalItemRecord{
     id: id,
     owner: ow,
@@ -1464,12 +1627,14 @@ fn vault_row(arena: *mem.Arena, store: *const DialStore, st: *const sq.Statement
     notes: notes_plain,
     favorite: sq.integer(st, 9) != 0,
     updated_at: sq.integer(st, 10),
+    corrupt: corrupt,
   }
 }
 
 // Lists the items `owner` holds, or every item when `see_all`.
 pub fn vault_list_items(arena: *mem.Arena, store: *const DialStore, owner: str, see_all: bool, reveal: bool) []PersonalItemRecord!io.IoErr {
   try require_unsealed(store)
+  if owner.len == 0 { fail .PermissionDenied }
   all_i: i64 = 0
   if see_all { all_i = 1 }
   q := try sq.prepare(
@@ -1486,9 +1651,11 @@ pub fn vault_list_items(arena: *mem.Arena, store: *const DialStore, owner: str, 
   return rows.items
 }
 
-// Reveals item `id` for `owner` (any owner when `see_all`); NotFound otherwise.
+// Reveals item `id` for `owner` (any owner when `see_all`); NotFound otherwise, and
+// InvalidInput when a field of the item does not decrypt.
 pub fn vault_get_item(arena: *mem.Arena, store: *const DialStore, id: str, owner: str, see_all: bool) PersonalItemRecord!io.IoErr {
   try require_unsealed(store)
+  if owner.len == 0 { fail .PermissionDenied }
   all_i: i64 = 0
   if see_all { all_i = 1 }
   q := try sq.prepare(
@@ -1506,6 +1673,7 @@ pub fn vault_get_item(arena: *mem.Arena, store: *const DialStore, id: str, owner
 // Deletes item `id` held by `owner` (any owner when `see_all`); NotFound otherwise.
 pub fn vault_delete_item(store: *const DialStore, id: str, owner: str, see_all: bool) !io.IoErr {
   try require_unsealed(store)
+  if owner.len == 0 { fail .PermissionDenied }
   all_i: i64 = 0
   if see_all { all_i = 1 }
   prep := try sq.prepare(store.db, "DELETE FROM personal_items WHERE id = ? AND (owner = ? OR ? = 1)")

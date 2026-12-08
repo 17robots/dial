@@ -12,7 +12,9 @@ Open `http://<dial-host>:8200/ui` and select the **Personal Vault & 2FA** tab:
 
 ## Ownership
 
-Each item belongs to the token subject that created it. Other tokens cannot list, reveal, overwrite or delete it: reveal and delete answer `404`, and overwriting another owner's id answers `403`. An `admin` token sees and can edit every item, and an edit keeps the original owner. An item whose stored ciphertext fails to authenticate is reported as an error, not shown with an empty password.
+Each item belongs to the token subject that created it. Other tokens cannot list, reveal, overwrite or delete it: reveal and delete answer `404`, and overwriting another owner's id answers `403`. An `admin` token sees and can edit every item, and an edit keeps the original owner. Tokens that share a subject share its items. A token created without a subject gets one of its own (`tok-<id>`); giving a subject another active token already holds needs `--shared-subject`. A token with an empty subject gets `403`.
+
+An item whose stored ciphertext fails to authenticate is never shown with an empty password. A listing still returns it, without the unreadable fields and with `"corrupt": true` (the web console marks it "cannot be decrypted"), so one damaged item does not hide the rest. Revealing it answers `409` with "item <id> cannot be decrypted; delete it and re-create it". Its owner, or `admin`, can delete it (`dial vault rm <id>`).
 
 ## CLI Usage
 
@@ -27,6 +29,7 @@ dial vault add "GitHub" --user matt --pass "$(dial gen 24)" --url "https://githu
 # List & retrieve saved entries (automatically computes the current 6-digit TOTP code!)
 dial vault list
 dial vault get <id>
+dial vault rm <id>
 
 # Compute any live RFC 6238 TOTP code directly from a Base32 secret or otpauth:// URI
 dial totp "JBSWY3DPEHPK3PXP"

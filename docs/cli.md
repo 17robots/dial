@@ -28,7 +28,7 @@ dial pki      init [--cn NAME] [--force] | ca | issue | certs | revoke ...
 dial vault    list|add|get|rm ...
 dial totp     <base32-or-otpauth-uri>
 dial gen      [length] [--no-symbols] [--hex]
-dial token    create|list|revoke ...
+dial token    create [--subject S] [--shared-subject] [--policies P] [--ttl SECS] | list | revoke <id>
 dial audit    [--verify [--state PATH]]
 ```
 
@@ -48,6 +48,12 @@ A token's `policies` is a comma-separated list. Each entry is one of:
 | `<cap>:<prefix>` | That capability on paths the prefix covers |
 
 Capabilities: `read` and `write` (KV secrets, and the caller's own personal vault items through the path `vault`), `transit`, `pki` (issue, list and revoke certificates), and `audit` (`/v1/audit`, `/v1/audit/verify`). Creating tokens, listing every KV namespace (`/v1/kv/list` without `ns`) and `/v1/pki/init` need `admin`.
+
+`pki` lets a token issue Door access certificates (`/v1/pki/access-cert`) only for its own subject and principal; `admin` may issue them for any subject.
+
+Subjects: `dial token create` without `--subject` gives the token a subject of its own, `tok-<id>`. Tokens that share a subject share that subject's personal vault items, so creating a token with a subject another active token already holds answers `409` unless you pass `--shared-subject` (`"shared_subject": true`). A token with an empty subject owns no personal vault items and gets `403` there.
+
+Transit key names and personal vault item ids in URL paths are percent-decoded once, so `app:kek` and `app%3Akek` name the same key. A malformed escape (`%zz`, a truncated `%4`) answers `400`, as does a key name that decodes to contain `/` or a control character.
 
 Paths: KV secrets are `<namespace>/<path>`, and listing a namespace checks `<namespace>/`. Transit keys are `transit/<key>`. In a `transit:` rule, a prefix without `transit/` gets it added, so `transit:app` means `transit:transit/app`.
 

@@ -75,4 +75,9 @@ curl -s -X POST "$DIAL_ADDR/v1/pki/access-cert" \
   -d '{"subject":"alice","targets":["trackr-db","nas-1"],"ttl_secs":300}' > alice.cert.json
 ```
 
+Who a certificate may name depends on the caller's token:
+
+- A token with `pki` but not `admin` issues only for itself. `subject` defaults to the token's subject and `principal` to the subject, and both must equal the token's subject. Any other value answers `403`, so a `pki` token cannot mint access for `root` or another service.
+- An `admin` token may set any `subject` and `principal`, as in the example above.
+
 When `door server` starts with `--dial-addr http://10.20.0.10:8200`, it automatically fetches Dial's Ed25519 Root CA public key and verifies `X-Door-Cert` headers with zero shared secrets.

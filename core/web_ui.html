@@ -144,6 +144,10 @@
           <button class="btn primary" onclick="putKv()">Save Secret</button>
         </div>
       </div>
+      <div class="row" style="margin-bottom:10px;">
+        <input id="kv-list-ns" placeholder="Namespace to list (admin: blank lists all)" style="min-width:280px;" onkeydown="if (event.key === 'Enter') refreshAll()" />
+        <button class="btn" onclick="refreshAll()">List</button>
+      </div>
       <table>
         <thead><tr><th>Namespace / Path</th><th>Version</th><th>TTL / Expiry</th><th>Updated By</th><th>Actions</th></tr></thead>
         <tbody id="tbl-kv"></tbody>
@@ -216,7 +220,8 @@
       <div class="card">
         <h3>Mint Path-Scoped RBAC Token</h3>
         <div class="row">
-          <input id="tok-sub" placeholder="Subject (e.g. ci-deploy)" />
+          <input id="tok-sub" placeholder="Subject (blank: a new one of its own)" />
+          <label class="sub" title="Tokens with the same subject share its personal vault items"><input id="tok-shared" type="checkbox" /> shared subject</label>
           <input id="tok-pol" placeholder="Policies (e.g. read:prod/,transit)" value="read,transit" style="min-width:240px;" />
           <input id="tok-ttl" type="number" value="86400" style="width:120px;" />
           <button class="btn primary" onclick="mintToken()">Mint Token</button>
@@ -245,6 +250,7 @@
 <script>
 let token = sessionStorage.getItem("dial_token") || "";
 let vaultItems = [];
+let vaultError = "";
 let totpTimer = null;
 
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -254,6 +260,13 @@ function toast(m) {
   el.textContent = m; el.classList.remove("hidden");
   clearTimeout(el._t); el._t = setTimeout(() => el.classList.add("hidden"), 4000);
 }
+// A button action whose request fails (401, 403, 409...) says so instead of failing silently.
+window.addEventListener("unhandledrejection", e => { const r = e.reason; toast("Error: " + ((r && r.message) || r)); });
+// A table row that shows an API error (401, 403, 503...) instead of an empty table.
+function errRow(cols, msg) { return `<tr><td colspan="${cols}"><span class="badge err">error</span> ${esc(msg)}</td></tr>`; }
+// For Promise.all: keep a failed request's message instead of swallowing it.
+function soft(p) { return p.catch(e => ({ __err: e.message || String(e) })); }
+
 async function api(method, path, body) {
   const headers = {};
   if (token) { headers["Authorization"] = "Bearer " + token; headers["X-Vault-Token"] = token; }
@@ -422,7 +435,7 @@ function renderVault() {
       ? `<span class="totp-pill" title="Click to copy TOTP" onclick="copyText('${esc(x.totp_code)}','2FA code')">${esc(x.totp_code.slice(0,3))} ${esc(x.totp_code.slice(3))}<span class="totp-sec">${x.totp_remaining}s</span></span>`
       : `<span class="sub">—</span>`;
     return `<tr>
-      <td><b>${esc(x.title)}</b> <span class="badge">${esc(x.folder)}</span></td>
+      <td><b>${esc(x.title)}</b> <span class="badge">${esc(x.folder)}</span>${x.corrupt ? ' <span class="badge err" title="A field of this item does not decrypt; delete it and re-create it">cannot be decrypted</span>' : ''}</td>
       <td class="mono">${esc(x.username)}</td>
       <td class="mono">${esc(x.url)}</td>
       <td>${totpHtml}</td>
@@ -432,6 +445,7 @@ function renderVault() {
       </td>
     </tr>`;
   }).join("") : `<tr><td colspan="5" class="sub">No password items stored yet.</td></tr>`;
+  if (vaultError) document.getElementById("tbl-vault").innerHTML = errRow(5, vaultError);
 }
 
 async function refreshVaultTotp() {
@@ -439,8 +453,9 @@ async function refreshVaultTotp() {
   try {
     const v = await api("GET", "/v1/vault/items");
     vaultItems = v.items || [];
+    vaultError = "";
     renderVault();
-  } catch (_) {}
+  } catch (e) { vaultError = e.message; renderVault(); }
 }
 
 /* --- KV Secrets --- */
@@ -542,13 +557,17 @@ async function revokeCert(serial) {
 
 /* --- Tokens & Audit --- */
 async function mintToken() {
-  const subject = document.getElementById("tok-sub").value.trim() || "service";
+  // A blank subject lets the server give the token its own ("tok-<id>").
+  const subject = document.getElementById("tok-sub").value.trim();
   const policies = document.getElementById("tok-pol").value.trim() || "read";
   const ttl_secs = parseInt(document.getElementById("tok-ttl").value, 10) || 0;
-  const r = await api("POST", "/v1/auth/token/create", { subject, policies, ttl_secs });
+  const shared_subject = document.getElementById("tok-shared").checked;
+  let r;
+  try { r = await api("POST", "/v1/auth/token/create", { subject, policies, ttl_secs, shared_subject }); }
+  catch (e) { toast("Mint failed: " + e.message); return; }
   const pre = document.getElementById("tok-out");
   pre.classList.remove("hidden");
-  pre.textContent = `Token (shown once): ${r.token}\nID: ${r.id} · Policies: ${r.policies}`;
+  pre.textContent = `Token (shown once): ${r.token}\nID: ${r.id} · Subject: ${r.subject} · Policies: ${r.policies}`;
   refreshAll();
 }
 async function revokeToken(id) {
@@ -570,16 +589,20 @@ async function verifyAudit() {
 async function refreshAll() {
   if (!token) return;
   try {
+    // Listing every namespace needs admin; any other token lists one namespace it can read.
+    const kvNs = document.getElementById("kv-list-ns").value.trim();
+    const kvPath = kvNs ? `/v1/kv/list?ns=${encodeURIComponent(kvNs)}` : "/v1/kv/list";
     const [v, kv, tr, ca, certs, toks, aud] = await Promise.all([
-      api("GET", "/v1/vault/items").catch(() => ({ items: [] })),
-      api("GET", "/v1/kv/list").catch(() => ({ secrets: [] })),
-      api("GET", "/v1/transit/keys").catch(() => ({ keys: [] })),
-      api("GET", "/v1/pki/ca").catch(() => ({ cert_pem: "" })),
-      api("GET", "/v1/pki/certs").catch(() => ({ certs: [] })),
-      api("GET", "/v1/auth/tokens").catch(() => ({ tokens: [] })),
-      api("GET", "/v1/audit").catch(() => ({ audit: [] })),
+      soft(api("GET", "/v1/vault/items")),
+      soft(api("GET", kvPath)),
+      soft(api("GET", "/v1/transit/keys")),
+      soft(api("GET", "/v1/pki/ca")),
+      soft(api("GET", "/v1/pki/certs")),
+      soft(api("GET", "/v1/auth/tokens")),
+      soft(api("GET", "/v1/audit")),
     ]);
     vaultItems = v.items || [];
+    vaultError = v.__err || "";
     renderVault();
 
     document.getElementById("tbl-kv").innerHTML = (kv.secrets || []).map(s => `<tr>
@@ -593,6 +616,7 @@ async function refreshAll() {
         <button class="btn danger" onclick="deleteKv('${esc(s.namespace)}','${esc(s.path)}')">Delete</button>
       </td>
     </tr>`).join("") || `<tr><td colspan="5" class="sub">No KV secrets stored yet.</td></tr>`;
+    if (kv.__err) document.getElementById("tbl-kv").innerHTML = errRow(5, kvNs ? kv.__err : `${kv.__err} (listing every namespace needs admin; enter a namespace above)`);
 
     document.getElementById("tbl-transit").innerHTML = (tr.keys || []).map(k => `<tr>
       <td class="mono"><b>${esc(k.name)}</b></td>
@@ -600,8 +624,10 @@ async function refreshAll() {
       <td class="mono">v${k.latest_version}</td>
       <td><button class="btn" onclick="rotateTransitKey('${esc(k.name)}')">Rotate</button></td>
     </tr>`).join("") || `<tr><td colspan="4" class="sub">No transit keys created yet.</td></tr>`;
+    if (tr.__err) document.getElementById("tbl-transit").innerHTML = errRow(4, tr.__err);
 
     if (ca.cert_pem) document.getElementById("ca-pem").textContent = ca.cert_pem;
+    else if (ca.__err) document.getElementById("ca-pem").textContent = "(" + ca.__err + ")";
     document.getElementById("tbl-certs").innerHTML = (certs.certs || []).map(c => `<tr>
       <td class="mono">#${c.serial}</td>
       <td class="mono"><b>${esc(c.common_name)}</b></td>
@@ -611,6 +637,7 @@ async function refreshAll() {
       <td><span class="badge ${c.revoked ? 'err' : 'ok'}">${c.revoked ? 'revoked' : 'active'}</span></td>
       <td>${c.revoked ? '' : `<button class="btn danger" onclick="revokeCert(${c.serial})">Revoke</button>`}</td>
     </tr>`).join("") || `<tr><td colspan="7" class="sub">No certificates issued yet.</td></tr>`;
+    if (certs.__err) document.getElementById("tbl-certs").innerHTML = errRow(7, certs.__err);
 
     document.getElementById("tbl-tokens").innerHTML = (toks.tokens || []).map(t => `<tr>
       <td class="mono">${esc(t.id)}</td>
@@ -620,6 +647,7 @@ async function refreshAll() {
       <td><span class="badge ${t.revoked ? 'err' : 'ok'}">${t.revoked ? 'revoked' : 'active'}</span></td>
       <td>${t.revoked || t.id === 'root' ? '' : `<button class="btn danger" onclick="revokeToken('${esc(t.id)}')">Revoke</button>`}</td>
     </tr>`).join("");
+    if (toks.__err) document.getElementById("tbl-tokens").innerHTML = errRow(6, toks.__err);
 
     document.getElementById("tbl-audit").innerHTML = (aud.audit || []).map(a => `<tr>
       <td class="mono">#${a.id}</td>
@@ -630,6 +658,7 @@ async function refreshAll() {
       <td>${esc(a.detail)}</td>
       <td class="mono" style="color:var(--purple)">${esc((a.entry_hash || "").slice(0, 14))}…</td>
     </tr>`).join("");
+    if (aud.__err) document.getElementById("tbl-audit").innerHTML = errRow(7, aud.__err);
   } catch (e) { toast("Refresh error: " + e.message); }
 }
 

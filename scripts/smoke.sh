@@ -164,6 +164,84 @@ expect_code 400 POST /v1/transit/decrypt/app "$DIAL_TOKEN" "{\"ciphertext\":\"${
 expect_code 400 POST /v1/transit/decrypt/app "$DIAL_TOKEN" "{\"ciphertext\":\"${CT/vault:v1:/vault:v+1:}\"}"
 echo "[PASS] TTL bounds, transit key types and canonical ciphertext versions enforced"
 
+# 9b. Path names are percent-decoded once: a raw "app:kek" and the CLI's encoded "app%3Akek"
+#     reach the same key; malformed escapes, '/' and NUL in key names are 400.
+"$DIAL_BIN" transit create 'app:kek' >/dev/null
+CT_CLI="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["data"]["ciphertext"])' "$("$DIAL_BIN" transit encrypt 'app:kek' 'colon-key')")"
+expect_code 200 POST '/v1/transit/decrypt/app:kek' "$DIAL_TOKEN" "{\"ciphertext\":\"$CT_CLI\"}"
+jget data plaintext | grep '^Y29sb24ta2V5$' >/dev/null
+expect_code 200 POST '/v1/transit/encrypt/app:kek' "$DIAL_TOKEN" '{"plaintext":"cmF3"}'
+CT_RAW="$(jget data ciphertext)"
+"$DIAL_BIN" transit decrypt 'app:kek' "$CT_RAW" | grep '"plaintext":"cmF3"' >/dev/null
+expect_code 200 GET /v1/transit/keys "$DIAL_TOKEN"
+N_KEK="$(python3 -c 'import json,sys; ks=[k["name"] for k in json.load(open(sys.argv[1]))["keys"]]; print(sum(1 for k in ks if "kek" in k and k.startswith("app") and k != "app-admin-kek"))' "$TMP_DIR/resp")"
+[[ "$N_KEK" == "1" ]] || { echo "[FAIL] app:kek is listed $N_KEK times: $(cat "$TMP_DIR/resp")" >&2; exit 1; }
+expect_code 400 POST '/v1/transit/encrypt/app%zz' "$DIAL_TOKEN" '{"plaintext":"aGk="}'
+expect_code 400 POST '/v1/transit/encrypt/app%4' "$DIAL_TOKEN" '{"plaintext":"aGk="}'
+expect_code 400 POST '/v1/transit/keys/a%2Fb' "$DIAL_TOKEN" '{}'
+expect_code 400 POST '/v1/transit/keys/a%00b' "$DIAL_TOKEN" '{}'
+expect_code 200 POST /v1/vault/items "$DIAL_TOKEN" '{"id":"me@site","title":"Site","secret":"at-pw"}'
+"$DIAL_BIN" vault get me@site | grep '"secret":"at-pw"' >/dev/null
+expect_code 400 GET '/v1/vault/items/me%zz/reveal' "$DIAL_TOKEN"
+echo "[PASS] transit key names and vault item ids are percent-decoded once; malformed names are 400"
+
+# 9c. One personal vault item that no longer decrypts (its secret is another item's envelope)
+#     does not break the list; revealing it is a clear error; its owner and admin can delete it.
+corrupt_item() {
+  expect_code 200 POST /v1/vault/items "$ALICE" "{\"title\":\"$1\",\"secret\":\"x\"}"
+  local bad; bad="$(jget id)"
+  python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1], timeout=10); c.execute("UPDATE personal_items SET secret_enc = (SELECT secret_enc FROM personal_items WHERE id = ?) WHERE id = ?", (sys.argv[2], sys.argv[3])); c.commit()' "$TMP_DIR/vault.db" "$ITEM" "$bad"
+  echo "$bad"
+}
+BAD_ITEM="$(corrupt_item Broken)"
+expect_code 200 GET /v1/vault/items "$ALICE"
+python3 -c 'import json,sys; it={i["id"]: i for i in json.load(open(sys.argv[1]))["items"]}; assert it[sys.argv[2]].get("corrupt") is True and not it[sys.argv[3]].get("corrupt"), it' "$TMP_DIR/resp" "$BAD_ITEM" "$ITEM"
+expect_code 409 GET "/v1/vault/items/$BAD_ITEM/reveal" "$ALICE"
+jget error | grep "cannot be decrypted; delete it and re-create it" >/dev/null
+expect_code 200 GET "/v1/vault/items/$ITEM/reveal" "$ALICE"
+expect_code 200 DELETE "/v1/vault/items/$BAD_ITEM" "$ALICE"
+BAD_ITEM2="$(corrupt_item Broken2)"
+expect_code 200 DELETE "/v1/vault/items/$BAD_ITEM2" "$DIAL_TOKEN"
+echo "[PASS] an undecryptable vault item is listed as corrupt, reveals a clear error, and can be deleted"
+
+# 9d. A pki token issues Door access certs only for its own subject and principal; admin for anyone.
+expect_code 403 POST /v1/pki/access-cert "$PKI_TOK" '{"subject":"root"}'
+expect_code 403 POST /v1/pki/access-cert "$PKI_TOK" '{"principal":"root"}'
+expect_code 200 POST /v1/pki/access-cert "$PKI_TOK" '{}'
+expect_code 200 POST /v1/pki/access-cert "$PKI_TOK" '{"subject":"pki-only","principal":"pki-only"}'
+expect_code 200 POST /v1/pki/access-cert "$DIAL_TOKEN" '{"subject":"root","principal":"deploy"}'
+echo "[PASS] access certs: non-admin tokens may only name themselves"
+
+# 9e. Token subjects: none given means a subject of its own; reusing an active one needs
+#     shared_subject; an empty subject owns no personal vault items (it is never root).
+"$DIAL_BIN" token create --policies 'read,write' > "$TMP_DIR/resp"
+jget subject | grep '^tok-tok_' >/dev/null
+OWN_TOK="$(jget token)"
+expect_code 200 GET /v1/vault/items "$OWN_TOK"
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["items"] == []' "$TMP_DIR/resp"
+expect_code 409 POST /v1/auth/token/create "$DIAL_TOKEN" '{"subject":"alice","policies":"read"}'
+expect_code 200 POST /v1/auth/token/create "$DIAL_TOKEN" '{"subject":"alice","policies":"read","shared_subject":true}'
+ALICE2="$(jget token)"
+expect_code 200 GET "/v1/vault/items/$ITEM/reveal" "$ALICE2"
+python3 -c 'import hashlib,sqlite3,sys,time; c=sqlite3.connect(sys.argv[1], timeout=10); c.execute("INSERT INTO tokens (id, subject, policies, token_hash, created_at) VALUES (?, ?, ?, ?, ?)", ("tok_nosubj", "", "read,write", hashlib.sha256(b"dlt1.nosubj").hexdigest(), int(time.time()))); c.commit()' "$TMP_DIR/vault.db"
+expect_code 403 GET /v1/vault/items 'dlt1.nosubj'
+expect_code 403 POST /v1/vault/items 'dlt1.nosubj' '{"title":"x","secret":"y"}'
+expect_code 403 GET "/v1/vault/items/$ITEM/reveal" 'dlt1.nosubj'
+echo "[PASS] token subjects are unique unless shared_subject; an empty subject owns nothing"
+
+# 9f. The web console lists one namespace for non-admin tokens and shows API errors.
+expect_code 200 GET /ui ""
+grep 'kv-list-ns' "$TMP_DIR/resp" >/dev/null
+grep '/v1/kv/list?ns=' "$TMP_DIR/resp" >/dev/null
+if grep 'catch(() => ({' "$TMP_DIR/resp" >/dev/null; then echo "[FAIL] the web console still swallows API errors" >&2; exit 1; fi
+echo "[PASS] web console: KV namespace input; API errors are shown"
+
+# 9g. self-update to a release older than 0.3.0 warns and needs --force (no network is touched).
+if "$DIAL_BIN" self-update 0.2.4 >"$TMP_DIR/su.out" 2>&1; then echo "[FAIL] self-update 0.2.4 ran without --force" >&2; exit 1; fi
+grep 'cannot unseal a vault' "$TMP_DIR/su.out" >/dev/null
+grep -- '--force' "$TMP_DIR/su.out" >/dev/null
+echo "[PASS] self-update below 0.3.0 warns and requires --force"
+
 # 10. A sealed vault answers 503 to everything but health/init/unseal/seal.
 "$DIAL_BIN" seal >/dev/null
 expect_code 503 POST /v1/kv/delete "$DIAL_TOKEN" '{"namespace":"prod","path":"api_secret"}'
@@ -177,6 +255,21 @@ expect_code 503 GET /metrics ""
 expect_code 200 GET /v1/sys/health ""
 "$DIAL_BIN" audit --verify --state "$TMP_DIR/vault.db" | grep '"mode":"structure"' >/dev/null
 echo "[PASS] sealed vault refuses every data operation with 503"
+
+# 10b. Offline verify opens the database read-only: it works on a 0444 copy in a read-only
+#      directory and changes nothing.
+mkdir "$TMP_DIR/ro"
+cp "$TMP_DIR/vault.db" "$TMP_DIR/ro/copy.db"
+chmod 0444 "$TMP_DIR/ro/copy.db"
+SUM_BEFORE="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TMP_DIR/ro/copy.db")"
+chmod 0555 "$TMP_DIR/ro"
+RO_OUT="$("$DIAL_BIN" audit --verify --state "$TMP_DIR/ro/copy.db" || true)"
+chmod 0755 "$TMP_DIR/ro"
+echo "$RO_OUT" | grep '"ok":true' >/dev/null || { echo "[FAIL] read-only verify: $RO_OUT" >&2; exit 1; }
+RO_MODE="$(stat -c '%a' "$TMP_DIR/ro/copy.db" 2>/dev/null || stat -f '%Lp' "$TMP_DIR/ro/copy.db")"
+SUM_AFTER="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TMP_DIR/ro/copy.db")"
+[[ "$RO_MODE" == "444" && "$SUM_BEFORE" == "$SUM_AFTER" ]] || { echo "[FAIL] verify changed the copy (mode $RO_MODE)" >&2; exit 1; }
+echo "[PASS] audit --verify --state opens read-only and leaves the file untouched"
 
 # 11. Unseal rejects garbage and duplicate shares without losing progress.
 expect_code 400 POST /v1/sys/unseal "" '{"share":"garbage"}'
