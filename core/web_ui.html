@@ -58,8 +58,9 @@
 <header>
   <div class="brand">
     <span>DIAL</span>
-    <span class="badge">Secrets · KMS · PKI · Vault v0.1</span>
+    <span class="badge">Secrets · KMS · PKI · Vault v0.2</span>
     <span id="hdr-seal" class="badge warn">checking…</span>
+    <span id="hdr-auto" class="badge hidden"></span>
   </div>
   <div class="row">
     <button id="btn-seal" class="btn danger hidden" onclick="sealVault()">Seal Vault</button>
@@ -138,6 +139,7 @@
           <input id="kv-ns" placeholder="Namespace" value="prod" style="width:130px;" />
           <input id="kv-path" placeholder="Path (e.g. api/db_url)" style="min-width:220px;" />
           <input id="kv-val" type="password" placeholder="Secret value..." style="flex:1;min-width:220px;" />
+          <button class="btn" onclick="genPassInto('kv-val')">Generate</button>
           <input id="kv-ttl" type="number" placeholder="TTL secs (0=none)" value="0" style="width:140px;" />
           <button class="btn primary" onclick="putKv()">Save Secret</button>
         </div>
@@ -285,6 +287,12 @@ async function checkHealth() {
     return;
   }
   b.className = "badge ok"; b.textContent = "UNSEALED";
+  const ab = document.getElementById("hdr-auto");
+  if (h.auto_unseal && h.auto_unseal_mode) {
+    ab.className = "badge ok"; ab.textContent = "Auto-Unseal: " + h.auto_unseal_mode;
+  } else {
+    ab.className = "badge hidden";
+  }
   if (token) {
     try { await api("GET", "/v1/kv/list"); enterApp(); } catch (_) { showView("login"); }
   } else {
@@ -452,6 +460,17 @@ async function revealKv(ns, path) {
   await navigator.clipboard?.writeText(r.value || "");
   toast(`${ns}/${path} (v${r.version}): copied to clipboard`);
 }
+async function rotateKv(ns, path) {
+  const chars = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_=+";
+  const arr = new Uint8Array(24);
+  crypto.getRandomValues(arr);
+  const generated = [...arr].map(x => chars[x % chars.length]).join("");
+  const nextVal = prompt(`Rotate ${ns}/${path} (leave generated value or type your own):`, generated);
+  if (nextVal === null || !nextVal.length) return;
+  const r = await api("POST", "/v1/kv", { namespace: ns, path, value: nextVal, ttl_secs: 0 });
+  toast(`Rotated ${ns}/${path} -> v${r.version} (desk workloads auto-roll on dial:// watch)`);
+  refreshAll();
+}
 async function deleteKv(ns, path) {
   if (!confirm(`Delete ${ns}/${path}?`)) return;
   await api("POST", "/v1/kv/delete", { namespace: ns, path });
@@ -558,12 +577,13 @@ async function refreshAll() {
     renderVault();
 
     document.getElementById("tbl-kv").innerHTML = (kv.secrets || []).map(s => `<tr>
-      <td class="mono"><b>${esc(s.namespace)}/${esc(s.path)}</b></td>
+      <td class="mono"><b>${esc(s.namespace)}/${esc(s.path)}</b> <span class="sub" style="cursor:pointer;" title="Click to copy desk dial:// ref" onclick="copyText('dial://${esc(s.namespace)}/${esc(s.path)}','dial:// ref')">(dial://${esc(s.namespace)}/${esc(s.path)})</span></td>
       <td class="mono">v${s.version}</td>
       <td class="mono">${s.expires_at ? fmtTime(s.expires_at) : 'permanent'}</td>
       <td class="mono">${esc(s.created_by)}</td>
       <td class="row">
         <button class="btn primary" onclick="revealKv('${esc(s.namespace)}','${esc(s.path)}')">Copy</button>
+        <button class="btn success" onclick="rotateKv('${esc(s.namespace)}','${esc(s.path)}')">Rotate</button>
         <button class="btn danger" onclick="deleteKv('${esc(s.namespace)}','${esc(s.path)}')">Delete</button>
       </td>
     </tr>`).join("") || `<tr><td colspan="5" class="sub">No KV secrets stored yet.</td></tr>`;

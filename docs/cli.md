@@ -6,24 +6,26 @@
 | :--- | :--- | :--- |
 | `DIAL_ADDR` | `http://127.0.0.1:8200` | Dial server base URL |
 | `DIAL_TOKEN` | *(none)* | Authentication token (sent via `X-Vault-Token` / `Authorization: Bearer`) |
+| `DIAL_AUTO_UNSEAL_KEYFILE` | *(none)* | Path to 0600 keyfile for unattended reboot auto-unseal |
+| `DIAL_AUTO_UNSEAL_TPM` | *(none)* | Set to `1` to auto-unseal via Linux TPM 2.0 (`/dev/tpmrm0`) |
 
 ## Commands
 
 ```text
-dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--root-token TOK] [--state PATH] [--ui]
+dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--root-token TOK] [--state PATH] [--ui] [--auto-unseal-keyfile P | --auto-unseal-tpm]
 dial init     [--shares 5] [--threshold 3] [--server URL]
 dial unseal   <share> [--server URL]
 dial seal     [--server URL --token TOK]
 dial status   [--server URL]
 dial kv       set|get|list|rm <ns/path> [value] [--ttl SECS]
-dial run      [--ns prod] [--server URL --token TOK] -- <cmd...>
+dial run      [--ns prod | --file f.dcf --key-file K] -- <cmd...>
 dial encrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]
 dial decrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]
 dial transit  create|encrypt|decrypt|rotate|rewrap <key> [value]
 dial pki      init|ca|issue|certs|revoke ...
 dial vault    list|add|get|rm ...
 dial totp     <base32-or-otpauth-uri>
-dial gen      [length] [--no-symbols]
+dial gen      [length] [--no-symbols] [--hex]
 dial token    create|list|revoke ...
 dial audit    [--verify]
 ```

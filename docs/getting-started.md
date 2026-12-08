@@ -7,7 +7,7 @@
 Install the prebuilt native binary via `mise`:
 
 ```bash
-mise use -g github:17robots/dial@0.1.0
+mise use -g github:17robots/dial@0.2.1
 dial version
 ```
 
@@ -61,6 +61,24 @@ dial unseal <share-3>
 # 3. Lock immediately at any time (zeros master key from memory)
 dial seal
 ```
+
+## Auto-Unseal for Unattended Reboots (TPM 2.0 or Sealed Keyfile)
+
+In homelabs or bare-metal servers where power outages shouldn't leave the vault sealed until a human logs in, enable hardware/host Auto-Unseal:
+
+```bash
+# Option A: Host-protected 0600 wrap keyfile (auto-generated on first boot)
+dial server --bind 0.0.0.0 --port 8200 --ui \
+  --state /var/lib/dial/dial.db \
+  --auto-unseal-keyfile /etc/dial/unseal.key
+
+# Option B: Linux TPM 2.0 (/dev/tpmrm0 + tpm2_unseal)
+dial server --bind 0.0.0.0 --port 8200 --ui \
+  --state /var/lib/dial/dial.db \
+  --auto-unseal-tpm --tpm-handle 0x81000001
+```
+
+First boot still prints 5-of-3 offline Shamir GF(256) recovery shares (store them offline for disaster recovery). Every subsequent reboot unwraps the barrier automatically before serving traffic and records an `auto_unseal` event in the SHA-256 audit chain.
 
 Every operation is recorded in Dial's SHA-256 tamper-evident audit chain:
 

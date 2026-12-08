@@ -24,18 +24,22 @@ dial kv rm prod/STRIPE_KEY
 Inject an entire namespace of secrets straight into a child process environment without ever writing a `.env` file to disk:
 
 ```bash
+# Inject live KV namespace from a running dial server:
 dial run --ns prod -- ./my-app serve
+
+# Or decrypt a Git-safe SOPS .dcf file straight into RAM for ANY command (dam, terraform, docker, etc.):
+dial run --file secrets/homelab.secrets.dcf --key-file ~/.homelab.sops.key -- dam apply infra/stack.dcf
 ```
 
-All keys stored under `prod/*` become uppercase environment variables inside the child process (`DATABASE_URL`, `STRIPE_KEY`, etc.).
+All keys become environment variables inside the child process without ever writing plaintext to disk.
 
 ## In-Place `.dcf` Encryption (SOPS Replacement)
 
-Keep secrets versioned right alongside your `dam` / `desk` `.dcf` files in Git. Keys stay plaintext for clean `git diff` reviews while string values are encrypted with AES-256-GCM as `ENC[dial,v1,gcm,...]`:
+Keep secrets versioned right alongside your `dam` / `desk` `.dcf` files in Git. Keys stay plaintext for clean `git diff` reviews while string values are encrypted with ChaCha20-Poly1305 AEAD as `ENC[dial-v1:...]`:
 
 ```bash
-# Generate a 32-byte key file (keep outside Git!)
-dial gen 64 --no-symbols > ~/.homelab.sops.key
+# Generate a 32-byte hex key file (keep outside Git!)
+dial gen --hex > ~/.homelab.sops.key
 chmod 600 ~/.homelab.sops.key
 
 # Encrypt all values in-place
