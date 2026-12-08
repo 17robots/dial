@@ -134,9 +134,7 @@ pub fn shamir_combine(arena: *mem.Arena, share_strs: []const str) [32]u8!io.IoEr
     }
     parsed[i] = p
   }
-  if parsed.len == 1 {
-    return parsed[0].y
-  }
+  if parsed.len == 1 { return parsed[0].y }
 
   // Precompute Lagrange basis weights L_i(0) = prod_{j != i} (x_j / (x_j ^ x_i))
   weights := mem.push_bytes(arena, parsed.len)

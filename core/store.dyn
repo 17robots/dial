@@ -17,7 +17,7 @@ use "std/net/http"
 use "std/thread/posix"
 use sq "vendor/sqlite"
 
-const DialSchemaSql: str = "CREATE TABLE IF NOT EXISTS seal_meta (id INTEGER PRIMARY KEY CHECK (id = 1), canary_enc TEXT NOT NULL, shares_n INTEGER NOT NULL, threshold_k INTEGER NOT NULL, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS kv_secrets (namespace TEXT NOT NULL, path TEXT NOT NULL, version INTEGER NOT NULL, value_enc TEXT NOT NULL, ttl_secs INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (namespace, path, version)); CREATE TABLE IF NOT EXISTS transit_keys (name TEXT PRIMARY KEY, key_type TEXT NOT NULL, latest_version INTEGER NOT NULL, min_decryption_version INTEGER NOT NULL DEFAULT 1, versions_enc TEXT NOT NULL, created_at INTEGER NOT NULL, rotated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS pki_ca (name TEXT PRIMARY KEY, common_name TEXT NOT NULL, cert_pem TEXT NOT NULL, cert_der_b64 TEXT NOT NULL, key_seed_enc TEXT NOT NULL, pub_key_b64 TEXT NOT NULL, fingerprint TEXT NOT NULL, serial_seq INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS pki_certs (serial INTEGER PRIMARY KEY, ca_name TEXT NOT NULL, common_name TEXT NOT NULL, sans TEXT NOT NULL, fingerprint TEXT NOT NULL, not_before INTEGER NOT NULL, not_after INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, subject TEXT NOT NULL, policies TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS personal_items (id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, username TEXT NOT NULL, url TEXT NOT NULL, folder TEXT NOT NULL, secret_enc TEXT NOT NULL, totp_enc TEXT NOT NULL, notes_enc TEXT NOT NULL, favorite INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT NOT NULL, action TEXT NOT NULL, path TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT '');"
+const DialSchemaSql: str = "CREATE TABLE IF NOT EXISTS seal_meta (id INTEGER PRIMARY KEY CHECK (id = 1), canary_enc TEXT NOT NULL, shares_n INTEGER NOT NULL, threshold_k INTEGER NOT NULL, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS seal_auto (id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT NOT NULL, wrapped_mk TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS kv_secrets (namespace TEXT NOT NULL, path TEXT NOT NULL, version INTEGER NOT NULL, value_enc TEXT NOT NULL, ttl_secs INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (namespace, path, version)); CREATE TABLE IF NOT EXISTS transit_keys (name TEXT PRIMARY KEY, key_type TEXT NOT NULL, latest_version INTEGER NOT NULL, min_decryption_version INTEGER NOT NULL DEFAULT 1, versions_enc TEXT NOT NULL, created_at INTEGER NOT NULL, rotated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS pki_ca (name TEXT PRIMARY KEY, common_name TEXT NOT NULL, cert_pem TEXT NOT NULL, cert_der_b64 TEXT NOT NULL, key_seed_enc TEXT NOT NULL, pub_key_b64 TEXT NOT NULL, fingerprint TEXT NOT NULL, serial_seq INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS pki_certs (serial INTEGER PRIMARY KEY, ca_name TEXT NOT NULL, common_name TEXT NOT NULL, sans TEXT NOT NULL, fingerprint TEXT NOT NULL, not_before INTEGER NOT NULL, not_after INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, subject TEXT NOT NULL, policies TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS personal_items (id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, username TEXT NOT NULL, url TEXT NOT NULL, folder TEXT NOT NULL, secret_enc TEXT NOT NULL, totp_enc TEXT NOT NULL, notes_enc TEXT NOT NULL, favorite INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT NOT NULL, action TEXT NOT NULL, path TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT '');"
 
 const CanaryPlaintext: str = "dial-master-key-verified-v1"
 
@@ -28,6 +28,7 @@ pub struct DialStore {
   initialized: bool,
   shares_n: u8,
   threshold_k: u8,
+  auto_unseal_mode: str,
   master_key: [32]u8,
   audit_webhook_url: str,
   open: bool,
@@ -161,6 +162,13 @@ pub fn open_store(arena: *mem.Arena, db_path: str) DialStore!io.IoErr {
     tk = #cast(u8, sq.integer(&q.statement, 1))
   }
 
+  auto_mode: str = ""
+  qa := try sq.prepare(db, "SELECT mode FROM seal_auto WHERE id = 1")
+  defer sq.finalize(&qa.statement)
+  if try sq.next(&qa.statement) {
+    auto_mode = sq.text(arena, &qa.statement, 0)
+  }
+
   return DialStore{
     db: db,
     db_path: strings.clone(arena, db_path),
@@ -168,6 +176,7 @@ pub fn open_store(arena: *mem.Arena, db_path: str) DialStore!io.IoErr {
     initialized: initd,
     shares_n: sn,
     threshold_k: tk,
+    auto_unseal_mode: auto_mode,
     open: true,
   }
 }
@@ -249,6 +258,47 @@ pub fn seal_vault(store: *DialStore) {
   for i in 0..32 { store.master_key[i] = 0 }
   store.sealed = true
   record_audit(store, "system", "vault_seal", "sys/seal", "ok", "sealed") catch {}
+}
+
+// Wraps the unsealed 32-byte master key under `wrap_key` (keyfile or TPM 2.0) and stores it in `seal_auto`.
+pub fn enable_auto_unseal_key(arena: *mem.Arena, store: *DialStore, mode: str, wrap_key: *const [32]u8) !io.IoErr {
+  if !store.initialized || store.sealed { fail .PermissionDenied }
+  mk_b64 := base64.encode(arena, store.master_key[..])
+  wrapped := try aead_seal_str(arena, wrap_key, "dial:auto-unseal:v1", mk_b64)
+  prep := try sq.prepare(
+    store.db,
+    "INSERT INTO seal_auto (id, mode, wrapped_mk, updated_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET mode=excluded.mode, wrapped_mk=excluded.wrapped_mk, updated_at=excluded.updated_at",
+  )
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, mode)
+  try sq.bind_text(&prep.statement, 2, wrapped)
+  try sq.bind_i64(&prep.statement, 3, now_unix_secs())
+  _ = try sq.step(&prep.statement)
+  store.auto_unseal_mode = strings.clone(arena, mode)
+  record_audit(store, "system", "auto_unseal_enable", "sys/auto-unseal", "ok", mode) catch {}
+}
+
+// Unwraps the master key from `seal_auto` using `wrap_key` and unseals the barrier automatically on boot.
+pub fn auto_unseal_with_key(arena: *mem.Arena, store: *DialStore, mode: str, wrap_key: *const [32]u8) bool!io.IoErr {
+  if !store.initialized { fail .NotFound }
+  q := try sq.prepare(store.db, "SELECT wrapped_mk FROM seal_auto WHERE id = 1")
+  defer sq.finalize(&q.statement)
+  if !(try sq.next(&q.statement)) { fail .NotFound }
+  wrapped := sq.text(arena, &q.statement, 0)
+  mk_b64 := aead_open_str(arena, wrap_key, "dial:auto-unseal:v1", wrapped) catch {
+    record_audit(store, "system", "auto_unseal", "sys/auto-unseal", "denied", "unwrap failed") catch {}
+    return false
+  }
+  mk_raw := base64.decode(arena, mk_b64) catch { return false }
+  if mk_raw.len != 32 { return false }
+  mk: [32]u8
+  for i in 0..32 { mk[i] = mk_raw[i] }
+  ok := try unseal_vault_with_key(arena, store, &mk)
+  if ok {
+    store.auto_unseal_mode = strings.clone(arena, mode)
+    record_audit(store, "system", "auto_unseal", "sys/auto-unseal", "ok", mode) catch {}
+  }
+  return ok
 }
 
 // --- Tamper-Evident SHA-256 Hash-Chained Audit Log + Async SIEM Webhook ---

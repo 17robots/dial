@@ -1,0 +1,145 @@
+// Auto-Unseal support for unattended homelab/production reboots.
+// Supports two hardware/host-backed wrap-key providers:
+//   1. Keyfile (`--auto-unseal-keyfile /etc/dial/unseal.key` or `DIAL_AUTO_UNSEAL_KEYFILE`):
+//      Reads a 64-char hex key (or hashes raw credential bytes via SHA-256) and auto-creates a fresh
+//      32-byte CSPRNG keyfile on first boot if the path does not yet exist.
+//   2. Linux TPM 2.0 (`--auto-unseal-tpm` or `DIAL_AUTO_UNSEAL_TPM=1`):
+//      Invokes `tpm2_unseal -c <handle>` against `/dev/tpmrm0` (default handle `0x81000001` or `DIAL_TPM_HANDLE`)
+//      and derives a 32-byte wrap key via SHA-256.
+//
+// In both modes, first boot still generates offline 5-share / 3-threshold Shamir GF(256) recovery keys
+// so the operator can always recover offline if the host/TPM is replaced!
+
+use "core/bytes"
+use "core/crypto/sha256"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+
+pub struct AutoUnsealBootResult {
+  ok: bool,
+  mode: str,
+  freshly_initialized: bool,
+  root_token: str,
+  recovery_shares: []str,
+  error: str,
+}
+
+fn derive_wrap_key_from_bytes(raw: []const u8) [32]u8 {
+  trimmed := trim_ascii(raw)
+  out: [32]u8
+  if trimmed.len == 64 {
+    arena := mem.arena_alloc(0)
+    defer mem.arena_release(arena)
+    dec := hex_decode(arena, trimmed) catch []
+    if dec.len == 32 {
+      for i in 0..32 { out[i] = dec[i] }
+      return out
+    }
+  }
+  _ = sha256.sum(out[..], trimmed)
+  return out
+}
+
+pub fn load_or_create_keyfile_key(arena: *mem.Arena, path: str) [32]u8!io.IoErr {
+  if path.len == 0 { fail .InvalidInput }
+  if fs.exists(path) {
+    raw := try fs.read_all(arena, path, 65536)
+    if trim_ascii(raw).len == 0 { fail .InvalidInput }
+    return derive_wrap_key_from_bytes(raw)
+  }
+  dir := parent_dir_of(path)
+  if !bytes.equal(dir, ".") && !bytes.equal(dir, ":memory:") {
+    try fs.make_directory_all(dir)
+  }
+  fresh := try generate_key32()
+  hex := strings.format(arena, "{}\n", hex_encode(arena, fresh[..]))
+  try fs.write_all(path, hex)
+  // Best-effort chmod 0600 on Unix hosts so only root/dial service can read the wrap keyfile
+  argv: [3]str = ["chmod", "600", path]
+  _ = process.capture(arena, "chmod", argv[..], process.Options{}, process.CaptureOptions{}) catch process.Captured{}
+  return fresh
+}
+
+pub fn load_tpm2_unseal_key(arena: *mem.Arena, handle: str) [32]u8!io.IoErr {
+  if !fs.exists("/dev/tpmrm0") && !fs.exists("/dev/tpm0") { fail .NotFound }
+  h := handle
+  if h.len == 0 { h = "0x81000001" }
+  argv: [3]str = ["tpm2_unseal", "-c", h]
+  env := array.make<[]const u8>(arena)
+  empty_e: []u8
+  path_v := process.environment(arena, "PATH") catch empty_e
+  if path_v.len > 0 { array.push(&env, strings.format(arena, "PATH={}", path_v)) }
+  cap := process.capture(arena, "tpm2_unseal", argv[..], process.Options{ environment: env.items }, process.CaptureOptions{}) catch { fail .NotFound }
+  if !cap.exit.finished || cap.exit.code != 0 || cap.output.len == 0 { fail .PermissionDenied }
+  out: [32]u8
+  _ = sha256.sum(out[..], cap.output)
+  return out
+}
+
+pub fn bootstrap_auto_unseal(
+  arena: *mem.Arena,
+  store: *DialStore,
+  use_tpm: bool,
+  keyfile_path: str,
+  tpm_handle: str,
+  root_override: str,
+) AutoUnsealBootResult {
+  mode: str = "keyfile"
+  wrap_key: [32]u8
+  if use_tpm {
+    mode = "tpm2"
+    wrap_key = load_tpm2_unseal_key(arena, tpm_handle) catch {
+      return AutoUnsealBootResult{
+        ok: false,
+        mode: mode,
+        error: "TPM 2.0 auto-unseal failed (ensure /dev/tpmrm0 exists and `tpm2_unseal -c <handle>` succeeds, or use --auto-unseal-keyfile)",
+      }
+    }
+  } else {
+    wrap_key = load_or_create_keyfile_key(arena, keyfile_path) catch {
+      return AutoUnsealBootResult{
+        ok: false,
+        mode: mode,
+        error: strings.format(arena, "failed to load or create auto-unseal keyfile '{}'", keyfile_path),
+      }
+    }
+  }
+
+  if !store.initialized {
+    ir := init_vault(arena, store, 5, 3, root_override) catch {
+      return AutoUnsealBootResult{ ok: false, mode: mode, error: "auto-unseal initial vault bootstrap failed" }
+    }
+    enable_auto_unseal_key(arena, store, mode, &wrap_key) catch {
+      return AutoUnsealBootResult{ ok: false, mode: mode, error: "failed to wrap master key for auto-unseal" }
+    }
+    return AutoUnsealBootResult{
+      ok: true,
+      mode: mode,
+      freshly_initialized: true,
+      root_token: ir.root_token,
+      recovery_shares: ir.shares,
+    }
+  }
+
+  if store.sealed {
+    ok := auto_unseal_with_key(arena, store, mode, &wrap_key) catch {
+      return AutoUnsealBootResult{
+        ok: false,
+        mode: mode,
+        error: "vault is initialized without an auto-unseal envelope or wrap key mismatch",
+      }
+    }
+    if !ok {
+      return AutoUnsealBootResult{
+        ok: false,
+        mode: mode,
+        error: "auto-unseal wrap key did not decrypt vault master key",
+      }
+    }
+  }
+  return AutoUnsealBootResult{ ok: true, mode: mode, freshly_initialized: false }
+}

@@ -127,18 +127,23 @@ fn h_health(res: *http.Response, _req: *const http.Request, st: *DialServerState
   prog := st.pending_shares.items.len
   thr := st.store.threshold_k
   shn := st.store.shares_n
+  auto_mode := st.store.auto_unseal_mode
+  auto_s: str = "false"
+  if auto_mode.len > 0 { auto_s = "true" }
   sync.unlock(&st.lock)
   try send_json(
     res,
     200,
     strings.format(
     arena,
-    "{{\"status\":\"ok\",\"initialized\":{},\"sealed\":{},\"shares\":{},\"threshold\":{},\"unseal_progress\":{}}}",
+    "{{\"status\":\"ok\",\"initialized\":{},\"sealed\":{},\"shares\":{},\"threshold\":{},\"unseal_progress\":{},\"auto_unseal\":{},\"auto_unseal_mode\":{}}}",
     init_s,
     seal_s,
     shn,
     thr,
     prog,
+    auto_s,
+    json.write_string(arena, auto_mode),
   ),
   )
 }

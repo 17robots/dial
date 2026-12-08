@@ -8,6 +8,7 @@
 //   - Personal Password + TOTP Vault & Tamper-Evident SHA-256 Audit Chain
 
 use "core/bytes"
+use "std/fs"
 use "std/testing"
 use "heap/encoding/base64"
 use "heap/mem"
@@ -181,4 +182,56 @@ fn test_vault_seal_unseal_kv_transit_personal_and_audit() {
 
   // 7. Embedded Web UI integrity
   testing.expect(DialWebUiHtml.len > 6000 && bytes.contains(DialWebUiHtml, "/v1/vault/items") && bytes.contains(DialWebUiHtml, "/v1/transit/"), "embedded Web UI intact")
+}
+
+fn test_auto_unseal_keyfile_init_and_reboot_recovery() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  db_path := "/tmp/dial-test-autounseal.db"
+  key_path := "/tmp/dial-test-autounseal.key"
+  bad_key_path := "/tmp/dial-test-autounseal-bad.key"
+  _ = fs.remove(db_path) catch {}
+  _ = fs.remove(key_path) catch {}
+  _ = fs.remove(bad_key_path) catch {}
+  defer _ = fs.remove(db_path) catch {}
+  defer _ = fs.remove(key_path) catch {}
+  defer _ = fs.remove(bad_key_path) catch {}
+
+  // Boot #1: fresh vault auto-initializes, creates keyfile, returns 5 Shamir recovery shares, stays unsealed
+  st1 := open_store(arena, db_path) catch {
+    testing.expect(false, "open_store boot 1")
+    return
+  }
+  b1 := bootstrap_auto_unseal(arena, &st1, false, key_path, "", "")
+  testing.expect(b1.ok && b1.freshly_initialized && b1.recovery_shares.len == 5 && b1.root_token.len > 10, b1.error)
+  testing.expect(!st1.sealed && bytes.equal(st1.auto_unseal_mode, "keyfile"), "vault unsealed after boot 1")
+  _ = kv_put(arena, &st1, "homelab", "db_pass", "s3cr3t-survives-reboot", 0, "root") catch 0
+  close_store(&st1)
+
+  // Boot #2 with wrong keyfile: fails cleanly and keeps barrier sealed
+  fs.write_all(bad_key_path, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n") catch {}
+  st_bad := open_store(arena, db_path) catch {
+    testing.expect(false, "open_store bad boot")
+    return
+  }
+  b_bad := bootstrap_auto_unseal(arena, &st_bad, false, bad_key_path, "", "")
+  testing.expect(!b_bad.ok && st_bad.sealed, "wrong wrap key keeps vault sealed")
+  close_store(&st_bad)
+
+  // Boot #3 (real reboot): re-opens sealed vault, auto-unseals with keyfile, reads secret & verifies audit chain
+  st2 := open_store(arena, db_path) catch {
+    testing.expect(false, "open_store boot 2")
+    return
+  }
+  defer close_store(&st2)
+  testing.expect(st2.initialized && st2.sealed, "starts sealed after reboot")
+  b2 := bootstrap_auto_unseal(arena, &st2, false, key_path, "", "")
+  testing.expect(b2.ok && !b2.freshly_initialized && !st2.sealed, b2.error)
+  empty_kv := KvRecord{}
+  got := kv_get(arena, &st2, "homelab", "db_pass", 0) catch empty_kv
+  testing.expect(bytes.equal(got.value, "s3cr3t-survives-reboot"), "secret readable after unattended auto-unseal reboot")
+
+  vr := verify_audit_chain(arena, &st2)
+  testing.expect(vr.ok, vr.error)
 }

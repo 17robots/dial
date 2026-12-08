@@ -13,7 +13,7 @@ use "std/fs"
 use "std/process"
 use core "../core"
 
-pub const Version: str = "0.1.2"
+pub const Version: str = "0.2.0"
 
 fn find_flag(args: [][]const u8, flag: str, fallback: str) str {
   i: usize = 0
@@ -95,7 +95,7 @@ fn print_usage() {
   console.println("dial {} — Pure-Dyn Secrets Manager, Vault-Compatible KMS, Internal PKI & Password Vault", Version)
   console.println("")
   console.println("Usage:")
-  console.println("  dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--root-token TOK] [--state PATH] [--ui]")
+  console.println("  dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--state PATH] [--ui] [--auto-unseal-keyfile P | --auto-unseal-tpm]")
   console.println("  dial init     [--shares 5] [--threshold 3] [--server URL]")
   console.println("  dial unseal   <share> [--server URL]")
   console.println("  dial seal     [--server URL --token TOK]")
@@ -124,6 +124,9 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
   ui_on := has_flag(args, "--ui") || dev_mode
   webhook := find_flag(args, "--audit-webhook", "")
   unseal_file := find_flag(args, "--unseal-key-file", "")
+  auto_keyfile := find_flag(args, "--auto-unseal-keyfile", env_or(arena, "DIAL_AUTO_UNSEAL_KEYFILE", ""))
+  auto_tpm := has_flag(args, "--auto-unseal-tpm") || bytes.equal(env_or(arena, "DIAL_AUTO_UNSEAL_TPM", ""), "1")
+  tpm_handle := find_flag(args, "--tpm-handle", env_or(arena, "DIAL_TPM_HANDLE", "0x81000001"))
 
   store := core.open_store(arena, state_path) catch {
     console.eprintln("error: failed to open dial store '{}'", state_path)
@@ -131,7 +134,24 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   defer core.close_store(&store)
 
-  if dev_mode && !store.initialized {
+  if auto_tpm || auto_keyfile.len > 0 {
+    boot := core.bootstrap_auto_unseal(arena, &store, auto_tpm, auto_keyfile, tpm_handle, root_override)
+    if !boot.ok {
+      console.eprintln("error: {}", boot.error)
+      return 1
+    }
+    if boot.freshly_initialized {
+      console.println("dial auto-unseal ({}) initialized vault:", boot.mode)
+      console.println("  Root Token     : {}", boot.root_token)
+      for i in 0..boot.recovery_shares.len {
+        console.println("  Recovery Share {}: {}", i + 1, boot.recovery_shares[i])
+      }
+      console.println("  (Save recovery shares offline; subsequent reboots auto-unseal via {})", boot.mode)
+      if ui_on { console.println("  Web Console    : http://{}:{}/ui", bind_addr, port) }
+    } else {
+      console.println("dial: auto-unsealed via {} (barrier open, audit logged)", boot.mode)
+    }
+  } else if dev_mode && !store.initialized {
     ir := core.init_vault(arena, &store, 1, 1, root_override) catch {
       console.eprintln("error: dev init failed")
       return 1
