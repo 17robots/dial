@@ -221,7 +221,8 @@ if grep 'dial-share-v1\|dlt1\.' "$TMP_DIR/au.log" >/dev/null; then echo "[FAIL] 
 grep 'au.db.init-secrets' "$TMP_DIR/au.log" >/dev/null
 grep 'Recovery Share 5: dial-share-v1:' "$TMP_DIR/au.db.init-secrets" >/dev/null
 for f in au.db.init-secrets au.key au.db vault.db; do
-  [[ "$(stat -c '%a' "$TMP_DIR/$f")" == "600" ]] || { echo "[FAIL] $f is mode $(stat -c '%a' "$TMP_DIR/$f"), want 600" >&2; exit 1; }
+  mode="$(stat -c '%a' "$TMP_DIR/$f" 2>/dev/null || stat -f '%Lp' "$TMP_DIR/$f")"
+  [[ "$mode" == "600" ]] || { echo "[FAIL] $f is mode $mode, want 600" >&2; exit 1; }
 done
 echo "[PASS] auto-unseal init secrets go to a 0600 file off a TTY; keyfile and vault.db are 0600"
 
