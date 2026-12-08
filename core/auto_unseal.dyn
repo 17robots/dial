@@ -57,10 +57,8 @@ pub fn load_or_create_keyfile_key(arena: *mem.Arena, path: str) [32]u8!io.IoErr 
   }
   fresh := try generate_key32()
   hex := strings.format(arena, "{}\n", hex_encode(arena, fresh[..]))
-  try fs.write_all(path, hex)
-  // Best-effort chmod 0600 on Unix hosts so only root/dial service can read the wrap keyfile
-  argv: [3]str = ["chmod", "600", path]
-  _ = process.capture(arena, "chmod", argv[..], process.Options{}, process.CaptureOptions{}) catch process.Captured{}
+  // Owner-only from the moment it exists: no window where the wrap key is world-readable.
+  try write_private_file(path, hex)
   return fresh
 }
 
@@ -152,10 +150,29 @@ pub fn dev_unseal_path(arena: *mem.Arena, state_path: str) str {
 }
 
 /// Writes `text` to `path` readable only by its owner (mode 0600 from creation, no window).
+/// A new file is created 0600 by the open itself; an existing file is truncated and its
+/// permissions set to 0600 before anything is written.
 pub fn write_private_file(path: str, text: []const u8) !io.IoErr {
-  f := try fs.create(path)
+  f := fs.create_private(path) catch err {
+    case err {
+      .AlreadyExists => {
+        g := try fs.create(path)
+        defer fs.close(&g)
+        try fs.set_permissions(&g, 0o600)
+        try fs.write(&g, text)
+        return
+      }
+      _ => { fail err }
+    }
+  }
   defer fs.close(&f)
-  try fs.set_permissions(&f, 0o600)
   try fs.write(&f, text)
+}
+
+/// Where `dial server` writes the root token and recovery shares of a vault it initializes
+/// itself (auto-unseal first boot) when stdout is not a terminal: beside the database,
+/// mode 0600, instead of into a log such as journald.
+pub fn init_secrets_path(arena: *mem.Arena, state_path: str) str {
+  return strings.format(arena, "{}.init-secrets", state_path)
 }
 

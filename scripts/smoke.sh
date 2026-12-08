@@ -70,4 +70,159 @@ grep -q 'ENC\[dial-v1:' "$TMP_DIR/sec.dcf"
 grep -q 'my-prod-pass' "$TMP_DIR/sec.dcf"
 echo "[PASS] SOPS-style Git-safe DCF encrypt/decrypt"
 
+# HTTP helpers: code METHOD PATH TOKEN [JSON] prints the status and leaves the body in $TMP_DIR/resp.
+code() {
+  local args=(-s -o "$TMP_DIR/resp" -w '%{http_code}' -X "$1")
+  if [[ -n "$3" ]]; then args+=(-H "X-Vault-Token: $3"); fi
+  if [[ -n "${4:-}" ]]; then args+=(-H 'Content-Type: application/json' --data "$4"); fi
+  curl "${args[@]}" "$DIAL_ADDR$2"
+}
+expect_code() {
+  local want="$1"; shift
+  local got
+  got="$(code "$@")"
+  if [[ "$got" != "$want" ]]; then
+    echo "[FAIL] $* -> HTTP $got, want $want: $(cat "$TMP_DIR/resp")" >&2
+    exit 1
+  fi
+}
+jget() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))
+for k in sys.argv[2:]: d=d[int(k)] if isinstance(d,list) else d[k]
+print(d)' "$TMP_DIR/resp" "$@"; }
+mint() {
+  expect_code 200 POST /v1/auth/token/create "$DIAL_TOKEN" "{\"subject\":\"$1\",\"policies\":\"$2\"}"
+  jget token
+}
+
+# 6. Policy prefixes stop at path boundaries; KV list is scoped to the namespace asked for.
+"$DIAL_BIN" kv set production-billing/stripe "sk-billing" >/dev/null
+PROD_TOK="$(mint prod-reader 'read:prod')"
+expect_code 200 GET '/v1/kv/get?ns=prod&path=api_secret' "$PROD_TOK"
+expect_code 401 GET '/v1/kv/get?ns=production-billing&path=stripe' "$PROD_TOK"
+expect_code 401 GET '/v1/kv/list' "$PROD_TOK"
+expect_code 401 GET '/v1/kv/list?ns=production-billing' "$PROD_TOK"
+DIAL_TOKEN="$(mint prod-runner 'read:prod/')" "$DIAL_BIN" run --ns prod -- env | grep 'API_SECRET=top-secret-42' >/dev/null
+"$DIAL_BIN" transit create app >/dev/null
+"$DIAL_BIN" transit create app-admin-kek >/dev/null
+APP_TOK="$(mint app 'transit:app')"
+expect_code 200 POST /v1/transit/encrypt/app "$APP_TOK" '{"plaintext":"aGk="}'
+expect_code 401 POST /v1/transit/encrypt/app-admin-kek "$APP_TOK" '{"plaintext":"aGk="}'
+echo "[PASS] policy prefixes end at '/' boundaries; transit paths are namespaced; KV list scoped"
+
+# 7. Personal vault items belong to their owner; the audit log needs the audit capability.
+ALICE="$(mint alice 'read,write')"
+BOB="$(mint bob 'read,write')"
+expect_code 200 POST /v1/vault/items "$ALICE" '{"title":"Bank","secret":"alice-pw"}'
+ITEM="$(jget id)"
+expect_code 200 GET "/v1/vault/items/$ITEM/reveal" "$ALICE"
+expect_code 404 GET "/v1/vault/items/$ITEM/reveal" "$BOB"
+expect_code 403 POST /v1/vault/items "$BOB" "{\"id\":\"$ITEM\",\"title\":\"mine\",\"secret\":\"bob\"}"
+expect_code 404 DELETE "/v1/vault/items/$ITEM" "$BOB"
+code GET /v1/vault/items "$BOB" >/dev/null
+if grep "$ITEM" "$TMP_DIR/resp" >/dev/null; then echo "[FAIL] bob's list shows alice's item" >&2; exit 1; fi
+expect_code 200 GET "/v1/vault/items/$ITEM/reveal" "$ALICE"
+jget secret | grep '^alice-pw$' >/dev/null
+expect_code 401 GET /v1/audit "$BOB"
+expect_code 401 GET /v1/audit/verify "$BOB"
+AUD_TOK="$(mint auditor 'audit')"
+expect_code 200 GET /v1/audit "$AUD_TOK"
+expect_code 200 GET /v1/audit/verify "$AUD_TOK"
+jget mode | grep '^full$' >/dev/null
+echo "[PASS] personal vault items are owner-scoped; audit log needs admin or audit"
+
+# 8. PKI init needs admin and an explicit force to replace a CA; far-future dates are valid DER.
+PKI_TOK="$(mint pki-only 'pki')"
+expect_code 401 POST /v1/pki/init "$PKI_TOK" '{"common_name":"Evil CA","force":true}'
+expect_code 409 POST /v1/pki/init "$DIAL_TOKEN" '{"common_name":"Second CA"}'
+expect_code 400 POST /v1/pki/init "$DIAL_TOKEN" '{"common_name":"Bad","ttl_days":-1,"force":true}'
+expect_code 200 POST /v1/pki/init "$DIAL_TOKEN" '{"common_name":"Long Root CA","ttl_days":14600,"force":true}'
+jget cert_pem > "$TMP_DIR/ca.pem"
+expect_code 400 POST /v1/pki/issue "$DIAL_TOKEN" '{"common_name":"x.home.arpa","ttl_secs":-5}'
+expect_code 400 POST /v1/pki/issue "$DIAL_TOKEN" '{"common_name":"x.home.arpa","ttl_secs":9223372036854775807}'
+expect_code 200 POST /v1/pki/issue "$DIAL_TOKEN" '{"common_name":"x.home.arpa","ttl_secs":3600}'
+jget cert_pem > "$TMP_DIR/leaf.pem"
+if command -v openssl >/dev/null 2>&1; then
+  NOT_AFTER="$(openssl x509 -noout -enddate -in "$TMP_DIR/ca.pem")"
+  YEAR="$(echo "$NOT_AFTER" | awk '{print $(NF-1)}')"
+  [[ "$YEAR" -ge 2050 ]] || { echo "[FAIL] CA notAfter not past 2050: $NOT_AFTER" >&2; exit 1; }
+  openssl verify -CAfile "$TMP_DIR/ca.pem" "$TMP_DIR/leaf.pem" | grep ': OK' >/dev/null
+fi
+echo "[PASS] PKI init needs admin + force; notAfter >= 2050 is GeneralizedTime and verifies"
+
+# 9. Input validation: TTLs, transit key types, non-canonical ciphertext versions.
+expect_code 400 POST /v1/auth/token/create "$DIAL_TOKEN" '{"subject":"x","policies":"read","ttl_secs":-1}'
+expect_code 400 POST /v1/auth/token/create "$DIAL_TOKEN" '{"subject":"x","policies":"read","ttl_secs":9223372036854775807}'
+expect_code 400 POST /v1/kv "$DIAL_TOKEN" '{"namespace":"prod","path":"t","value":"v","ttl_secs":-1}'
+expect_code 400 POST /v1/transit/keys/rsa "$DIAL_TOKEN" '{"type":"rsa-4096"}'
+expect_code 200 POST /v1/transit/keys/signer "$DIAL_TOKEN" '{"type":"ed25519"}'
+expect_code 400 POST /v1/transit/encrypt/signer "$DIAL_TOKEN" '{"plaintext":"aGk="}'
+expect_code 400 POST /v1/transit/sign/app "$DIAL_TOKEN" '{"input":"aGk="}'
+expect_code 200 POST /v1/transit/encrypt/app "$DIAL_TOKEN" '{"plaintext":"aGk="}'
+CT="$(jget data ciphertext)"
+expect_code 200 POST /v1/transit/decrypt/app "$DIAL_TOKEN" "{\"ciphertext\":\"$CT\"}"
+expect_code 400 POST /v1/transit/decrypt/app "$DIAL_TOKEN" "{\"ciphertext\":\"${CT/vault:v1:/vault:v01:}\"}"
+expect_code 400 POST /v1/transit/decrypt/app "$DIAL_TOKEN" "{\"ciphertext\":\"${CT/vault:v1:/vault:v+1:}\"}"
+echo "[PASS] TTL bounds, transit key types and canonical ciphertext versions enforced"
+
+# 10. A sealed vault answers 503 to everything but health/init/unseal/seal.
+"$DIAL_BIN" seal >/dev/null
+expect_code 503 POST /v1/kv/delete "$DIAL_TOKEN" '{"namespace":"prod","path":"api_secret"}'
+expect_code 503 POST /v1/auth/token/create "$DIAL_TOKEN" '{"subject":"x","policies":"admin"}'
+expect_code 503 GET '/v1/kv/versions?ns=prod&path=api_secret' "$DIAL_TOKEN"
+expect_code 503 GET /v1/transit/keys "$DIAL_TOKEN"
+expect_code 503 POST /v1/pki/revoke "$DIAL_TOKEN" '{"serial":2}'
+expect_code 503 DELETE "/v1/vault/items/$ITEM" "$DIAL_TOKEN"
+expect_code 503 GET /v1/audit "$DIAL_TOKEN"
+expect_code 503 GET /metrics ""
+expect_code 200 GET /v1/sys/health ""
+"$DIAL_BIN" audit --verify --state "$TMP_DIR/vault.db" | grep '"mode":"structure"' >/dev/null
+echo "[PASS] sealed vault refuses every data operation with 503"
+
+# 11. Unseal rejects garbage and duplicate shares without losing progress.
+expect_code 400 POST /v1/sys/unseal "" '{"share":"garbage"}'
+expect_code 200 POST /v1/sys/unseal "" "{\"share\":\"$S1\"}"
+expect_code 400 POST /v1/sys/unseal "" "{\"share\":\"$S1\"}"
+expect_code 400 POST /v1/sys/unseal "" '{"share":"dial-share-v1:02:00"}'
+expect_code 200 GET /v1/sys/health ""
+jget unseal_progress | grep '^1$' >/dev/null
+"$DIAL_BIN" unseal "$S3" >/dev/null
+"$DIAL_BIN" unseal "$S5" | grep '"sealed":false' >/dev/null
+expect_code 200 GET /v1/vault/items "$ALICE"
+echo "[PASS] unseal rejects malformed and duplicate shares, keeps progress"
+
+# 12. Init: threshold defaults to min(3, shares); bad input is 400, only a second init is 409.
+INIT_PORT=$((PORT + 1))
+"$DIAL_BIN" server --port "$INIT_PORT" --state "$TMP_DIR/init.db" >"$TMP_DIR/init.log" 2>&1 &
+INIT_PID=$!
+INIT_ADDR="http://127.0.0.1:$INIT_PORT"
+for _ in $(seq 1 40); do
+  if curl -s "$INIT_ADDR/v1/sys/health" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+DIAL_ADDR="$INIT_ADDR" expect_code 400 POST /v1/sys/init "" '{"shares":2,"threshold":3}'
+DIAL_ADDR="$INIT_ADDR" expect_code 400 POST /v1/sys/init "" '{"shares":0}'
+DIAL_ADDR="$INIT_ADDR" expect_code 400 POST /v1/sys/init "" '{"shares":"five"}'
+DIAL_ADDR="$INIT_ADDR" expect_code 200 POST /v1/sys/init "" '{"shares":2}'
+jget threshold | grep '^2$' >/dev/null
+DIAL_ADDR="$INIT_ADDR" expect_code 409 POST /v1/sys/init "" '{"shares":2}'
+kill "$INIT_PID" 2>/dev/null || true; wait "$INIT_PID" 2>/dev/null || true
+echo "[PASS] init threshold defaults to min(3, shares); 400 for bad input, 409 only when initialized"
+
+# 13. Auto-unseal first boot off a terminal: secrets go to a 0600 file, not the log; files are 0600.
+AU_PORT=$((PORT + 2))
+"$DIAL_BIN" server --port "$AU_PORT" --state "$TMP_DIR/au.db" --auto-unseal-keyfile "$TMP_DIR/au.key" >"$TMP_DIR/au.log" 2>&1 &
+AU_PID=$!
+for _ in $(seq 1 40); do
+  if [[ -f "$TMP_DIR/au.db.init-secrets" ]] && curl -s "http://127.0.0.1:$AU_PORT/v1/sys/health" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+kill "$AU_PID" 2>/dev/null || true; wait "$AU_PID" 2>/dev/null || true
+if grep 'dial-share-v1\|dlt1\.' "$TMP_DIR/au.log" >/dev/null; then echo "[FAIL] init secrets printed to a non-terminal stdout" >&2; exit 1; fi
+grep 'au.db.init-secrets' "$TMP_DIR/au.log" >/dev/null
+grep 'Recovery Share 5: dial-share-v1:' "$TMP_DIR/au.db.init-secrets" >/dev/null
+for f in au.db.init-secrets au.key au.db vault.db; do
+  [[ "$(stat -c '%a' "$TMP_DIR/$f")" == "600" ]] || { echo "[FAIL] $f is mode $(stat -c '%a' "$TMP_DIR/$f"), want 600" >&2; exit 1; }
+done
+echo "[PASS] auto-unseal init secrets go to a 0600 file off a TTY; keyfile and vault.db are 0600"
+
 echo "DIAL SMOKE SUITE: ALL CHECKS PASSED"

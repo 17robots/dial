@@ -13,7 +13,7 @@
 - **SOPS-Style Git-Safe `.dcf` Encryption:** `dial encrypt secrets.dcf -i` / `dial decrypt secrets.dcf -i` encrypts values in-place as `ENC[dial-v1:...]` while keeping keys and comments diffable in Git.
 - **Internal Ed25519 X.509 v3 PKI CA:** Mint short-lived TLS/mTLS leaf certs and signed `door` access certificates (`dial-access-cert-v1`), with revocation ledger.
 - **Personal Password & Live 2FA TOTP Vault:** Vaultwarden-style Web UI + CLI (`dial vault`, `dial totp`, `dial gen`) with pure-Dyn RFC 6238 TOTP (Google Authenticator / Bitwarden compatible) and CSPRNG password generator.
-- **Tamper-Evident SHA-256 Audit Chain + SIEM Webhooks:** Every read, write, KMS call, cert issuance, and token change is hash-chained and verifiable via `dial audit --verify`.
+- **Tamper-Evident Keyed Audit Chain + SIEM Webhooks:** Every read, write, KMS call, cert issuance, and token change is chained with HMAC-SHA256 under a key derived from the master key, with an authenticated head that catches truncation. Verify it with `dial audit --verify`. See [SECURITY.md](SECURITY.md) for access rules, on-disk permissions and versioned formats.
 
 ## Quickstart
 

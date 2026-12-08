@@ -4,7 +4,6 @@
 
 use "core/bytes"
 use "core/io"
-use "core/parse"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
@@ -57,7 +56,7 @@ fn poly_eval(coeffs: []const u8, x: u8) u8 {
   return acc
 }
 
-// Splits a 32-byte master key into `shares_n` shares with reconstruction threshold `threshold_k` (2 <= k <= n <= 255).
+// Splits a 32-byte master key into `shares_n` shares with reconstruction threshold `threshold_k` (1 <= k <= n <= 255).
 // Format: `dial-share-v1:<x_u8>:<64-char-hex-y>`
 pub fn shamir_split(arena: *mem.Arena, secret: *const [32]u8, shares_n: u8, threshold_k: u8) []str!io.IoErr {
   if shares_n < 1 || threshold_k < 1 || threshold_k > shares_n { fail .InvalidInput }
@@ -65,7 +64,9 @@ pub fn shamir_split(arena: *mem.Arena, secret: *const [32]u8, shares_n: u8, thre
   // For k == 1 (homelab single-key split), every share carries the raw key at x=1..n
   if threshold_k == 1 {
     hex_k := hex_encode(arena, secret.*[..])
-    for idx in 1..(shares_n + 1) {
+    // Count in usize: with a u8 counter, `shares_n + 1` wraps to 0 at 255 shares.
+    last: usize = shares_n
+    for idx in 1..(last + 1) {
       array.push(&out, strings.format(arena, "dial-share-v1:{}:{}", idx, hex_k))
     }
     return out.items
@@ -96,20 +97,22 @@ pub fn shamir_split(arena: *mem.Arena, secret: *const [32]u8, shares_n: u8, thre
   return out.items
 }
 
-struct ParsedShare {
+pub struct ParsedShare {
   x: u8,
   y: [32]u8,
 }
 
-fn parse_shamir_share(s: str) ParsedShare!io.IoErr {
+// Parses one `dial-share-v1:<x>:<hex>` share, so a caller can reject a malformed or
+// duplicate share as soon as it is submitted.
+pub fn parse_shamir_share(s: str) ParsedShare!io.IoErr {
   t := trim_ascii(s)
   prefix := "dial-share-v1:"
   if !bytes.starts_with(t, prefix) { fail .InvalidInput }
   rest := t[prefix.len..]
   col := find_byte(rest, ':')
   if col == 0 || col >= rest.len { fail .InvalidInput }
-  x_i := parse.value<u64>(rest[..col]) catch { fail .InvalidInput }
-  if x_i == 0 || x_i > 255 { fail .InvalidInput }
+  x_i := parse_canonical_version(rest[..col]) catch { fail .InvalidInput }
+  if x_i > 255 { fail .InvalidInput }
   hex_y := rest[col + 1..]
   if hex_y.len != 64 { fail .InvalidInput }
   out: ParsedShare

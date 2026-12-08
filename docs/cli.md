@@ -13,7 +13,7 @@
 
 ```text
 dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--root-token TOK] [--state PATH] [--ui] [--auto-unseal-keyfile P | --auto-unseal-tpm]
-dial init     [--shares 5] [--threshold 3] [--server URL]
+dial init     [--shares 5] [--threshold min(3,shares)] [--server URL]
 dial unseal   <share> [--server URL]
 dial seal     [--server URL --token TOK]
 dial status   [--server URL]
@@ -22,13 +22,43 @@ dial run      [--ns prod | --file f.dcf --key-file K] -- <cmd...>
 dial encrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]
 dial decrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]
 dial transit  create|encrypt|decrypt|rotate|rewrap <key> [value]
-dial pki      init|ca|issue|certs|revoke ...
+dial pki      init [--cn NAME] [--force] | ca | issue | certs | revoke ...
 dial vault    list|add|get|rm ...
 dial totp     <base32-or-otpauth-uri>
 dial gen      [length] [--no-symbols] [--hex]
 dial token    create|list|revoke ...
-dial audit    [--verify]
+dial audit    [--verify [--state PATH]]
 ```
+
+- `dial init` without `--threshold` asks for a threshold of `min(3, shares)`. The server answers `400` for a shares or threshold value out of range (`1 <= threshold <= shares <= 255`) and `409` only when the vault is already initialized.
+- `dial pki init` refuses to replace an existing root CA unless `--force` is given. Certificates the old CA issued stop chaining.
+- `dial audit --verify --state PATH` checks a database file directly, even while the vault is sealed. It checks structure only; see [SECURITY.md](../SECURITY.md#versioned-formats).
+- `dial run`, `dial kv` and `dial vault` URL-encode namespaces, paths and ids in query strings.
+
+## Tokens & Policies
+
+A token's `policies` is a comma-separated list. Each entry is one of:
+
+| Entry | Grants |
+| :--- | :--- |
+| `admin` or `*` | Every capability on every path |
+| `<cap>` | That capability on every path |
+| `<cap>:<prefix>` | That capability on paths the prefix covers |
+
+Capabilities: `read` and `write` (KV secrets, and the caller's own personal vault items through the path `vault`), `transit`, `pki` (issue, list and revoke certificates), and `audit` (`/v1/audit`, `/v1/audit/verify`). Creating tokens, listing every KV namespace (`/v1/kv/list` without `ns`) and `/v1/pki/init` need `admin`.
+
+Paths: KV secrets are `<namespace>/<path>`, and listing a namespace checks `<namespace>/`. Transit keys are `transit/<key>`. In a `transit:` rule, a prefix without `transit/` gets it added, so `transit:app` means `transit:transit/app`.
+
+A prefix matches only on a `/` boundary:
+
+| Prefix | Covers | Does not cover |
+| :--- | :--- | :--- |
+| `prod` | `prod`, `prod/`, `prod/db` | `production-billing/key` |
+| `prod/` | `prod/`, `prod/db` | `production/db` |
+| `prod*` | `prod/db`, `production/db` (an explicit raw prefix) | |
+| `*` | everything | |
+
+So `read:prod` and `read:prod/` both work with `dial run --ns prod`, and `transit:app` covers the key `app` but not `app-admin-kek`. Before this release a prefix matched any path that merely started with it. If a token relied on that, add a `*` (`read:prod*`) or list each prefix.
 
 ## Key HTTP Endpoints
 
@@ -41,4 +71,8 @@ dial audit    [--verify]
 | `POST` | `/v1/transit/keys/:name`, `/encrypt/:name`, `/decrypt/:name`, `/rewrap/:name`, `/keys/:name/rotate` | 100% Vault-compatible Transit KMS |
 | `GET/POST` | `/v1/pki/ca`, `/v1/pki/init`, `/v1/pki/issue`, `/v1/pki/access-cert` | Internal Ed25519 X.509 v3 PKI CA & Door access certs |
 | `GET/POST/DELETE` | `/v1/vault/items` | Personal Passwords + RFC 6238 TOTP Vault |
-| `GET` | `/v1/audit`, `/v1/audit/verify` | Tamper-evident SHA-256 audit chain & verifier |
+| `GET` | `/v1/audit`, `/v1/audit/verify` | Tamper-evident keyed audit chain & verifier (`admin` or `audit`) |
+| `GET` | `/v1/auth/token/lookup-self` | Who the presented token is (any valid token) |
+| `GET` | `/metrics` | Prometheus gauges |
+
+While the vault is sealed, every endpoint except `/v1/sys/health`, `/v1/sys/init`, `/v1/sys/unseal` and `/v1/sys/seal` answers `503`.

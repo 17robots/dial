@@ -294,7 +294,7 @@ async function checkHealth() {
     ab.className = "badge hidden";
   }
   if (token) {
-    try { await api("GET", "/v1/kv/list"); enterApp(); } catch (_) { showView("login"); }
+    try { await api("GET", "/v1/auth/token/lookup-self"); enterApp(); } catch (_) { showView("login"); }
   } else {
     showView("login");
   }
@@ -343,7 +343,7 @@ async function login() {
   token = document.getElementById("inp-token").value.trim();
   if (!token) return;
   try {
-    await api("GET", "/v1/kv/list");
+    await api("GET", "/v1/auth/token/lookup-self");
     sessionStorage.setItem("dial_token", token);
     document.getElementById("login-err").textContent = "";
     enterApp();
@@ -513,7 +513,13 @@ async function transitOp(op) {
 /* --- Internal PKI --- */
 async function initCa() {
   const cn = document.getElementById("ca-cn").value.trim() || "Dial Internal Root CA";
-  const r = await api("POST", "/v1/pki/init", { common_name: cn });
+  let r;
+  try {
+    r = await api("POST", "/v1/pki/init", { common_name: cn });
+  } catch (e) {
+    if (!/already exists/.test(e.message) || !confirm("A root CA already exists. Replace it? Certificates it issued will stop chaining.")) { toast("CA init failed: " + e.message); return; }
+    try { r = await api("POST", "/v1/pki/init", { common_name: cn, force: true }); } catch (e2) { toast("CA init failed: " + e2.message); return; }
+  }
   document.getElementById("ca-pem").textContent = r.cert_pem || "";
   toast("Internal Root CA initialized");
   refreshAll();

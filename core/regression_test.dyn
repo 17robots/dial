@@ -1,0 +1,626 @@
+// Regression tests for the security fixes: share counts, item ownership, the seal gate,
+// policy boundaries, file permissions, the keyed audit chain, PKI dates, transit key types,
+// TTL bounds, canonical parsing, versioned AEAD bindings, and that data written by earlier
+// releases (dial-v1 envelopes, unkeyed audit rows) still opens and verifies.
+
+use "core/bytes"
+use "std/fs"
+use "std/testing"
+use "heap/encoding/base64"
+use "heap/mem"
+use "heap/strings"
+use sq "vendor/sqlite"
+
+fn exec_sql(arena: *mem.Arena, store: *const DialStore, sql: str) {
+  buf := mem.push_bytes(arena, sql.len + 1)
+  sq.execute(store.db, sql, buf) catch { testing.expect(false, sql) }
+}
+
+fn fresh_store(arena: *mem.Arena) DialStore {
+  store := open_store(arena, ":memory:") catch {
+    testing.expect(false, "open_store failed")
+    return DialStore{}
+  }
+  _ = init_vault(arena, &store, 3, 2, "") catch {
+    testing.expect(false, "init_vault failed")
+    break InitVaultResult{}
+  }
+  return store
+}
+
+fn test_shamir_255_shares_threshold_1() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  secret := generate_key32() catch {
+    testing.expect(false, "generate_key32")
+    return
+  }
+  shares := shamir_split(arena, &secret, 255, 1) catch {
+    testing.expect(false, "split 255/1")
+    return
+  }
+  testing.expect(shares.len == 255, "255 shares at threshold 1")
+  testing.expect(bytes.starts_with(shares[254], "dial-share-v1:255:"), "last share is x=255")
+  big := shamir_split(arena, &secret, 255, 2) catch {
+    testing.expect(false, "split 255/2")
+    return
+  }
+  testing.expect(big.len == 255, "255 shares at threshold 2")
+
+  store := open_store(arena, ":memory:") catch {
+    testing.expect(false, "open_store")
+    return
+  }
+  defer close_store(&store)
+  ir := init_vault(arena, &store, 255, 1, "") catch {
+    testing.expect(false, "init_vault 255/1")
+    return
+  }
+  testing.expect(ir.shares.len == 255 && store.shares_n == 255, "init records 255 shares and returns them")
+  seal_vault(&store)
+  one: [1]str = [ir.shares[254]]
+  ok := unseal_vault_with_shares(arena, &store, one[..]) catch false
+  testing.expect(ok && !store.sealed, "share 255 alone unseals a 255/1 vault")
+}
+
+fn test_personal_vault_items_are_owner_scoped() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := fresh_store(arena)
+  defer close_store(&store)
+  empty_pi := PersonalItemRecord{}
+
+  id := vault_upsert_item(arena, &store, &PersonalItemRecord{ owner: "alice", title: "Bank", secret: "alice-pw" }, false) catch ""
+  testing.expect(id.len > 0, "alice creates an item")
+
+  bob_get := vault_get_item(arena, &store, id, "bob", false) catch empty_pi
+  testing.expect(bob_get.id.len == 0, "bob cannot reveal alice's item")
+  bob_del_ok := true
+  vault_delete_item(&store, id, "bob", false) catch { bob_del_ok = false }
+  testing.expect(!bob_del_ok, "bob cannot delete alice's item")
+  bob_up := vault_upsert_item(arena, &store, &PersonalItemRecord{ id: id, owner: "bob", title: "Mine now", secret: "bob-pw" }, false) catch ""
+  testing.expect(bob_up.len == 0, "bob cannot overwrite alice's item")
+  bob_list := vault_list_items(arena, &store, "bob", false, true) catch []
+  testing.expect(bob_list.len == 0, "bob's list does not show alice's item")
+
+  still := vault_get_item(arena, &store, id, "alice", false) catch empty_pi
+  testing.expect(bytes.equal(still.secret, "alice-pw") && bytes.equal(still.title, "Bank"), "alice's item is unchanged")
+
+  adm := vault_get_item(arena, &store, id, "root", true) catch empty_pi
+  testing.expect(bytes.equal(adm.secret, "alice-pw"), "admin can reveal any item")
+  adm_up := vault_upsert_item(arena, &store, &PersonalItemRecord{ id: id, owner: "root", title: "Bank (edited)", secret: "alice-pw2" }, true) catch ""
+  testing.expect(adm_up.len > 0, "admin can update any item")
+  after := vault_get_item(arena, &store, id, "alice", false) catch empty_pi
+  testing.expect(bytes.equal(after.owner, "alice") && bytes.equal(after.secret, "alice-pw2"), "admin update keeps the owner")
+
+  // A field that fails to authenticate is an error, never an empty secret.
+  wrong := vault_seal_field(arena, &store, "alice", "other-id", "secret", "x") catch ""
+  upd := strings.format(arena, "UPDATE personal_items SET secret_enc = '{}' WHERE id = '{}'", wrong, id)
+  exec_sql(arena, &store, upd)
+  bad := vault_get_item(arena, &store, id, "alice", false) catch empty_pi
+  testing.expect(bad.id.len == 0, "undecryptable item is an error")
+
+  alice_del_ok := true
+  vault_delete_item(&store, id, "alice", false) catch { alice_del_ok = false }
+  testing.expect(alice_del_ok, "alice deletes her item")
+}
+
+fn test_sealed_store_refuses_every_operation() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := fresh_store(arena)
+  defer close_store(&store)
+  _ = kv_put(arena, &store, "prod", "x", "v", 0, "root") catch 0
+  seal_vault(&store)
+
+  refused := 0
+  kv_delete(&store, "prod", "x") catch { refused += 1 }
+  _ = create_token_raw(arena, &store, "t1", "eve", "admin", "raw-eve", 0) catch {
+    refused += 1
+    break TokenRecord{}
+  }
+  vers := kv_versions(arena, &store, "prod", "x") catch {
+    refused += 1
+    break []
+  }
+  keys := transit_list_keys(arena, &store) catch {
+    refused += 1
+    break []
+  }
+  pki_revoke_cert(&store, 2) catch { refused += 1 }
+  vault_delete_item(&store, "itm_x", "root", true) catch { refused += 1 }
+  aud := list_audit(arena, &store, 10) catch {
+    refused += 1
+    break []
+  }
+  _ = lookup_token(arena, &store, "anything") catch {
+    refused += 1
+    break TokenRecord{}
+  }
+  kvs := kv_list(arena, &store, "") catch {
+    refused += 1
+    break []
+  }
+  testing.expect(refused == 9 && vers.len == 0 && keys.len == 0 && aud.len == 0 && kvs.len == 0, "sealed store refuses delete, token create, versions, transit list, revoke, vault delete, audit, token lookup and list")
+}
+
+fn test_policy_prefixes_stop_at_path_boundaries() {
+  testing.expect(policy_allows("read:prod", "read", "prod/db"), "read:prod covers prod/db")
+  testing.expect(policy_allows("read:prod", "read", "prod/"), "read:prod covers the prod/ listing")
+  testing.expect(policy_allows("read:prod", "read", "prod"), "read:prod covers prod itself")
+  testing.expect(!policy_allows("read:prod", "read", "production-billing/key"), "read:prod does not cover production-billing/")
+  testing.expect(policy_allows("read:prod/", "read", "prod/db"), "read:prod/ covers prod/db")
+  testing.expect(!policy_allows("read:prod/", "read", "production/db"), "read:prod/ does not cover production/")
+  testing.expect(policy_allows("read:prod/api", "read", "prod/api/key"), "nested prefix")
+  testing.expect(!policy_allows("read:prod/api", "read", "prod/apiary/key"), "nested prefix stops at its boundary")
+  testing.expect(policy_allows("read:prod*", "read", "production/db"), "explicit * keeps raw prefix matching")
+  testing.expect(policy_allows("read:*", "read", "anything/x"), "read:* covers all")
+  testing.expect(policy_allows("read", "read", "anything/x"), "bare capability covers all")
+  testing.expect(!policy_allows("read:prod", "write", "prod/db"), "capability must match")
+  testing.expect(!policy_allows("read:", "read", "prod/db"), "empty prefix covers nothing")
+
+  testing.expect(policy_allows("transit:app", "transit", "transit/app"), "transit:app covers key app")
+  testing.expect(!policy_allows("transit:app", "transit", "transit/app-admin-kek"), "transit:app does not cover app-admin-kek")
+  testing.expect(policy_allows("transit:transit/app", "transit", "transit/app"), "namespaced transit prefix")
+  testing.expect(!policy_allows("transit:app", "transit", "app"), "transit rules only match transit paths")
+  testing.expect(policy_allows("transit:app-*", "transit", "transit/app-admin-kek"), "transit wildcard prefix")
+  testing.expect(policy_allows("admin", "audit", "audit"), "admin includes audit")
+  testing.expect(!policy_allows("read", "audit", "audit"), "read does not include audit")
+}
+
+fn test_store_and_key_files_are_private() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  _ = fs.make_directory_all(".dial-perm-test") catch {}
+  db := ".dial-perm-test/vault.db"
+  old_db := ".dial-perm-test/old.db"
+  kf := ".dial-perm-test/wrap.key"
+  _ = fs.remove(db) catch {}
+  _ = fs.remove(old_db) catch {}
+  _ = fs.remove(kf) catch {}
+
+  st := open_store(arena, db) catch {
+    testing.expect(false, "open new store")
+    return
+  }
+  close_store(&st)
+  info := fs.metadata(db) catch {
+    testing.expect(false, "stat new db")
+    return
+  }
+  testing.expect((info.mode & 0o777) == 0o600, "new vault.db is 0600")
+
+  // A database an earlier release left world-readable is tightened at startup.
+  fs.write_all(old_db, "") catch { testing.expect(false, "create old db") }
+  of := fs.open(old_db) catch {
+    testing.expect(false, "open old db")
+    return
+  }
+  fs.set_permissions(&of, 0o644) catch {}
+  fs.close(&of)
+  st2 := open_store(arena, old_db) catch {
+    testing.expect(false, "open old store")
+    return
+  }
+  close_store(&st2)
+  info2 := fs.metadata(old_db) catch {
+    testing.expect(false, "stat old db")
+    return
+  }
+  testing.expect((info2.mode & 0o777) == 0o600, "existing 0644 vault.db is tightened to 0600")
+
+  _ = load_or_create_keyfile_key(arena, kf) catch {
+    testing.expect(false, "create keyfile")
+    return
+  }
+  info3 := fs.metadata(kf) catch {
+    testing.expect(false, "stat keyfile")
+    return
+  }
+  testing.expect((info3.mode & 0o777) == 0o600, "auto-unseal keyfile is 0600")
+
+  // write_private_file tightens a file that already exists with looser permissions.
+  kf2 := ".dial-perm-test/loose.txt"
+  fs.write_all(kf2, "x") catch {}
+  lf := fs.open(kf2) catch {
+    testing.expect(false, "open loose")
+    return
+  }
+  fs.set_permissions(&lf, 0o644) catch {}
+  fs.close(&lf)
+  write_private_file(kf2, "secret") catch { testing.expect(false, "rewrite loose") }
+  info4 := fs.metadata(kf2) catch {
+    testing.expect(false, "stat loose")
+    return
+  }
+  testing.expect((info4.mode & 0o777) == 0o600, "write_private_file tightens an existing file")
+  testing.expect(bytes.equal(init_secrets_path(arena, db), ".dial-perm-test/vault.db.init-secrets"), "init secrets sit beside the database")
+
+  _ = fs.remove(db) catch {}
+  _ = fs.remove(old_db) catch {}
+  _ = fs.remove(kf) catch {}
+  _ = fs.remove(kf2) catch {}
+  _ = fs.remove_directory(".dial-perm-test") catch {}
+}
+
+fn test_audit_chain_detects_truncation_shift_and_rekeying() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // Tail truncation.
+  {
+    store := fresh_store(arena)
+    defer close_store(&store)
+    record_audit(&store, "alice", "kv_read", "prod/a", "ok", "v1") catch {}
+    record_audit(&store, "alice", "kv_read", "prod/b", "ok", "v1") catch {}
+    vr := verify_audit_chain(arena, &store)
+    testing.expect(vr.ok && vr.head_verified && bytes.equal(vr.mode, "full"), vr.error)
+    exec_sql(arena, &store, "DELETE FROM audit_log WHERE id = (SELECT MAX(id) FROM audit_log);")
+    vt := verify_audit_chain(arena, &store)
+    testing.expect(!vt.ok, "dropping the last entry is detected")
+  }
+  // Field-boundary shift: the old "|"-joined preimage could not tell these apart.
+  {
+    store := fresh_store(arena)
+    defer close_store(&store)
+    record_audit(&store, "a", "b|c", "p", "ok", "d") catch {}
+    exec_sql(arena, &store, "UPDATE audit_log SET subject = 'a|b', action = 'c' WHERE subject = 'a';")
+    vs := verify_audit_chain(arena, &store)
+    testing.expect(!vs.ok, "moving a | between fields is detected")
+  }
+  // Recomputing without the master key: neither an unkeyed hash nor another key's MAC passes.
+  {
+    store := fresh_store(arena)
+    defer close_store(&store)
+    record_audit(&store, "alice", "kv_read", "prod/a", "ok", "v1") catch {}
+    last := list_audit(arena, &store, 1) catch []
+    testing.expect(last.len == 1, "read last entry")
+    if last.len == 1 {
+      r := last[0]
+      forged := audit_legacy_hash(arena, r.prev_hash, r.created_at, r.subject, r.action, r.path, r.outcome, "forged")
+      exec_sql(arena, &store, strings.format(arena, "UPDATE audit_log SET detail = 'forged', entry_hash = '{}' WHERE id = {};", forged, r.id))
+      exec_sql(arena, &store, strings.format(arena, "UPDATE audit_head SET last_hash = '{}';", forged))
+      v1 := verify_audit_chain(arena, &store)
+      testing.expect(!v1.ok, "an unkeyed recomputation is rejected")
+      other: [32]u8
+      for i in 0..32 { other[i] = 7 }
+      forged2 := audit_v2_hash(arena, &other, r.id, r.prev_hash, r.created_at, r.subject, r.action, r.path, r.outcome, "forged")
+      exec_sql(arena, &store, strings.format(arena, "UPDATE audit_log SET entry_hash = '{}' WHERE id = {};", forged2, r.id))
+      exec_sql(arena, &store, strings.format(arena, "UPDATE audit_head SET last_hash = '{}';", forged2))
+      v2 := verify_audit_chain(arena, &store)
+      testing.expect(!v2.ok, "a MAC under another key is rejected")
+    }
+  }
+  // Deleting the authenticated head.
+  {
+    store := fresh_store(arena)
+    defer close_store(&store)
+    exec_sql(arena, &store, "DELETE FROM audit_head;")
+    vh := verify_audit_chain(arena, &store)
+    testing.expect(!vh.ok, "a missing head is detected")
+    refused := false
+    record_audit(&store, "x", "y", "z", "ok", "") catch { refused = true }
+    testing.expect(refused, "appending to a chain whose head was deleted is refused")
+  }
+  // Sealed: structure only, and the result says so.
+  {
+    store := fresh_store(arena)
+    defer close_store(&store)
+    seal_vault(&store)
+    vs := verify_audit_chain(arena, &store)
+    testing.expect(vs.ok && bytes.equal(vs.mode, "structure") && !vs.head_verified && bytes.contains(vs.note, "sealed"), "sealed verify checks structure and says so")
+    exec_sql(arena, &store, "DELETE FROM audit_log WHERE id = (SELECT MAX(id) FROM audit_log);")
+    vt := verify_audit_chain(arena, &store)
+    testing.expect(!vt.ok, "sealed verify still catches tail truncation")
+  }
+}
+
+fn remove_db_files(arena: *mem.Arena, db: str) {
+  sfx: [4]str = ["", "-journal", "-wal", "-shm"]
+  for x in sfx { _ = fs.remove(strings.format(arena, "{}{}", db, x)) catch {} }
+}
+
+fn canary_of(arena: *mem.Arena, store: *const DialStore) str {
+  q := sq.prepare(store.db, "SELECT canary_enc FROM seal_meta WHERE id = 1") catch { return "" }
+  defer sq.finalize(&q.statement)
+  if !(sq.next(&q.statement) catch false) { return "" }
+  return sq.text(arena, &q.statement, 0)
+}
+
+// What an attacker with write access to the database file can do without the master key:
+// recompute every entry with the unkeyed hash an earlier release used.
+fn downgrade_audit_rows(arena: *mem.Arena, store: *const DialStore) {
+  rows := list_audit(arena, store, 100000) catch []
+  prev: str = "genesis"
+  i := rows.len
+  for i > 0 {
+    i -= 1
+    r := rows[i]
+    h := audit_legacy_hash(arena, prev, r.created_at, r.subject, r.action, r.path, r.outcome, r.detail)
+    exec_sql(arena, store, strings.format(arena, "UPDATE audit_log SET prev_hash = '{}', entry_hash = '{}' WHERE id = {};", prev, h, r.id))
+    prev = h
+  }
+}
+
+fn test_audit_chain_written_by_earlier_release_still_verifies() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  _ = fs.make_directory_all(".dial-audit-test") catch {}
+  db := ".dial-audit-test/old.db"
+  remove_db_files(arena, db)
+  mk: [32]u8
+  {
+    st := open_store(arena, db) catch {
+      testing.expect(false, "open")
+      return
+    }
+    _ = init_vault(arena, &st, 1, 1, "") catch {
+      testing.expect(false, "init")
+      break InitVaultResult{}
+    }
+    mk = st.master_key
+    // Make the file look like an earlier release wrote it: a dial-v1 canary and an
+    // unkeyed SHA-256 audit chain over "|"-joined fields, with no audit head.
+    old_canary := aead_seal_str(arena, &mk, "seal_meta:canary", CanaryPlaintext) catch ""
+    exec_sql(arena, &st, strings.format(arena, "UPDATE seal_meta SET canary_enc = '{}';", old_canary))
+    exec_sql(arena, &st, "DELETE FROM audit_log; DELETE FROM audit_head;")
+    prev: str = "genesis"
+    for i in 0..3 {
+      ts: i64 = 1700000000 + #cast(i64, i)
+      h := audit_legacy_hash(arena, prev, ts, "system", "kv_write", "prod/x", "ok", "v1")
+      exec_sql(arena, &st, strings.format(arena, "INSERT INTO audit_log (subject, action, path, outcome, detail, created_at, prev_hash, entry_hash) VALUES ('system', 'kv_write', 'prod/x', 'ok', 'v1', {}, '{}', '{}');", ts, prev, h))
+      prev = h
+    }
+    close_store(&st)
+  }
+
+  st := open_store(arena, db) catch {
+    testing.expect(false, "reopen")
+    return
+  }
+  defer close_store(&st)
+  testing.expect(st.sealed && !st.audit_pinned, "a store from an earlier release is not pinned")
+  v0 := verify_audit_chain(arena, &st)
+  testing.expect(v0.ok && bytes.equal(v0.mode, "structure") && v0.checked == 3 && v0.legacy_entries == 3, v0.error)
+
+  ok := unseal_vault_with_key(arena, &st, &mk) catch false
+  testing.expect(ok && st.audit_pinned && bytes.starts_with(canary_of(arena, &st), "dial-v2:"), "unseal adopts the legacy rows and upgrades the canary")
+  v1 := verify_audit_chain(arena, &st)
+  testing.expect(v1.ok && bytes.equal(v1.mode, "full") && v1.checked == 4 && v1.legacy_entries == 3 && v1.head_verified, v1.error)
+
+  exec_sql(arena, &st, "UPDATE audit_log SET detail = 'v9' WHERE id = 2;")
+  v2 := verify_audit_chain(arena, &st)
+  testing.expect(!v2.ok && v2.broken_id == 2, "tampering with a legacy row is still detected")
+  close_store(&st)
+  remove_db_files(arena, db)
+  _ = fs.remove_directory(".dial-audit-test") catch {}
+}
+
+fn test_audit_chain_downgrade_to_unkeyed_is_detected() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  _ = fs.make_directory_all(".dial-downgrade-test") catch {}
+  db := ".dial-downgrade-test/v.db"
+  remove_db_files(arena, db)
+  mk: [32]u8
+  {
+    st := open_store(arena, db) catch {
+      testing.expect(false, "open")
+      return
+    }
+    _ = init_vault(arena, &st, 1, 1, "") catch {
+      testing.expect(false, "init")
+      break InitVaultResult{}
+    }
+    mk = st.master_key
+    record_audit(&st, "alice", "kv_read", "prod/a", "ok", "v1") catch {}
+    // Rewrite every entry as if an earlier release wrote it and drop the head.
+    downgrade_audit_rows(arena, &st)
+    exec_sql(arena, &st, "DELETE FROM audit_head;")
+    vr := verify_audit_chain(arena, &st)
+    testing.expect(!vr.ok, "an all-legacy rewrite of a keyed chain is detected")
+    refused := false
+    record_audit(&st, "x", "y", "z", "ok", "") catch { refused = true }
+    testing.expect(refused, "the rewritten rows are not adopted")
+    close_store(&st)
+  }
+  st := open_store(arena, db) catch {
+    testing.expect(false, "reopen")
+    return
+  }
+  defer close_store(&st)
+  testing.expect(st.audit_pinned, "the v2 canary survives the rewrite")
+  vs := verify_audit_chain(arena, &st)
+  testing.expect(!vs.ok, "sealed structure check catches the rewrite")
+  ok := unseal_vault_with_key(arena, &st, &mk) catch false
+  vu := verify_audit_chain(arena, &st)
+  testing.expect(ok && !vu.ok, "unsealing does not launder the rewrite")
+  close_store(&st)
+  remove_db_files(arena, db)
+  _ = fs.remove_directory(".dial-downgrade-test") catch {}
+}
+
+fn test_pki_dates_from_2050_use_generalized_time() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  // 40 years from 2026 ends after 2050.
+  ca := pki_generate_ca(arena, "default", "Long Root", 14600) catch {
+    testing.expect(false, "long CA")
+    return
+  }
+  gt: [4]u8 = [0x18, 0x0f, '2', '0']
+  testing.expect(bytes.contains(ca.cert_der, gt[..]), "notAfter after 2049 is GeneralizedTime")
+  ut: [2]u8 = [0x17, 0x0d]
+  testing.expect(bytes.contains(ca.cert_der, ut[..]), "notBefore before 2050 stays UTCTime")
+  leaf := pki_issue_cert(arena, ca.common_name, ca.cert_pem, &ca.private_key_seed, 2, "h.home.arpa", [], 3600) catch {
+    testing.expect(false, "leaf under long CA")
+    return
+  }
+  testing.expect(pki_verify_leaf_der(leaf.cert_der, ca.cert_der, "h.home.arpa", now_unix_secs()), "leaf under a GeneralizedTime CA validates")
+}
+
+fn test_transit_enforces_key_types() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := fresh_store(arena)
+  defer close_store(&store)
+  empty_tk := TransitKeyRecord{}
+  empty_tr := TransitEncryptResult{}
+
+  bogus := transit_create_key(arena, &store, "k-rsa", "rsa-4096") catch empty_tk
+  testing.expect(bogus.name.len == 0, "unknown key type rejected")
+  enc_k := transit_create_key(arena, &store, "k-enc", "") catch empty_tk
+  testing.expect(bytes.equal(enc_k.key_type, "chacha20-poly1305"), "default type is chacha20-poly1305")
+  sig_k := transit_create_key(arena, &store, "k-sig", "ed25519") catch empty_tk
+  testing.expect(bytes.equal(sig_k.key_type, "ed25519"), "ed25519 key created")
+  retype := transit_create_key(arena, &store, "k-enc", "ed25519") catch empty_tk
+  testing.expect(retype.name.len == 0, "existing key cannot change type")
+
+  msg := base64.encode(arena, "payload")
+  s1 := transit_sign(arena, &store, "k-enc", msg) catch ""
+  testing.expect(s1.len == 0, "an encryption key does not sign")
+  e1 := transit_encrypt(arena, &store, "k-sig", msg) catch empty_tr
+  testing.expect(e1.ciphertext.len == 0, "a signing key does not encrypt")
+  e2 := transit_encrypt(arena, &store, "k-enc", msg) catch empty_tr
+  d2 := transit_decrypt(arena, &store, "k-sig", e2.ciphertext) catch ""
+  testing.expect(e2.ciphertext.len > 0 && d2.len == 0, "a signing key does not decrypt")
+  sig := transit_sign(arena, &store, "k-sig", msg) catch ""
+  ok := transit_verify(arena, &store, "k-sig", msg, sig) catch false
+  testing.expect(ok, "ed25519 sign/verify works")
+  vbad := true
+  _ = transit_verify(arena, &store, "k-enc", msg, sig) catch {
+    vbad = false
+    break false
+  }
+  testing.expect(!vbad, "an encryption key does not verify")
+
+  // Non-canonical versions do not alias v1.
+  rest := e2.ciphertext[9..]
+  v01 := transit_decrypt(arena, &store, "k-enc", strings.format(arena, "vault:v01:{}", rest)) catch ""
+  vplus := transit_decrypt(arena, &store, "k-enc", strings.format(arena, "vault:v+1:{}", rest)) catch ""
+  v1 := transit_decrypt(arena, &store, "k-enc", e2.ciphertext) catch ""
+  testing.expect(v01.len == 0 && vplus.len == 0 && bytes.equal(v1, msg), "only vault:v1: decrypts")
+}
+
+fn test_ttls_are_bounded() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := fresh_store(arena)
+  defer close_store(&store)
+  now := now_unix_secs()
+  e0 := expiry_from_ttl(now, 0) catch -1
+  e1 := expiry_from_ttl(now, 60) catch -1
+  en := expiry_from_ttl(now, -1) catch -1
+  eb := expiry_from_ttl(now, 9223372036854775807) catch -1
+  ec := expiry_from_ttl(now, MaxTtlSecs + 1) catch -1
+  testing.expect(e0 == 0 && e1 == now + 60 && en == -1 && eb == -1 && ec == -1, "expiry_from_ttl bounds")
+
+  t := create_token_raw(arena, &store, "t-big", "svc", "read", "raw-big", 9223372036854775807) catch { break TokenRecord{} }
+  testing.expect(t.id.len == 0, "overflowing token TTL rejected")
+  t2 := create_token_raw(arena, &store, "t-neg", "svc", "read", "raw-neg", -5) catch { break TokenRecord{} }
+  testing.expect(t2.id.len == 0, "negative token TTL rejected")
+  v := kv_put(arena, &store, "prod", "x", "v", -1, "root") catch 0
+  testing.expect(v == 0, "negative KV TTL rejected")
+  ca := pki_generate_ca(arena, "default", "CA", 1000000000000) catch { break PkiCaBundle{} }
+  testing.expect(ca.cert_der.len == 0, "huge CA lifetime rejected")
+  ca2 := pki_generate_ca(arena, "default", "CA", 30) catch { break PkiCaBundle{} }
+  leaf := pki_issue_cert(arena, ca2.common_name, ca2.cert_pem, &ca2.private_key_seed, 2, "h", [], -1) catch { break PkiIssuedCert{} }
+  testing.expect(leaf.cert_der.len == 0, "negative leaf TTL rejected")
+  acc := pki_issue_access_cert(arena, &ca2.private_key_seed, "s", "p", [], 9223372036854775807) catch ""
+  testing.expect(acc.len == 0, "overflowing access-cert TTL rejected")
+}
+
+fn test_share_parsing_is_canonical() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  hex := "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+  ok := parse_shamir_share(strings.format(arena, "dial-share-v1:7:{}", hex)) catch { break ParsedShare{} }
+  testing.expect(ok.x == 7, "canonical share parses")
+  z := parse_shamir_share(strings.format(arena, "dial-share-v1:07:{}", hex)) catch { break ParsedShare{} }
+  p := parse_shamir_share(strings.format(arena, "dial-share-v1:+7:{}", hex)) catch { break ParsedShare{} }
+  big := parse_shamir_share(strings.format(arena, "dial-share-v1:256:{}", hex)) catch { break ParsedShare{} }
+  g := parse_shamir_share("garbage") catch { break ParsedShare{} }
+  testing.expect(z.x == 0 && p.x == 0 && big.x == 0 && g.x == 0, "non-canonical or garbage shares rejected")
+}
+
+fn test_aead_bindings_are_unambiguous_and_old_ciphertexts_open() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := fresh_store(arena)
+  defer close_store(&store)
+  empty_kv := KvRecord{}
+
+  // ns "a:b" + path "c" and ns "a" + path "b:c" had the same v1 binding "kv:a:b:c:v1".
+  _ = kv_put(arena, &store, "a:b", "c", "first", 0, "root") catch 0
+  q := sq.prepare(store.db, "SELECT value_enc FROM kv_secrets WHERE namespace = 'a:b'") catch {
+    testing.expect(false, "select")
+    return
+  }
+  enc: str = ""
+  if sq.next(&q.statement) catch false { enc = sq.text(arena, &q.statement, 0) }
+  sq.finalize(&q.statement)
+  testing.expect(bytes.starts_with(enc, "dial-v2:"), "new KV values are dial-v2 envelopes")
+  exec_sql(arena, &store, strings.format(arena, "INSERT INTO kv_secrets (namespace, path, version, value_enc, created_at) VALUES ('a', 'b:c', 1, '{}', 0);", enc))
+  moved := kv_get(arena, &store, "a", "b:c", 1) catch empty_kv
+  testing.expect(moved.value.len == 0, "a ciphertext moved to a colliding name does not open")
+
+  // dial-v1 envelopes written by an earlier release still open.
+  old_kv := aead_seal_str(arena, &store.master_key, "kv:legacy:db:v1", "old-value") catch ""
+  exec_sql(arena, &store, strings.format(arena, "INSERT INTO kv_secrets (namespace, path, version, value_enc, created_at) VALUES ('legacy', 'db', 1, '{}', 0);", old_kv))
+  got := kv_get(arena, &store, "legacy", "db", 0) catch empty_kv
+  testing.expect(bytes.equal(got.value, "old-value"), "legacy KV value opens")
+
+  old_item := aead_seal_str(arena, &store.master_key, "vault:alice:itm_old", "old-pw") catch ""
+  exec_sql(arena, &store, strings.format(arena, "INSERT INTO personal_items (id, owner, title, username, url, folder, secret_enc, totp_enc, notes_enc, favorite, updated_at) VALUES ('itm_old', 'alice', 'Old', '', '', '', '{}', '', '', 0, 0);", old_item))
+  it := vault_get_item(arena, &store, "itm_old", "alice", false) catch { break PersonalItemRecord{} }
+  testing.expect(bytes.equal(it.secret, "old-pw"), "legacy vault item opens")
+
+  // A legacy transit key (and one with a type string the old release accepted unchecked).
+  tkey := generate_key32() catch {
+    testing.expect(false, "key")
+    return
+  }
+  vjson := strings.format(arena, "{{\"1\":\"{}\"}}", base64.encode(arena, tkey[..]))
+  vers_enc := aead_seal_str(arena, &store.master_key, "transit:key:oldk", vjson) catch ""
+  exec_sql(arena, &store, strings.format(arena, "INSERT INTO transit_keys (name, key_type, latest_version, min_decryption_version, versions_enc, created_at, rotated_at) VALUES ('oldk', 'rsa-4096', 1, 1, '{}', 0, 0);", vers_enc))
+  env := aead_seal_str(arena, &tkey, "transit:oldk:v1", "old-plain") catch ""
+  ct := strings.format(arena, "vault:v1:{}", base64.encode(arena, env))
+  pt := transit_decrypt(arena, &store, "oldk", ct) catch ""
+  testing.expect(bytes.equal(pt, base64.encode(arena, "old-plain")), "legacy transit key and ciphertext open")
+  re := transit_encrypt(arena, &store, "oldk", base64.encode(arena, "new")) catch { break TransitEncryptResult{} }
+  testing.expect(re.ciphertext.len > 0, "legacy key with unknown type keeps encrypting")
+
+  ca := pki_generate_ca(arena, "legacy", "Legacy CA", 30) catch {
+    testing.expect(false, "ca")
+    return
+  }
+  seed_enc := aead_seal_str(arena, &store.master_key, "pki:ca:legacy", ca.private_key_seed[..]) catch ""
+  exec_sql(arena, &store, strings.format(arena, "INSERT INTO pki_ca (name, common_name, cert_pem, cert_der_b64, key_seed_enc, pub_key_b64, fingerprint, created_at) VALUES ('legacy', 'Legacy CA', '', '', '{}', '', '', 0);", seed_enc))
+  rec := pki_load_ca(arena, &store, "legacy") catch { break PkiCaRecord{} }
+  seed := pki_decrypt_ca_seed(arena, &store, &rec) catch {
+    testing.expect(false, "legacy CA seed opens")
+    return
+  }
+  testing.expect(constant_time_equal(seed[..], ca.private_key_seed[..]), "legacy CA seed matches")
+}
+
+fn test_totp_secret_parameter_and_password_alphabet() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(bytes.equal(extract_totp_secret("otpauth://totp/secret=EVIL?secret=GOOD&issuer=x"), "GOOD"), "secret= in the label is ignored")
+  testing.expect(bytes.equal(extract_totp_secret("otpauth://totp/x?issuer=secret=EVIL&secret=GOOD"), "GOOD"), "secret= inside another parameter is ignored")
+  testing.expect(bytes.equal(extract_totp_secret("otpauth://totp/x?mysecret=EVIL&secret=GOOD#frag"), "GOOD"), "only the exact secret key counts")
+  testing.expect(bytes.equal(extract_totp_secret("otpauth://totp/x?issuer=a"), ""), "no secret parameter yields empty")
+  testing.expect(bytes.equal(extract_totp_secret("  JBSWY3DP  "), "JBSWY3DP"), "raw secret passes through")
+
+  pw := generate_password(arena, 64, false) catch ""
+  alphabet := "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+  all_in := pw.len == 64
+  for c in pw {
+    one: [1]u8 = [c]
+    if !bytes.contains(alphabet, one[..]) { all_in = false }
+  }
+  testing.expect(all_in, "password has the requested length and alphabet")
+  hx := random_hex(arena, 16) catch ""
+  testing.expect(hx.len == 32, "random_hex")
+}

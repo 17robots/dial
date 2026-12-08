@@ -159,8 +159,8 @@ fn test_vault_seal_unseal_kv_transit_personal_and_audit() {
     folder: "Dev",
     secret: "hunter2-ultra-secret",
     totp_secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
-  }) catch ""
-  got_it := vault_get_item(arena, &store, item_id) catch empty_pi
+  }, false) catch ""
+  got_it := vault_get_item(arena, &store, item_id, "root", false) catch empty_pi
   testing.expect(bytes.equal(got_it.secret, "hunter2-ultra-secret") && got_it.totp_secret.len > 0, "personal vault roundtrip")
 
   // 5. SOPS-style in-place DCF encryption

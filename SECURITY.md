@@ -9,7 +9,31 @@
 | Passphrase KDF | Argon2id (OWASP recommended parameters) | RFC 9106 |
 | Internal PKI & Signing | Ed25519 X.509 v3 DER/PEM | RFC 8032 / RFC 8410 / RFC 5280 |
 | 2FA TOTP | HMAC-SHA1 / Base32 6-digit 30s TOTP | RFC 6238 / RFC 4648 |
-| Audit Log Integrity | SHA-256 Hash Chain (`prev_hash -> entry_hash`) | FIPS 180-4 |
+| Audit Log Integrity | HMAC-SHA256 keyed hash chain over length-prefixed fields + MACed head (`v2:`); SHA-256 for rows from earlier releases | RFC 2104 / FIPS 180-4 |
 | Bearer Tokens | HMAC-SHA256 revocable tokens (`dlt1...`) | RFC 2104 |
+
+## Versioned Formats
+
+Formats on disk carry a version, so data written by an earlier release keeps working:
+
+- **AEAD envelopes.** New ciphertexts are `dial-v2:` envelopes. Their binding is a length-prefixed list of the domain and every name part (namespace, path, version, key name, item owner, item id, field), so names that contain `:` cannot collide. `dial-v1:` envelopes, bound to the old `kv:{ns}:{path}:v{n}`-style strings, still decrypt. `.dcf` files (`ENC[dial-v1:...]`) are unchanged.
+- **Audit chain.** New entries are `v2:` + HMAC-SHA256 under a key derived from the master key. The preimage length-prefixes the row id, `prev_hash`, timestamp and every text field. The `audit_head` row stores the last id, last hash and entry count under the same key, so dropping entries from the tail is detected. Entries written by earlier releases (plain SHA-256 over `|`-joined fields) still verify, but only as a prefix of the chain: the first unseal by this release appends the first keyed entry after them and re-seals the seal canary as a `dial-v2:` envelope. From then on a missing head, or rows rewritten in the old unkeyed format, fail verification.
+- **Verifying while sealed.** Without the master key `dial audit --verify --state PATH` (and `/v1/audit/verify`) checks links, legacy hashes and that the log ends at the recorded head. It cannot check entry or head MACs, and the output says so (`"mode":"structure"`). Unsealed, the mode is `"full"`.
+- **Limit.** Someone who keeps a copy of the database from *before* the upgrade can roll the whole file back to it. Ship the audit stream to a SIEM webhook, or record `head_hash` from `dial audit --verify` elsewhere, if you need to detect that.
+
+## Access Control
+
+- **Seal gate.** While sealed, every route except `/v1/sys/health`, `/v1/sys/init`, `/v1/sys/unseal`, `/v1/sys/seal` and the static `/ui` page answers `503`. That covers `/metrics`, the audit log and token creation. The store layer refuses as well.
+- **Policies.** See [docs/cli.md](docs/cli.md#tokens--policies). A prefix matches only on a `/` boundary.
+- **Personal vault items** belong to the token subject that created them. Other tokens get `404` on reveal or delete and `403` on overwrite. Only `admin` sees every item.
+- **Audit log.** `/v1/audit` and `/v1/audit/verify` need `admin` or the `audit` capability.
+- **PKI root CA.** `/v1/pki/init` needs `admin`. It replaces an existing CA only when the request has `"force": true`.
+
+## Files and Secrets on Disk
+
+- `vault.db` is created `0600`. SQLite creates its `-journal`, `-wal` and `-shm` files with the same mode. On startup an existing database or journal that group or others can read is tightened to `0600`.
+- The auto-unseal keyfile and the `--dev` unseal key are written `0600` from creation.
+- On first boot with auto-unseal, `dial server` generates the root token and recovery shares itself. At a terminal it prints them. When stdout is not a terminal (systemd, journald, a log file), it writes them to `<state>.init-secrets` (mode `0600`) beside the database and prints only that path. Move them offline and delete the file.
+- Randomness comes from the OS CSPRNG. If it fails, the operation fails; dial never falls back to fixed bytes. Generated passwords use rejection sampling, so no character is favoured.
 
 Report vulnerabilities privately via GitHub Security Advisories (`https://github.com/17robots/dial/security/advisories/new`).

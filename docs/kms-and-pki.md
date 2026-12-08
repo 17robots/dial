@@ -19,6 +19,19 @@ dial transit rotate desk-root
 dial transit rewrap desk-root "$CT"
 ```
 
+### Key types
+
+A key has one type, and only that type's operations work with it:
+
+| Type | Operations |
+| :--- | :--- |
+| `chacha20-poly1305` (default) | encrypt, decrypt, rewrap |
+| `ed25519` (`dial transit create signer --type ed25519`) | sign, verify |
+
+Any other type is rejected with `400` when the key is created. Using a key for the other type's operation also returns `400`. Keys an earlier release stored with an unrecognised type string keep working as encryption keys. Ciphertext versions must be written canonically: `vault:v2:` works, `vault:v02:` and `vault:v+2:` are rejected.
+
+A token scoped with `transit:<key>` covers that key (and `<key>/...`) only, not other keys that share its prefix. See [Tokens & Policies](cli.md#tokens--policies).
+
 ### Wiring Desk's Cluster KMS to Dial
 
 Point `desk server` directly at Dial with zero configuration changes:
@@ -35,7 +48,7 @@ desk server --port 7443 --ui
 Initialize a self-hosted Ed25519 Root CA for internal HTTPS (`*.home.arpa`), mTLS, and zero-trust Door certificates:
 
 ```bash
-# Initialize the Ed25519 Root CA
+# Initialize the Ed25519 Root CA (admin token; --force to replace an existing CA)
 dial pki init --cn "17robots-homelab-root-ca"
 
 # Export the Root CA PEM certificate (safe to trust on your PC / commit to pki/)
@@ -48,6 +61,8 @@ dial pki issue trackr.home.arpa --ttl 86400
 dial pki certs
 dial pki revoke <serial>
 ```
+
+Validity dates through 2049 are encoded as UTCTime. Dates from 2050 on use GeneralizedTime, as RFC 5280 requires. TTLs must be positive and at most ten years for leaves and access certificates (`ttl_secs`), or 100 years for the root CA (`ttl_days`). Values outside these ranges are rejected with `400`.
 
 ## Zero-Trust Access Certificates for Door
 

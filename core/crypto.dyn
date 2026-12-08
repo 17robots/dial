@@ -89,14 +89,15 @@ pub fn generate_key32() [32]u8!io.IoErr {
   return key
 }
 
-pub fn random_hex(arena: *mem.Arena, nbytes: usize) str {
+// Random bytes as hex. Fails when the operating system CSPRNG fails; it never
+// falls back to fixed bytes.
+pub fn random_hex(arena: *mem.Arena, nbytes: usize) str!io.IoErr {
   buf := mem.push_bytes(arena, nbytes)
-  random.fill(buf) catch {}
+  random.fill(buf) catch { fail .InvalidInput }
   return hex_encode(arena, buf)
 }
 
-// Encrypts plaintext using ChaCha20-Poly1305 AEAD bound to `aad` -> `dial-v1:<nonce_b64>:<tag_b64>:<ct_b64>`.
-pub fn aead_seal_str(arena: *mem.Arena, key: *const [32]u8, aad: str, plain: []const u8) str!io.IoErr {
+fn aead_seal_prefixed(arena: *mem.Arena, prefix: str, key: *const [32]u8, aad: []const u8, plain: []const u8) str!io.IoErr {
   nonce: [12]u8
   random.fill(nonce[..]) catch { fail .InvalidInput }
   tag: [16]u8
@@ -104,18 +105,61 @@ pub fn aead_seal_str(arena: *mem.Arena, key: *const [32]u8, aad: str, plain: []c
   aead.seal(cipher, tag[..], plain, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
   return strings.format(
     arena,
-    "dial-v1:{}:{}:{}",
+    "{}{}:{}:{}",
+    prefix,
     base64.encode(arena, nonce[..]),
     base64.encode(arena, tag[..]),
     base64.encode(arena, cipher),
   )
 }
 
+// Encrypts plaintext using ChaCha20-Poly1305 AEAD bound to `aad` -> `dial-v1:<nonce_b64>:<tag_b64>:<ct_b64>`.
+// Use it only with fixed binding strings; anything built from user-controlled names goes
+// through aead_seal_bound, whose binding cannot collide.
+pub fn aead_seal_str(arena: *mem.Arena, key: *const [32]u8, aad: str, plain: []const u8) str!io.IoErr {
+  return try aead_seal_prefixed(arena, "dial-v1:", key, aad, plain)
+}
+
 // Authenticates and decrypts a `dial-v1:` AEAD envelope bound to `aad`.
 pub fn aead_open_str(arena: *mem.Arena, key: *const [32]u8, aad: str, envelope: []const u8) []u8!io.IoErr {
-  prefix := "dial-v1:"
-  if !bytes.starts_with(envelope, prefix) { fail .InvalidInput }
-  rest := envelope[prefix.len..]
+  if !bytes.starts_with(envelope, "dial-v1:") { fail .InvalidInput }
+  return try aead_open_prefixed(arena, key, aad, envelope[8..])
+}
+
+// Appends `<len>:<bytes>` so no field can absorb a separator from its neighbour.
+pub fn append_length_prefixed(arena: *mem.Arena, b: *strings.Builder, field: []const u8) {
+  strings.append(arena, b, strings.format(arena, "{}:", field.len))
+  strings.append(arena, b, field)
+}
+
+// The unambiguous AEAD binding used by `dial-v2:` envelopes: a version tag, the domain
+// and every part, each length-prefixed.
+pub fn aad_v2(arena: *mem.Arena, domain: str, parts: []const []const u8) str {
+  b := strings.Builder{}
+  strings.append(arena, &b, "dial-aad-v2|")
+  append_length_prefixed(arena, &b, domain)
+  for p in parts {
+    strings.append(arena, &b, "|")
+    append_length_prefixed(arena, &b, p)
+  }
+  return strings.bytes(&b)
+}
+
+// Encrypts plaintext into a `dial-v2:` envelope bound to aad_v2(domain, parts).
+pub fn aead_seal_bound(arena: *mem.Arena, key: *const [32]u8, domain: str, parts: []const []const u8, plain: []const u8) str!io.IoErr {
+  return try aead_seal_prefixed(arena, "dial-v2:", key, aad_v2(arena, domain, parts), plain)
+}
+
+// Opens a `dial-v2:` envelope bound to aad_v2(domain, parts), or a `dial-v1:` envelope
+// written by an earlier release, which was bound to the legacy string `legacy_aad`.
+pub fn aead_open_bound(arena: *mem.Arena, key: *const [32]u8, legacy_aad: str, domain: str, parts: []const []const u8, envelope: []const u8) []u8!io.IoErr {
+  if bytes.starts_with(envelope, "dial-v2:") {
+    return try aead_open_prefixed(arena, key, aad_v2(arena, domain, parts), envelope[8..])
+  }
+  return try aead_open_str(arena, key, legacy_aad, envelope)
+}
+
+fn aead_open_prefixed(arena: *mem.Arena, key: *const [32]u8, aad: []const u8, rest: []const u8) []u8!io.IoErr {
   c1 := find_byte(rest, ':')
   if c1 >= rest.len { fail .InvalidInput }
   n_b64 := rest[..c1]
@@ -146,7 +190,9 @@ pub fn derive_key_argon2id(arena: *mem.Arena, passphrase: str, salt: []const u8)
 }
 
 // Generates a CSPRNG high-entropy password of `length` characters (default 24, min 8, max 128).
-pub fn generate_password(arena: *mem.Arena, length: usize, symbols: bool) str {
+// Each character is drawn uniformly: random bytes at or above the largest multiple of the
+// alphabet size are discarded (rejection sampling), so no character is favoured.
+pub fn generate_password(arena: *mem.Arena, length: usize, symbols: bool) str!io.IoErr {
   n := length
   if n < 8 { n = 8 }
   if n > 128 { n = 128 }
@@ -154,11 +200,19 @@ pub fn generate_password(arena: *mem.Arena, length: usize, symbols: bool) str {
   if symbols {
     alphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_=+"
   }
-  rbuf := mem.push_bytes(arena, n * 2)
-  random.fill(rbuf) catch {}
+  limit: usize = 256 - (256 % alphabet.len)
   out := mem.push_bytes(arena, n)
-  for i in 0..n {
-    out[i] = alphabet[#cast(usize, rbuf[i]) % alphabet.len]
+  rbuf: [64]u8
+  filled: usize = 0
+  for filled < n {
+    random.fill(rbuf[..]) catch { fail .InvalidInput }
+    for rb in rbuf {
+      if filled >= n { break }
+      v: usize = rb
+      if v >= limit { continue }
+      out[filled] = alphabet[v % alphabet.len]
+      filled += 1
+    }
   }
   return out
 }
@@ -308,15 +362,25 @@ pub fn base32_decode(arena: *mem.Arena, input: str) []u8!io.IoErr {
 }
 
 // Extracts the Base32 secret from either a raw secret string or an `otpauth://totp/...?secret=XXX` URI.
+// Only the `secret` parameter of the query string counts: a label or another parameter
+// that merely contains `secret=` is ignored. A URI without one yields "".
 pub fn extract_totp_secret(raw: str) str {
   t := trim_ascii(raw)
-  if bytes.starts_with(t, "otpauth://") {
-    pos := bytes.find(t, "secret=") catch { return t }
-    rest := t[pos + 7..]
-    amp := find_byte(rest, '&')
-    return rest[..amp]
+  if !bytes.starts_with(t, "otpauth://") { return t }
+  q := find_byte(t, '?')
+  if q >= t.len { return "" }
+  query := t[q + 1..]
+  hash := find_byte(query, '#')
+  query = query[..hash]
+  pos: usize = 0
+  for pos <= query.len {
+    amp := pos + find_byte(query[pos..], '&')
+    pair := query[pos..amp]
+    eq := find_byte(pair, '=')
+    if eq < pair.len && bytes.equal(pair[..eq], "secret") { return pair[eq + 1..] }
+    pos = amp + 1
   }
-  return t
+  return ""
 }
 
 pub struct TotpCode {
@@ -366,10 +430,35 @@ pub fn token_hash(arena: *mem.Arena, raw_token: str) str {
   return sha256_hex(arena, raw_token)
 }
 
-pub fn mint_bearer_token(arena: *mem.Arena, key: *const [32]u8, token_id: str, subject: str) str {
-  nonce := random_hex(arena, 12)
+pub fn mint_bearer_token(arena: *mem.Arena, key: *const [32]u8, token_id: str, subject: str) str!io.IoErr {
+  nonce := try random_hex(arena, 12)
   body := strings.format(arena, "dlt1.{}.{}.{}", token_id, subject, nonce)
   mac: [32]u8
   _ = hmac.sha256(mac[..], key.*[..], body)
   return strings.format(arena, "{}.{}", body, hex_encode(arena, mac[..16]))
+}
+
+// Parses a version number written canonically: decimal digits only, no sign, no leading
+// zero, at least 1. `v02` or `v+2` must not alias `v2`.
+pub fn parse_canonical_version(s: []const u8) i64!io.IoErr {
+  if s.len == 0 || s.len > 18 { fail .InvalidInput }
+  if s[0] == '0' { fail .InvalidInput }
+  v: i64 = 0
+  for c in s {
+    if c < '0' || c > '9' { fail .InvalidInput }
+    d: i64 = c - '0'
+    v = v * 10 + d
+  }
+  return v
+}
+
+// Longest TTL any token, secret or certificate may ask for: ten years.
+pub const MaxTtlSecs: i64 = 315360000
+
+// Turns a TTL into an absolute expiry: 0 means none (returns 0); a negative TTL or one
+// past MaxTtlSecs fails with InvalidInput, so `now + ttl` can never overflow.
+pub fn expiry_from_ttl(now: i64, ttl_secs: i64) i64!io.IoErr {
+  if ttl_secs < 0 || ttl_secs > MaxTtlSecs { fail .InvalidInput }
+  if ttl_secs == 0 { return 0 }
+  return now + ttl_secs
 }

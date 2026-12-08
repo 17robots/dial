@@ -10,6 +10,10 @@ Open `http://<dial-host>:8200/ui` and select the **Personal Vault & 2FA** tab:
 - One-click **Copy Password** and **Copy Live 6-Digit 2FA Code** with a live 30-second countdown bar computed with RFC 6238 HMAC-SHA1 TOTP.
 - Built-in CSPRNG password generator right in the form.
 
+## Ownership
+
+Each item belongs to the token subject that created it. Other tokens cannot list, reveal, overwrite or delete it: reveal and delete answer `404`, and overwriting another owner's id answers `403`. An `admin` token sees and can edit every item, and an edit keeps the original owner. An item whose stored ciphertext fails to authenticate is reported as an error, not shown with an empty password.
+
 ## CLI Usage
 
 ```bash

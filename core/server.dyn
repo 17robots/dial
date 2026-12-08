@@ -37,7 +37,7 @@ struct DialServerState {
   lock: sync.Mutex,
 }
 
-dial_routes: [29]http.Route<DialServerState> = [
+dial_routes: [30]http.Route<DialServerState> = [
   http.get("/ui", h_web_ui),
   http.get("/ui/", h_web_ui),
   http.get("/v1/sys/health", h_health),
@@ -67,6 +67,7 @@ dial_routes: [29]http.Route<DialServerState> = [
   http.get("/v1/auth/tokens", h_tokens_list),
   http.post("/v1/auth/token/create", h_token_create),
   http.post("/v1/auth/token/revoke", h_token_revoke),
+  http.get("/v1/auth/token/lookup-self", h_token_lookup_self),
 ]
 
 fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
@@ -87,6 +88,44 @@ fn extract_req_token(req: *const http.Request) str {
   if bytes.starts_with(auth, "Bearer ") { return trim_ascii(auth[7..]) }
   if bytes.starts_with(auth, "bearer ") { return trim_ascii(auth[7..]) }
   return ""
+}
+
+// HTTP status for a store error. A store that is sealed answers 503 whatever the error.
+fn store_err_status(store: *const DialStore, err: io.IoErr) u16 {
+  if store.sealed { return 503 }
+  case err {
+    .NotFound => { return 404 }
+    .PermissionDenied => { return 403 }
+    .AlreadyExists => { return 409 }
+    .InvalidInput => { return 400 }
+    .Unsupported => { return 400 }
+    _ => { return 500 }
+  }
+}
+
+fn store_err_msg(status: u16, what: str) str {
+  if status == 503 { return "vault is sealed" }
+  return what
+}
+
+// An optional integer member: `fallback` when absent or null; InvalidInput when present
+// but not a whole number that fits in i64.
+fn json_opt_i64(obj: *const json.Value, key: str, fallback: i64) i64!io.IoErr {
+  v := json.object_get(obj, key)
+  if json.is_missing(v) || json.is_null(v) { return fallback }
+  return try json.as<i64>(v)
+}
+
+fn json_opt_bool(obj: *const json.Value, key: str) bool!io.IoErr {
+  v := json.object_get(obj, key)
+  if json.is_missing(v) || json.is_null(v) { return false }
+  return try json.as<bool>(v)
+}
+
+// Transit resources are authorized as "transit/<key>" so a transit policy prefix cannot
+// collide with any other path.
+fn transit_path(arena: *mem.Arena, name: str) str {
+  return strings.format(arena, "transit/{}", name)
 }
 
 fn require_auth(arena: *mem.Arena, req: *const http.Request, st: *DialServerState, cap: str, path: str) TokenRecord!io.IoErr {
@@ -151,24 +190,59 @@ fn h_health(res: *http.Response, _req: *const http.Request, st: *DialServerState
 fn h_init(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  parsed := json.parse(arena, req.body) catch nil
-  shares_n: u8 = 5
-  thr_k: u8 = 3
-  if parsed != nil {
-    sn := json.get<i64>(parsed, "shares") catch 5
-    tk := json.get<i64>(parsed, "threshold") catch 3
-    if sn >= 1 && sn <= 255 { shares_n = #cast(u8, sn) }
-    if tk >= 1 && tk <= shares_n { thr_k = #cast(u8, tk) }
+  sn: i64 = 5
+  tk: i64 = 0
+  has_tk := false
+  body := trim_ascii(req.body)
+  if body.len > 0 {
+    parsed := json.parse(arena, body) catch {
+      try send_json(res, 400, json_err(arena, "invalid JSON"))
+      return
+    }
+    if !json.is_object(parsed) {
+      try send_json(res, 400, json_err(arena, "expected a JSON object"))
+      return
+    }
+    sn = json_opt_i64(parsed, "shares", 5) catch {
+      try send_json(res, 400, json_err(arena, "'shares' must be an integer"))
+      return
+    }
+    tv := json.object_get(parsed, "threshold")
+    if !json.is_missing(tv) && !json.is_null(tv) {
+      has_tk = true
+      tk = json.as<i64>(tv) catch {
+        try send_json(res, 400, json_err(arena, "'threshold' must be an integer"))
+        return
+      }
+    }
   }
+  if sn < 1 || sn > 255 {
+    try send_json(res, 400, json_err(arena, "'shares' must be between 1 and 255"))
+    return
+  }
+  if !has_tk {
+    tk = 3
+    if sn < 3 { tk = sn }
+  }
+  if tk < 1 || tk > sn {
+    try send_json(res, 400, json_err(arena, "'threshold' must be between 1 and 'shares'"))
+    return
+  }
+  shares_n: u8 = #cast(u8, sn)
+  thr_k: u8 = #cast(u8, tk)
   sync.lock(&st.lock)
-  res_init := init_vault(arena, st.store, shares_n, thr_k, "") catch {
+  res_init := init_vault(arena, st.store, shares_n, thr_k, "") catch err {
     sync.unlock(&st.lock)
-    try send_json(res, 409, json_err(arena, "vault is already initialized"))
+    case err {
+      .AlreadyExists => { try send_json(res, 409, json_err(arena, "vault is already initialized")) }
+      .InvalidInput => { try send_json(res, 400, json_err(arena, "invalid shares/threshold")) }
+      _ => { try send_json(res, 500, json_err(arena, "vault initialization failed")) }
+    }
     return
   }
   sync.unlock(&st.lock)
   b := strings.Builder{}
-  strings.append(arena, &b, strings.format(arena, "{{\"initialized\":true,\"sealed\":false,\"root_token\":{},\"shares\":[", json.write_string(arena, res_init.root_token)))
+  strings.append(arena, &b, strings.format(arena, "{{\"initialized\":true,\"sealed\":false,\"threshold\":{},\"root_token\":{},\"shares\":[", thr_k, json.write_string(arena, res_init.root_token)))
   for i in 0..res_init.shares.len {
     if i > 0 { strings.append(arena, &b, ",") }
     strings.append(arena, &b, json.write_string(arena, res_init.shares[i]))
@@ -190,6 +264,13 @@ fn h_unseal(res: *http.Response, req: *const http.Request, st: *DialServerState)
     try send_json(res, 400, json_err(arena, "missing 'share'"))
     return
   }
+  // Reject a malformed share at once; the shares already submitted stay.
+  empty_ps := ParsedShare{}
+  ps := parse_shamir_share(share) catch empty_ps
+  if ps.x == 0 {
+    try send_json(res, 400, json_err(arena, "malformed share: expected dial-share-v1:<1-255>:<64 hex digits> (unseal progress kept)"))
+    return
+  }
 
   sync.lock(&st.lock)
   if !st.store.initialized {
@@ -202,12 +283,21 @@ fn h_unseal(res: *http.Response, req: *const http.Request, st: *DialServerState)
     try send_json(res, 200, "{\"sealed\":false,\"unseal_progress\":0}")
     return
   }
+  thr: usize = st.store.threshold_k
+  for prev in st.pending_shares.items {
+    pp := parse_shamir_share(prev) catch empty_ps
+    if pp.x == ps.x {
+      prog := st.pending_shares.items.len
+      sync.unlock(&st.lock)
+      try send_json(res, 400, json_err(arena, strings.format(arena, "share {} was already submitted (unseal progress {}/{})", ps.x, prog, thr)))
+      return
+    }
+  }
   array.push(&st.pending_shares, strings.clone(st.unseal_arena, share))
   prog := st.pending_shares.items.len
-  thr: usize = st.store.threshold_k
   if prog >= thr {
     ok := unseal_vault_with_shares(arena, st.store, st.pending_shares.items) catch false
-    // Always reset pending shares after attempt
+    // Reset pending shares after every attempt: which share was wrong is unknowable.
     mem.arena_release(st.unseal_arena)
     st.unseal_arena = mem.arena_alloc(0)
     st.pending_shares = array.make<str>(st.unseal_arena)
@@ -227,6 +317,13 @@ fn h_unseal(res: *http.Response, req: *const http.Request, st: *DialServerState)
 fn h_seal(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  sync.lock(&st.lock)
+  already := st.store.sealed
+  sync.unlock(&st.lock)
+  if already {
+    try send_json(res, 200, "{\"sealed\":true}")
+    return
+  }
   _ = require_auth(arena, req, st, "admin", "sys/seal") catch {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
@@ -268,18 +365,30 @@ fn query_param(arena: *mem.Arena, req: *const http.Request, name: str, fallback:
 fn h_kv_list(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  _ = require_auth(arena, req, st, "read", "kv/") catch {
+  // Listing one namespace needs read on "<ns>/"; listing every namespace needs admin.
+  ns := query_param(arena, req, "ns", "")
+  list_cap: str = "admin"
+  list_path: str = "kv/"
+  if ns.len > 0 {
+    list_cap = "read"
+    list_path = strings.format(arena, "{}/", ns)
+  }
+  _ = require_auth(arena, req, st, list_cap, list_path) catch {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  ns := query_param(arena, req, "ns", "")
   sync.lock(&st.lock)
   if st.store.sealed {
     sync.unlock(&st.lock)
     try send_json(res, 503, json_err(arena, "vault is sealed"))
     return
   }
-  recs := kv_list(arena, st.store, ns) catch []
+  recs := kv_list(arena, st.store, ns) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to list secrets")))
+    return
+  }
   sync.unlock(&st.lock)
   b := strings.Builder{}
   strings.append(arena, &b, "{\"secrets\":[")
@@ -324,9 +433,12 @@ fn h_kv_get(res: *http.Response, req: *const http.Request, st: *DialServerState)
     try send_json(res, 503, json_err(arena, "vault is sealed"))
     return
   }
-  rec := kv_get(arena, st.store, ns, path, ver) catch {
+  rec := kv_get(arena, st.store, ns, path, ver) catch err {
+    status := store_err_status(st.store, err)
     sync.unlock(&st.lock)
-    try send_json(res, 404, json_err(arena, "secret not found"))
+    msg: str = "secret not found"
+    if status != 404 { msg = store_err_msg(status, "secret could not be read") }
+    try send_json(res, status, json_err(arena, msg))
     return
   }
   record_audit(st.store, tok.subject, "kv_read", full_p, "ok", strings.format(arena, "v{}", rec.version)) catch {}
@@ -356,7 +468,12 @@ fn h_kv_versions(res: *http.Response, req: *const http.Request, st: *DialServerS
     return
   }
   sync.lock(&st.lock)
-  vers := kv_versions(arena, st.store, ns, path) catch []
+  vers := kv_versions(arena, st.store, ns, path) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to list versions")))
+    return
+  }
   sync.unlock(&st.lock)
   b := strings.Builder{}
   strings.append(arena, &b, "{\"versions\":[")
@@ -379,7 +496,11 @@ fn h_kv_put(res: *http.Response, req: *const http.Request, st: *DialServerState)
   ns := json.get<str>(parsed, "namespace") catch "default"
   path := json.get<str>(parsed, "path") catch ""
   val := json.get<str>(parsed, "value") catch ""
-  ttl := json.get<i64>(parsed, "ttl_secs") catch 0
+  ttl := json_opt_i64(parsed, "ttl_secs", 0) catch -1
+  if ttl < 0 || ttl > MaxTtlSecs {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "'ttl_secs' must be an integer from 0 to {}", MaxTtlSecs)))
+    return
+  }
   if path.len == 0 {
     try send_json(res, 400, json_err(arena, "missing path"))
     return
@@ -395,9 +516,10 @@ fn h_kv_put(res: *http.Response, req: *const http.Request, st: *DialServerState)
     try send_json(res, 503, json_err(arena, "vault is sealed"))
     return
   }
-  ver := kv_put(arena, st.store, ns, path, val, ttl, tok.subject) catch {
+  ver := kv_put(arena, st.store, ns, path, val, ttl, tok.subject) catch err {
+    status := store_err_status(st.store, err)
     sync.unlock(&st.lock)
-    try send_json(res, 500, json_err(arena, "failed to store secret"))
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to store secret")))
     return
   }
   record_audit(st.store, tok.subject, "kv_write", full_p, "ok", strings.format(arena, "v{}", ver)) catch {}
@@ -420,13 +542,27 @@ fn h_kv_delete(res: *http.Response, req: *const http.Request, st: *DialServerSta
     return
   }
   sync.lock(&st.lock)
-  kv_delete(st.store, ns, path) catch {}
+  kv_delete(st.store, ns, path) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to delete secret")))
+    return
+  }
   record_audit(st.store, tok.subject, "kv_delete", full_p, "ok", "deleted") catch {}
   sync.unlock(&st.lock)
   try send_json(res, 200, "{\"ok\":true}")
 }
 
 // --- Vault-Compatible Transit KMS Handlers ---
+
+fn transit_err_text(err: io.IoErr, fallback: str) str {
+  case err {
+    .NotFound => { return "transit key or key version not found" }
+    .Unsupported => { return "operation not supported by this key's type (chacha20-poly1305 keys encrypt; ed25519 keys sign)" }
+    .InvalidInput => { return "malformed input (expected base64 data and a vault:v<N>: value)" }
+    _ => { return fallback }
+  }
+}
 
 fn h_transit_list(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   arena := mem.arena_alloc(0)
@@ -436,7 +572,12 @@ fn h_transit_list(res: *http.Response, req: *const http.Request, st: *DialServer
     return
   }
   sync.lock(&st.lock)
-  keys := transit_list_keys(arena, st.store) catch []
+  keys := transit_list_keys(arena, st.store) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to list transit keys")))
+    return
+  }
   sync.unlock(&st.lock)
   b := strings.Builder{}
   strings.append(arena, &b, "{\"keys\":[")
@@ -453,25 +594,26 @@ fn h_transit_create(res: *http.Response, req: *const http.Request, st: *DialServ
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   name := http.param(req, "name") catch ""
-  tok := require_auth(arena, req, st, "transit", name) catch {
+  tok := require_auth(arena, req, st, "transit", transit_path(arena, name)) catch {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  kt: str = "chacha20-poly1305"
+  kt: str = ""
   parsed := json.parse(arena, req.body) catch nil
   if parsed != nil {
-    t := json.get<str>(parsed, "type") catch ""
-    if t.len > 0 { kt = t }
+    kt = json.get<str>(parsed, "type") catch ""
   }
-  sync.lock(&st.lock)
-  if st.store.sealed {
-    sync.unlock(&st.lock)
-    try send_json(res, 503, json_err(arena, "vault is sealed"))
+  _ = transit_validate_type(kt) catch {
+    try send_json(res, 400, json_err(arena, "unsupported transit key type (use chacha20-poly1305 or ed25519)"))
     return
   }
-  rec := transit_create_key(arena, st.store, name, kt) catch {
+  sync.lock(&st.lock)
+  rec := transit_create_key(arena, st.store, name, kt) catch err {
+    status := store_err_status(st.store, err)
     sync.unlock(&st.lock)
-    try send_json(res, 500, json_err(arena, "failed to create transit key"))
+    msg: str = "failed to create transit key"
+    if status == 409 { msg = "transit key already exists with a different type" }
+    try send_json(res, status, json_err(arena, store_err_msg(status, msg)))
     return
   }
   record_audit(st.store, tok.subject, "transit_create", name, "ok", rec.key_type) catch {}
@@ -483,14 +625,15 @@ fn h_transit_rotate(res: *http.Response, req: *const http.Request, st: *DialServ
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   name := http.param(req, "name") catch ""
-  tok := require_auth(arena, req, st, "transit", name) catch {
+  tok := require_auth(arena, req, st, "transit", transit_path(arena, name)) catch {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
   sync.lock(&st.lock)
-  rec := transit_rotate_key(arena, st.store, name) catch {
+  rec := transit_rotate_key(arena, st.store, name) catch err {
+    status := store_err_status(st.store, err)
     sync.unlock(&st.lock)
-    try send_json(res, 404, json_err(arena, "transit key not found or vault sealed"))
+    try send_json(res, status, json_err(arena, store_err_msg(status, "transit key not found")))
     return
   }
   record_audit(st.store, tok.subject, "transit_rotate", name, "ok", strings.format(arena, "v{}", rec.latest_version)) catch {}
@@ -502,7 +645,7 @@ fn h_transit_encrypt(res: *http.Response, req: *const http.Request, st: *DialSer
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   name := http.param(req, "name") catch ""
-  tok := require_auth(arena, req, st, "transit", name) catch {
+  tok := require_auth(arena, req, st, "transit", transit_path(arena, name)) catch {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
@@ -521,9 +664,10 @@ fn h_transit_encrypt(res: *http.Response, req: *const http.Request, st: *DialSer
     try send_json(res, 503, json_err(arena, "vault is sealed"))
     return
   }
-  er := transit_encrypt(arena, st.store, name, pt_b64) catch {
+  er := transit_encrypt(arena, st.store, name, pt_b64) catch err {
+    status := store_err_status(st.store, err)
     sync.unlock(&st.lock)
-    try send_json(res, 400, json_err(arena, "transit encrypt failed"))
+    try send_json(res, status, json_err(arena, store_err_msg(status, transit_err_text(err, "transit encrypt failed"))))
     return
   }
   record_audit(st.store, tok.subject, "transit_encrypt", name, "ok", strings.format(arena, "v{}", er.key_version)) catch {}
@@ -535,7 +679,7 @@ fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialSer
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   name := http.param(req, "name") catch ""
-  tok := require_auth(arena, req, st, "transit", name) catch {
+  tok := require_auth(arena, req, st, "transit", transit_path(arena, name)) catch {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
@@ -550,9 +694,11 @@ fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialSer
     try send_json(res, 503, json_err(arena, "vault is sealed"))
     return
   }
-  pt_b64 := transit_decrypt(arena, st.store, name, ct) catch {
+  pt_b64 := transit_decrypt(arena, st.store, name, ct) catch err {
+    status := store_err_status(st.store, err)
+    if status == 403 { status = 400 }
     sync.unlock(&st.lock)
-    try send_json(res, 400, json_err(arena, "transit decrypt failed"))
+    try send_json(res, status, json_err(arena, store_err_msg(status, transit_err_text(err, "transit decrypt failed"))))
     return
   }
   record_audit(st.store, tok.subject, "transit_decrypt", name, "ok", "ok") catch {}
@@ -564,7 +710,7 @@ fn h_transit_rewrap(res: *http.Response, req: *const http.Request, st: *DialServ
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   name := http.param(req, "name") catch ""
-  tok := require_auth(arena, req, st, "transit", name) catch {
+  tok := require_auth(arena, req, st, "transit", transit_path(arena, name)) catch {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
@@ -574,9 +720,11 @@ fn h_transit_rewrap(res: *http.Response, req: *const http.Request, st: *DialServ
   }
   ct := json.get<str>(parsed, "ciphertext") catch ""
   sync.lock(&st.lock)
-  er := transit_rewrap(arena, st.store, name, ct) catch {
+  er := transit_rewrap(arena, st.store, name, ct) catch err {
+    status := store_err_status(st.store, err)
+    if status == 403 { status = 400 }
     sync.unlock(&st.lock)
-    try send_json(res, 400, json_err(arena, "transit rewrap failed"))
+    try send_json(res, status, json_err(arena, store_err_msg(status, transit_err_text(err, "transit rewrap failed"))))
     return
   }
   record_audit(st.store, tok.subject, "transit_rewrap", name, "ok", strings.format(arena, "v{}", er.key_version)) catch {}
@@ -588,7 +736,7 @@ fn h_transit_sign(res: *http.Response, req: *const http.Request, st: *DialServer
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   name := http.param(req, "name") catch ""
-  _ = require_auth(arena, req, st, "transit", name) catch {
+  _ = require_auth(arena, req, st, "transit", transit_path(arena, name)) catch {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
@@ -598,9 +746,10 @@ fn h_transit_sign(res: *http.Response, req: *const http.Request, st: *DialServer
   }
   inp := json.get<str>(parsed, "input") catch ""
   sync.lock(&st.lock)
-  sig := transit_sign(arena, st.store, name, inp) catch {
+  sig := transit_sign(arena, st.store, name, inp) catch err {
+    status := store_err_status(st.store, err)
     sync.unlock(&st.lock)
-    try send_json(res, 400, json_err(arena, "transit sign failed"))
+    try send_json(res, status, json_err(arena, store_err_msg(status, transit_err_text(err, "transit sign failed"))))
     return
   }
   sync.unlock(&st.lock)
@@ -611,7 +760,7 @@ fn h_transit_verify(res: *http.Response, req: *const http.Request, st: *DialServ
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   name := http.param(req, "name") catch ""
-  _ = require_auth(arena, req, st, "transit", name) catch {
+  _ = require_auth(arena, req, st, "transit", transit_path(arena, name)) catch {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
@@ -622,7 +771,12 @@ fn h_transit_verify(res: *http.Response, req: *const http.Request, st: *DialServ
   inp := json.get<str>(parsed, "input") catch ""
   sig := json.get<str>(parsed, "signature") catch ""
   sync.lock(&st.lock)
-  valid := transit_verify(arena, st.store, name, inp, sig) catch false
+  valid := transit_verify(arena, st.store, name, inp, sig) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, transit_err_text(err, "transit verify failed"))))
+    return
+  }
   sync.unlock(&st.lock)
   vs: str = "false"
   if valid { vs = "true" }
@@ -631,26 +785,45 @@ fn h_transit_verify(res: *http.Response, req: *const http.Request, st: *DialServ
 
 // --- Internal PKI Handlers ---
 
+// Creating or replacing the root CA needs admin. An existing CA is replaced only when the
+// request says "force": true, since every certificate it issued stops chaining.
 fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  tok := require_auth(arena, req, st, "pki", "pki/init") catch {
+  tok := require_auth(arena, req, st, "admin", "pki/init") catch {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  parsed := json.parse(arena, req.body) catch nil
   cn: str = "Dial Internal Root CA"
   days: i64 = 3650
-  if parsed != nil {
+  force := false
+  if trim_ascii(req.body).len > 0 {
+    parsed := json.parse(arena, req.body) catch {
+      try send_json(res, 400, json_err(arena, "invalid JSON"))
+      return
+    }
     c := json.get<str>(parsed, "common_name") catch ""
     if c.len > 0 { cn = c }
-    d := json.get<i64>(parsed, "ttl_days") catch 3650
-    if d > 0 { days = d }
+    days = json_opt_i64(parsed, "ttl_days", 3650) catch -1
+    if days < 1 || days > PkiMaxCaDays {
+      try send_json(res, 400, json_err(arena, strings.format(arena, "'ttl_days' must be an integer from 1 to {}", PkiMaxCaDays)))
+      return
+    }
+    force = json_opt_bool(parsed, "force") catch {
+      try send_json(res, 400, json_err(arena, "'force' must be true or false"))
+      return
+    }
   }
   sync.lock(&st.lock)
-  if st.store.sealed {
+  exists := pki_ca_exists(st.store, "default") catch err {
+    status := store_err_status(st.store, err)
     sync.unlock(&st.lock)
-    try send_json(res, 503, json_err(arena, "vault is sealed"))
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to read PKI state")))
+    return
+  }
+  if exists && !force {
+    sync.unlock(&st.lock)
+    try send_json(res, 409, json_err(arena, "a root CA already exists; send \"force\": true to replace it (certificates it issued will no longer chain)"))
     return
   }
   ca := pki_generate_ca(arena, "default", cn, days) catch {
@@ -658,8 +831,15 @@ fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerStat
     try send_json(res, 500, json_err(arena, "failed to generate CA"))
     return
   }
-  pki_save_ca(arena, st.store, &ca) catch {}
-  record_audit(st.store, tok.subject, "pki_init", "default", "ok", ca.fingerprint) catch {}
+  pki_save_ca(arena, st.store, &ca) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to save CA")))
+    return
+  }
+  act: str = "pki_init"
+  if exists { act = "pki_init_replace" }
+  record_audit(st.store, tok.subject, act, "default", "ok", ca.fingerprint) catch {}
   sync.unlock(&st.lock)
   try send_json(res, 200, strings.format(arena, "{{\"name\":\"default\",\"common_name\":{},\"fingerprint\":{},\"cert_pem\":{}}}", json.write_string(arena, ca.common_name), json.write_string(arena, ca.fingerprint), json.write_string(arena, ca.cert_pem)))
 }
@@ -689,7 +869,11 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
     return
   }
   cn := json.get<str>(parsed, "common_name") catch ""
-  ttl := json.get<i64>(parsed, "ttl_secs") catch 86400
+  ttl := json_opt_i64(parsed, "ttl_secs", 86400) catch -1
+  if ttl < 1 || ttl > MaxTtlSecs {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "'ttl_secs' must be an integer from 1 to {}", MaxTtlSecs)))
+    return
+  }
   if cn.len == 0 {
     try send_json(res, 400, json_err(arena, "missing common_name"))
     return
@@ -709,15 +893,22 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
     try send_json(res, 404, json_err(arena, "PKI CA not initialized (call POST /v1/pki/init first)"))
     return
   }
-  ca_seed := pki_decrypt_ca_seed(arena, st.store, &ca) catch {
+  ca_seed := pki_decrypt_ca_seed(arena, st.store, &ca) catch err {
+    status := store_err_status(st.store, err)
     sync.unlock(&st.lock)
-    try send_json(res, 503, json_err(arena, "vault sealed"))
+    try send_json(res, status, json_err(arena, store_err_msg(status, "CA key could not be decrypted")))
     return
   }
-  serial := pki_next_serial(st.store, "default") catch 2
-  issued := pki_issue_cert(arena, ca.common_name, ca.cert_pem, &ca_seed, serial, cn, sans.items, ttl) catch {
+  serial := pki_next_serial(st.store, "default") catch err {
+    status := store_err_status(st.store, err)
     sync.unlock(&st.lock)
-    try send_json(res, 500, json_err(arena, "cert issue failed"))
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to allocate a serial number")))
+    return
+  }
+  issued := pki_issue_cert(arena, ca.common_name, ca.cert_pem, &ca_seed, serial, cn, sans.items, ttl) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "cert issue failed")))
     return
   }
   sb := strings.Builder{}
@@ -736,7 +927,12 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
     revoked: false,
     created_at: now_unix_secs(),
   }
-  pki_record_cert(st.store, &rec) catch {}
+  pki_record_cert(st.store, &rec) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to record issued certificate")))
+    return
+  }
   record_audit(st.store, tok.subject, "pki_issue", cn, "ok", strings.format(arena, "serial={}", issued.serial)) catch {}
   sync.unlock(&st.lock)
   try send_json(
@@ -769,7 +965,11 @@ fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialSer
   }
   subj := json.get<str>(parsed, "subject") catch tok.subject
   princ := json.get<str>(parsed, "principal") catch subj
-  ttl := json.get<i64>(parsed, "ttl_secs") catch 3600
+  ttl := json_opt_i64(parsed, "ttl_secs", 3600) catch -1
+  if ttl < 1 || ttl > MaxTtlSecs {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "'ttl_secs' must be an integer from 1 to {}", MaxTtlSecs)))
+    return
+  }
   targets := array.make<str>(arena)
   ta := json.object_get(parsed, "targets")
   if json.is_array(ta) {
@@ -785,12 +985,17 @@ fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialSer
     try send_json(res, 404, json_err(arena, "PKI CA not initialized"))
     return
   }
-  ca_seed := pki_decrypt_ca_seed(arena, st.store, &ca) catch {
+  ca_seed := pki_decrypt_ca_seed(arena, st.store, &ca) catch err {
+    status := store_err_status(st.store, err)
     sync.unlock(&st.lock)
-    try send_json(res, 503, json_err(arena, "vault sealed"))
+    try send_json(res, status, json_err(arena, store_err_msg(status, "CA key could not be decrypted")))
     return
   }
-  cert_json := pki_issue_access_cert(arena, &ca_seed, subj, princ, targets.items, ttl)
+  cert_json := pki_issue_access_cert(arena, &ca_seed, subj, princ, targets.items, ttl) catch {
+    sync.unlock(&st.lock)
+    try send_json(res, 500, json_err(arena, "access certificate signing failed"))
+    return
+  }
   record_audit(st.store, tok.subject, "pki_access_cert", subj, "ok", strings.format(arena, "ttl={}s", ttl)) catch {}
   sync.unlock(&st.lock)
   try send_json(res, 200, cert_json)
@@ -804,7 +1009,12 @@ fn h_pki_certs(res: *http.Response, req: *const http.Request, st: *DialServerSta
     return
   }
   sync.lock(&st.lock)
-  certs := pki_list_certs(arena, st.store) catch []
+  certs := pki_list_certs(arena, st.store) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to list certificates")))
+    return
+  }
   sync.unlock(&st.lock)
   b := strings.Builder{}
   strings.append(arena, &b, "{\"certs\":[")
@@ -832,7 +1042,12 @@ fn h_pki_revoke(res: *http.Response, req: *const http.Request, st: *DialServerSt
   }
   ser := json.get<i64>(parsed, "serial") catch 0
   sync.lock(&st.lock)
-  pki_revoke_cert(st.store, ser) catch {}
+  pki_revoke_cert(st.store, ser) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to revoke certificate")))
+    return
+  }
   record_audit(st.store, tok.subject, "pki_revoke", strings.format(arena, "#{}", ser), "ok", "revoked") catch {}
   sync.unlock(&st.lock)
   try send_json(res, 200, "{\"ok\":true}")
@@ -848,7 +1063,12 @@ fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *DialServerS
     return
   }
   sync.lock(&st.lock)
-  toks := list_tokens(arena, st.store) catch []
+  toks := list_tokens(arena, st.store) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to list tokens")))
+    return
+  }
   sync.unlock(&st.lock)
   b := strings.Builder{}
   strings.append(arena, &b, "{\"tokens\":[")
@@ -876,13 +1096,26 @@ fn h_token_create(res: *http.Response, req: *const http.Request, st: *DialServer
   }
   subj := json.get<str>(parsed, "subject") catch "service"
   pols := json.get<str>(parsed, "policies") catch "read"
-  ttl := json.get<i64>(parsed, "ttl_secs") catch 0
-  tid := strings.format(arena, "tok_{}", random_hex(arena, 6))
+  ttl := json_opt_i64(parsed, "ttl_secs", 0) catch -1
+  if ttl < 0 || ttl > MaxTtlSecs {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "'ttl_secs' must be an integer from 0 (no expiry) to {}", MaxTtlSecs)))
+    return
+  }
+  rnd := random_hex(arena, 6) catch {
+    try send_json(res, 500, json_err(arena, "random number generator failed"))
+    return
+  }
+  tid := strings.format(arena, "tok_{}", rnd)
   sync.lock(&st.lock)
-  raw := mint_bearer_token(arena, &st.store.master_key, tid, subj)
-  _ = create_token_raw(arena, st.store, tid, subj, pols, raw, ttl) catch {
+  raw := mint_bearer_token(arena, &st.store.master_key, tid, subj) catch {
     sync.unlock(&st.lock)
-    try send_json(res, 500, json_err(arena, "failed to create token"))
+    try send_json(res, 500, json_err(arena, "random number generator failed"))
+    return
+  }
+  _ = create_token_raw(arena, st.store, tid, subj, pols, raw, ttl) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to create token")))
     return
   }
   record_audit(st.store, tok.subject, "token_create", subj, "ok", pols) catch {}
@@ -903,13 +1136,52 @@ fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *DialServer
   }
   tid := json.get<str>(parsed, "id") catch ""
   sync.lock(&st.lock)
-  revoke_token_by_id(st.store, tid) catch {}
+  revoke_token_by_id(st.store, tid) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to revoke token")))
+    return
+  }
   record_audit(st.store, tok.subject, "token_revoke", tid, "ok", "revoked") catch {}
   sync.unlock(&st.lock)
   try send_json(res, 200, "{\"ok\":true}")
 }
 
+// Vault-compatible lookup-self: who the presented token is. Any valid token may ask.
+fn h_token_lookup_self(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  raw := extract_req_token(req)
+  sync.lock(&st.lock)
+  empty_t := TokenRecord{}
+  tok := lookup_token(arena, st.store, raw) catch empty_t
+  sync.unlock(&st.lock)
+  if tok.id.len == 0 {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  try send_json(res, 200, strings.format(arena, "{{\"data\":{{\"id\":{},\"subject\":{},\"policies\":{},\"expire_time\":{}}}}}", json.write_string(arena, tok.id), json.write_string(arena, tok.subject), json.write_string(arena, tok.policies), tok.expires_at))
+}
+
 // --- Personal Password & 2FA TOTP Vault + Audit Fallback Routes ---
+
+pub fn audit_verify_json(arena: *mem.Arena, vr: *const AuditVerifyResult) str {
+  if !vr.ok {
+    return strings.format(arena, "{{\"ok\":false,\"mode\":{},\"checked\":{},\"broken_id\":{},\"error\":{}}}", json.write_string(arena, vr.mode), vr.checked, vr.broken_id, json.write_string(arena, vr.error))
+  }
+  hv: str = "false"
+  if vr.head_verified { hv = "true" }
+  return strings.format(
+    arena,
+    "{{\"ok\":true,\"mode\":{},\"checked\":{},\"legacy_entries\":{},\"head_verified\":{},\"head_hash\":{},\"note\":{}}}",
+    json.write_string(arena, vr.mode),
+    vr.checked,
+    vr.legacy_entries,
+    hv,
+    json.write_string(arena, vr.head_hash),
+    json.write_string(arena, vr.note),
+  )
+}
 
 fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   arena := mem.arena_alloc(0)
@@ -918,12 +1190,17 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
 
   // Audit endpoints
   if bytes.equal(p, "/v1/audit") && bytes.equal(req.method, "GET") {
-    _ = require_auth(arena, req, st, "read", "audit") catch {
+    _ = require_auth(arena, req, st, "audit", "audit") catch {
       try send_json(res, 401, json_err(arena, "unauthorized"))
       return
     }
     sync.lock(&st.lock)
-    recs := list_audit(arena, st.store, 100) catch []
+    recs := list_audit(arena, st.store, 100) catch err {
+      status := store_err_status(st.store, err)
+      sync.unlock(&st.lock)
+      try send_json(res, status, json_err(arena, store_err_msg(status, "failed to read audit log")))
+      return
+    }
     sync.unlock(&st.lock)
     b := strings.Builder{}
     strings.append(arena, &b, "{\"audit\":[")
@@ -937,7 +1214,7 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
     return
   }
   if bytes.equal(p, "/v1/audit/verify") && bytes.equal(req.method, "GET") {
-    _ = require_auth(arena, req, st, "read", "audit") catch {
+    _ = require_auth(arena, req, st, "audit", "audit") catch {
       try send_json(res, 401, json_err(arena, "unauthorized"))
       return
     }
@@ -945,10 +1222,10 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
     vr := verify_audit_chain(arena, st.store)
     sync.unlock(&st.lock)
     if !vr.ok {
-      try send_json(res, 409, strings.format(arena, "{{\"ok\":false,\"checked\":{},\"broken_id\":{},\"error\":{}}}", vr.checked, vr.broken_id, json.write_string(arena, vr.error)))
+      try send_json(res, 409, audit_verify_json(arena, &vr))
       return
     }
-    try send_json(res, 200, strings.format(arena, "{{\"ok\":true,\"checked\":{},\"head_hash\":{}}}", vr.checked, json.write_string(arena, vr.head_hash)))
+    try send_json(res, 200, audit_verify_json(arena, &vr))
     return
   }
 
@@ -964,7 +1241,13 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       try send_json(res, 503, json_err(arena, "vault is sealed"))
       return
     }
-    items := vault_list_items(arena, st.store, tok.subject, false) catch []
+    see_all := policy_allows(tok.policies, "admin", "vault")
+    items := vault_list_items(arena, st.store, tok.subject, see_all, false) catch err {
+      status := store_err_status(st.store, err)
+      sync.unlock(&st.lock)
+      try send_json(res, status, json_err(arena, store_err_msg(status, "failed to read vault items")))
+      return
+    }
     sync.unlock(&st.lock)
     b := strings.Builder{}
     strings.append(arena, &b, "{\"items\":[")
@@ -1027,10 +1310,14 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       try send_json(res, 400, json_err(arena, "missing title"))
       return
     }
+    see_all := policy_allows(tok.policies, "admin", "vault")
     sync.lock(&st.lock)
-    id := vault_upsert_item(arena, st.store, &rec) catch {
+    id := vault_upsert_item(arena, st.store, &rec, see_all) catch err {
+      status := store_err_status(st.store, err)
       sync.unlock(&st.lock)
-      try send_json(res, 503, json_err(arena, "vault sealed or write failed"))
+      msg: str = "write failed"
+      if status == 403 { msg = "item belongs to another owner" }
+      try send_json(res, status, json_err(arena, store_err_msg(status, msg)))
       return
     }
     record_audit(st.store, tok.subject, "vault_upsert", id, "ok", rec.title) catch {}
@@ -1047,10 +1334,14 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
         try send_json(res, 401, json_err(arena, "unauthorized"))
         return
       }
+      see_all := policy_allows(tok.policies, "admin", "vault")
       sync.lock(&st.lock)
-      it := vault_get_item(arena, st.store, id) catch {
+      it := vault_get_item(arena, st.store, id, tok.subject, see_all) catch err {
+        status := store_err_status(st.store, err)
         sync.unlock(&st.lock)
-        try send_json(res, 404, json_err(arena, "item not found"))
+        msg: str = "item not found"
+        if status != 404 { msg = store_err_msg(status, "item could not be decrypted") }
+        try send_json(res, status, json_err(arena, msg))
         return
       }
       record_audit(st.store, tok.subject, "vault_reveal", id, "ok", it.title) catch {}
@@ -1068,8 +1359,14 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
         try send_json(res, 401, json_err(arena, "unauthorized"))
         return
       }
+      see_all := policy_allows(tok.policies, "admin", "vault")
       sync.lock(&st.lock)
-      vault_delete_item(st.store, rest) catch {}
+      vault_delete_item(st.store, rest, tok.subject, see_all) catch err {
+        status := store_err_status(st.store, err)
+        sync.unlock(&st.lock)
+        try send_json(res, status, json_err(arena, store_err_msg(status, "item not found")))
+        return
+      }
       record_audit(st.store, tok.subject, "vault_delete", rest, "ok", "deleted") catch {}
       sync.unlock(&st.lock)
       try send_json(res, 200, "{\"ok\":true}")
@@ -1080,7 +1377,25 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
   try send_json(res, 404, json_err(arena, "not found"))
 }
 
+// Paths a sealed vault still answers: health, init, unseal, seal and the static console
+// page (which only shows the unseal form until the vault opens).
+fn sealed_exempt(path: str) bool {
+  return bytes.equal(path, "/v1/sys/health") || bytes.equal(path, "/v1/sys/init") || bytes.equal(path, "/v1/sys/unseal") || bytes.equal(path, "/v1/sys/seal") || bytes.equal(path, "/ui") || bytes.equal(path, "/ui/")
+}
+
+// The one seal gate: while sealed, every route except sealed_exempt answers 503 before
+// any handler runs. Store functions refuse too, as a second line.
 fn dial_dispatch(res: *http.Response, req: *const http.Request, table: *http.Router<DialServerState>) !io.IoErr {
+  if !sealed_exempt(req.path) {
+    st := table.state
+    sync.lock(&st.lock)
+    sealed := st.store.sealed
+    sync.unlock(&st.lock)
+    if sealed {
+      try send_json(res, 503, "{\"error\":\"vault is sealed\"}")
+      return
+    }
+  }
   try http.dispatch(table, res, req)
 }
 

@@ -54,9 +54,11 @@ Dial starts **sealed** — its master barrier key does not exist in memory until
 
 ```bash
 # 1. Initialize once with 5 Shamir key shares, requiring any 3 to unseal
+#    (without --threshold the threshold is min(3, shares))
 dial init --shares 5 --threshold 3
 
 # 2. Submit any 3 shares to reconstruct the master key in memory
+#    (a malformed or already-submitted share is rejected at once; progress is kept)
 dial unseal <share-1>
 dial unseal <share-2>
 dial unseal <share-3>
@@ -81,10 +83,14 @@ dial server --bind 0.0.0.0 --port 8200 --ui \
   --auto-unseal-tpm --tpm-handle 0x81000001
 ```
 
-First boot still prints 5-of-3 offline Shamir GF(256) recovery shares (store them offline for disaster recovery). Every subsequent reboot unwraps the barrier automatically before serving traffic and records an `auto_unseal` event in the SHA-256 audit chain.
+On first boot dial initializes the vault and generates a root token and 5-of-3 Shamir GF(256) recovery shares (store them offline for disaster recovery). At a terminal they are printed. Under systemd, or with stdout redirected anywhere else, they are **not** printed: dial writes them to `<state>.init-secrets` (for example `/var/lib/dial/dial.db.init-secrets`, mode `0600`) and logs only that path, so they never reach journald. Move them offline, then delete the file. Every later reboot unwraps the barrier before serving traffic and records an `auto_unseal` event in the audit chain.
 
-Every operation is recorded in Dial's SHA-256 tamper-evident audit chain:
+The database, the keyfile and the dev unseal key are all created `0600`. A database an earlier release created with looser permissions is tightened on the next start.
+
+Every operation is recorded in Dial's keyed, tamper-evident audit chain (reading it needs an `admin` or `audit` token):
 
 ```bash
 dial audit --verify
+# while sealed, check the file directly (structure only, see SECURITY.md)
+dial audit --verify --state /var/lib/dial/dial.db
 ```
