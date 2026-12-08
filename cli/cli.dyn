@@ -13,14 +13,12 @@ use "std/fs"
 use "std/process"
 use core "../core"
 
-pub const Version: str = "0.1.0"
+pub const Version: str = "0.1.1"
 
 fn find_flag(args: [][]const u8, flag: str, fallback: str) str {
   i: usize = 0
   for i < args.len {
-    if bytes.equal(args[i], flag) && i + 1 < args.len {
-      return args[i + 1]
-    }
+    if bytes.equal(args[i], flag) && i + 1 < args.len { return args[i + 1] }
     i += 1
   }
   return fallback
@@ -110,7 +108,7 @@ fn print_usage() {
   console.println("  dial pki      init|ca|issue|certs|revoke ...")
   console.println("  dial vault    list|add|get|rm ...                  Personal Passwords + 2FA TOTP")
   console.println("  dial totp     <base32-or-otpauth-uri>              Compute live 6-digit RFC 6238 TOTP")
-  console.println("  dial gen      [length] [--no-symbols]              Generate CSPRNG password")
+  console.println("  dial gen      [length] [--no-symbols] [--hex]      Generate CSPRNG password or hex key")
   console.println("  dial token    create|list|revoke ...")
   console.println("  dial audit    [--verify]")
 }
@@ -229,9 +227,7 @@ struct NsPath {
 
 fn split_ns_path(raw: str) NsPath {
   sl := core.find_byte(raw, '/')
-  if sl > 0 && sl + 1 < raw.len {
-    return NsPath{ ns: raw[..sl], path: raw[sl + 1..] }
-  }
+  if sl > 0 && sl + 1 < raw.len { return NsPath{ ns: raw[..sl], path: raw[sl + 1..] } }
   return NsPath{ ns: "default", path: raw }
 }
 
@@ -587,6 +583,16 @@ fn cmd_totp(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 fn cmd_gen(arena: *mem.Arena, args: [][]const u8) i32 {
+  if has_flag(args, "--hex") {
+    nbytes: usize = 32
+    if args.len > 0 && !bytes.starts_with(args[0], "-") {
+      nbytes = parse.value<usize>(args[0]) catch 32
+    }
+    if nbytes < 1 { nbytes = 1 }
+    if nbytes > 256 { nbytes = 256 }
+    console.println("{}", core.random_hex(arena, nbytes))
+    return 0
+  }
   len: usize = 24
   if args.len > 0 && !bytes.starts_with(args[0], "-") {
     len = parse.value<usize>(args[0]) catch 24
