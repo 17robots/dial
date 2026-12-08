@@ -150,10 +150,11 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
   bind_addr := find_flag(args, "--bind", "127.0.0.1")
   state_path := find_flag(args, "--state", ".dial/vault.db")
   dev_mode := has_flag(args, "--dev")
-  root_override := find_flag(args, "--root-token", "")
+  // Secrets may come from the environment so they stay out of the process arguments.
+  root_override := find_flag(args, "--root-token", env_or(arena, "DIAL_ROOT_TOKEN", ""))
   if root_override.len == 0 && dev_mode { root_override = "dial-dev-root" }
   ui_on := has_flag(args, "--ui") || dev_mode
-  webhook := find_flag(args, "--audit-webhook", "")
+  webhook := find_flag(args, "--audit-webhook", env_or(arena, "DIAL_AUDIT_WEBHOOK", ""))
   unseal_file := find_flag(args, "--unseal-key-file", "")
   auto_keyfile := find_flag(args, "--auto-unseal-keyfile", env_or(arena, "DIAL_AUTO_UNSEAL_KEYFILE", ""))
   auto_tpm := has_flag(args, "--auto-unseal-tpm") || bytes.equal(env_or(arena, "DIAL_AUTO_UNSEAL_TPM", ""), "1")
