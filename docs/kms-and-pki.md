@@ -30,7 +30,7 @@ A key has one type, and only that type's operations work with it:
 
 Any other type is rejected with `400` when the key is created. Using a key for the other type's operation also returns `400`. Keys an earlier release stored with an unrecognised type string keep working as encryption keys. Ciphertext versions must be written canonically: `vault:v2:` works, `vault:v02:` and `vault:v+2:` are rejected.
 
-A token scoped with `transit:<key>` covers that key (and `<key>/...`) only, not other keys that share its prefix. See [Tokens & Policies](cli.md#tokens--policies).
+For scoping a token to one key with `transit:<key>`, see [Tokens & Policies](cli.md#tokens--policies).
 
 ### Wiring Desk's Cluster KMS to Dial
 
@@ -75,9 +75,6 @@ curl -s -X POST "$DIAL_ADDR/v1/pki/access-cert" \
   -d '{"subject":"alice","targets":["trackr-db","nas-1"],"ttl_secs":300}' > alice.cert.json
 ```
 
-Who a certificate may name depends on the caller's token:
-
-- A token with `pki` but not `admin` issues only for itself. `subject` defaults to the token's subject and `principal` to the subject, and both must equal the token's subject. Any other value answers `403`, so a `pki` token cannot mint access for `root` or another service.
-- An `admin` token may set any `subject` and `principal`, as in the example above.
+The example needs an `admin` token; a `pki` token issues certificates only for itself (see [Access Control](../SECURITY.md#access-control)).
 
 When `door server` starts with `--dial-addr http://10.20.0.10:8200`, it automatically fetches Dial's Ed25519 Root CA public key and verifies `X-Door-Cert` headers with zero shared secrets.

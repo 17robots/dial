@@ -1,6 +1,6 @@
 # Getting Started with Dial
 
-**Dial** is a single-binary (~311 KB) pure-Dyn replacement for HashiCorp Vault, Doppler, SOPS, and Vaultwarden. It provides AES-256-GCM encrypted KV v2 secrets, a 100% Vault-compatible Transit KMS, an internal Ed25519 X.509 v3 PKI CA, Shamir's Secret Sharing (`GF(256)`) seal/unseal, SOPS-style in-place `.dcf` encryption, and a built-in Web Console with a Personal Password & 2FA TOTP Vault.
+**Dial** is a single-binary pure-Dyn replacement for HashiCorp Vault, Doppler, SOPS, and Vaultwarden. This page installs it and runs a server; the other guides cover each feature.
 
 ## Install
 
@@ -83,14 +83,12 @@ dial server --bind 0.0.0.0 --port 8200 --ui \
   --auto-unseal-tpm --tpm-handle 0x81000001
 ```
 
-On first boot dial initializes the vault and generates a root token and 5-of-3 Shamir GF(256) recovery shares (store them offline for disaster recovery). At a terminal they are printed. Under systemd, or with stdout redirected anywhere else, they are **not** printed: dial writes them to `<state>.init-secrets` (for example `/var/lib/dial/dial.db.init-secrets`, mode `0600`) and logs only that path, so they never reach journald. Move them offline, then delete the file. Every later reboot unwraps the barrier before serving traffic and records an `auto_unseal` event in the audit chain.
-
-The database, the keyfile and the dev unseal key are all created `0600`. A database an earlier release created with looser permissions is tightened on the next start.
+On first boot dial initializes the vault and generates a root token and 5-of-3 Shamir GF(256) recovery shares (store them offline for disaster recovery). Under systemd they are not printed but written to `<state>.init-secrets` (for example `/var/lib/dial/dial.db.init-secrets`); see [Files and Secrets on Disk](../SECURITY.md#files-and-secrets-on-disk). Move them offline, then delete the file. Every later reboot unwraps the barrier before serving traffic and records an `auto_unseal` event in the audit chain.
 
 Every operation is recorded in Dial's keyed, tamper-evident audit chain (reading it needs an `admin` or `audit` token):
 
 ```bash
 dial audit --verify
-# while sealed, check the file directly (structure only, see SECURITY.md)
+# while sealed, check the file directly (structure only, see SECURITY.md#versioned-formats)
 dial audit --verify --state /var/lib/dial/dial.db
 ```

@@ -4,7 +4,7 @@ Dial replaces three separate secret workflows with one binary: runtime KV storag
 
 ## Versioned KV v2 Secrets
 
-Secrets are organized under `<namespace>/<key>` paths and encrypted at rest with AES-256-GCM under the unsealed storage barrier:
+Secrets are organized under `<namespace>/<key>` paths and encrypted at rest under the unsealed storage barrier ([primitives](../SECURITY.md#cryptographic-primitives-pure-dyn)):
 
 ```bash
 # Store secrets with optional TTL
@@ -13,7 +13,7 @@ dial kv set prod/STRIPE_KEY "sk_live_..." --ttl 86400
 
 # Read & list
 dial kv get prod/DATABASE_URL
-dial kv list prod
+dial kv list --ns prod
 
 # Delete
 dial kv rm prod/STRIPE_KEY
@@ -31,11 +31,11 @@ dial run --ns prod -- ./my-app serve
 dial run --file secrets/homelab.secrets.dcf --key-file ~/.homelab.sops.key -- dam apply infra/stack.dcf
 ```
 
-All keys become environment variables inside the child process without ever writing plaintext to disk.
+All keys become environment variables inside the child process without ever writing plaintext to disk. The key can also come from `DIAL_KEY` or `DIAL_KEY_FILE` ([CLI reference](cli.md#environment-variables)).
 
 ## In-Place `.dcf` Encryption (SOPS Replacement)
 
-Keep secrets versioned right alongside your `dam` / `desk` `.dcf` files in Git. Keys stay plaintext for clean `git diff` reviews while string values are encrypted with ChaCha20-Poly1305 AEAD as `ENC[dial-v1:...]`:
+Keep secrets versioned right alongside your `dam` / `desk` `.dcf` files in Git. Keys stay plaintext for clean `git diff` reviews while string values are encrypted as `ENC[dial-v1:...]`:
 
 ```bash
 # Generate a 32-byte hex key file (keep outside Git!)
@@ -54,6 +54,6 @@ Example encrypted `.dcf` safe to commit to Git:
 ```dcf
 db {
   host = "10.20.0.21"
-  password = "ENC[dial,v1,gcm,iv:9f3a1c8e...,ct:7b2e04a1...]"
+  password = "ENC[dial-v1:9f3a1c8e...:7b2e04a1...:4c12f8a0...]"
 }
 ```

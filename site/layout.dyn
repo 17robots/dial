@@ -15,7 +15,7 @@ const ThemeIcon: []const u8 = "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><
 
 const ThemeScript: []const u8 = "<script>try{var t=localStorage.getItem(\"dcf-theme\");if(t)document.documentElement.dataset.theme=t;if(localStorage.getItem(\"dcf-side\")===\"1\")document.documentElement.classList.add(\"side-collapsed\")}catch(e){}</script>"
 
-const HeroSopsSample: []const u8 = "// Encrypted in-place by `dial encrypt secrets.dcf -i` — safe to commit to Git!\n// Keys stay readable for clean diffs; values are AES-256-GCM authenticated.\n\ndb {\n  host = \"10.20.0.21\"\n  user = \"trackr\"\n  password = \"ENC[dial,v1,gcm,iv:9f3a1c8e...,ct:7b2e04a1...]\"\n}\n\nstripe {\n  webhook_secret = \"ENC[dial,v1,gcm,iv:4c12f8a0...,ct:e91a5d33...]\"\n}\n"
+const HeroSopsSample: []const u8 = "// Encrypted in-place by `dial encrypt secrets.dcf -i` — safe to commit to Git!\n// Keys stay readable for clean diffs; values are ChaCha20-Poly1305 authenticated.\n\ndb {\n  host = \"10.20.0.21\"\n  user = \"trackr\"\n  password = \"ENC[dial-v1:9f3a1c8e...:7b2e04a1...:4c12f8a0...]\"\n}\n\nstripe {\n  webhook_secret = \"ENC[dial-v1:4c12f8a0...:e91a5d33...:9f3a1c8e...]\"\n}\n"
 
 const HeroDeskSample: []const u8 = "// 100% Vault-compatible Transit KMS + Internal Ed25519 PKI CA\n// Point Desk's KMS and Door's Zero-Trust Gateway straight at Dial:\n\nDESK_KMS_VAULT_ADDR = \"http://10.20.0.10:8200\"\nDESK_KMS_VAULT_KEY  = \"desk-root\"\n\n// Door automatically trusts Dial's Ed25519 Root CA for short-lived access certs:\n// $ door server --dial-addr http://10.20.0.10:8200 --config door.dcf\n"
 

@@ -1,6 +1,6 @@
 # Personal Passwords & Live 2FA TOTP Vault
 
-Dial includes a built-in **Personal Vault** (replacing Vaultwarden / 1Password for homelab and personal logins) directly inside its SQLite AES-256-GCM encrypted store and embedded Web Console.
+Dial includes a built-in **Personal Vault** (replacing Vaultwarden / 1Password for homelab and personal logins) inside its encrypted store and embedded Web Console.
 
 ## Web Console (`/ui`)
 
@@ -12,7 +12,7 @@ Open `http://<dial-host>:8200/ui` and select the **Personal Vault & 2FA** tab:
 
 ## Ownership
 
-Each item belongs to the token subject that created it. Other tokens cannot list, reveal, overwrite or delete it: reveal and delete answer `404`, and overwriting another owner's id answers `403`. An `admin` token sees and can edit every item, and an edit keeps the original owner. Tokens that share a subject share its items. A token created without a subject gets one of its own (`tok-<id>`); giving a subject another active token already holds needs `--shared-subject`. A token with an empty subject gets `403`.
+Each item belongs to the token subject that created it; other tokens cannot list, reveal, overwrite or delete it. The exact rules are under [Access Control](../SECURITY.md#access-control), and how tokens get subjects under [Tokens & Policies](cli.md#tokens--policies).
 
 An item whose stored ciphertext fails to authenticate is never shown with an empty password. A listing still returns it, without the unreadable fields and with `"corrupt": true` (the web console marks it "cannot be decrypted"), so one damaged item does not hide the rest. Revealing it answers `409` with "item <id> cannot be decrypted; delete it and re-create it". Its owner, or `admin`, can delete it (`dial vault rm <id>`).
 
@@ -24,7 +24,7 @@ dial gen 24
 dial gen 32 --no-symbols
 
 # Add a login with an optional Base32 2FA TOTP secret
-dial vault add "GitHub" --user matt --pass "$(dial gen 24)" --url "https://github.com" --totp "JBSWY3DPEHPK3PXP"
+dial vault add "GitHub" "$(dial gen 24)" --user matt --url "https://github.com" --totp "JBSWY3DPEHPK3PXP"
 
 # List & retrieve saved entries (automatically computes the current 6-digit TOTP code!)
 dial vault list
