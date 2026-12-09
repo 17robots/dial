@@ -16,22 +16,35 @@
 ```text
 dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--root-token TOK] [--audit-webhook URL] [--state PATH] [--ui] [--auto-unseal-keyfile P | --auto-unseal-tpm]
 dial init     [--shares 5] [--threshold min(3,shares)] [--server URL]
-dial unseal   <share> [--server URL]
+dial unseal   <share | --value-env VAR | --value-file F|-> [--server URL]
 dial seal     [--server URL --token TOK]
 dial status   [--server URL]
-dial kv       set|get|list|rm <ns/path> [value] [--ttl SECS]
+dial kv       set|get|list|rm <ns/path> [value | --value-env VAR | --value-file F|-] [--ttl SECS]
 dial run      [--ns prod | --file f.dcf --key-file K] -- <cmd...>
 dial encrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]
 dial decrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]
-dial transit  create|encrypt|decrypt|rotate|rewrap <key> [value]
+dial transit  create|encrypt|decrypt|rotate|rewrap <key> [value | --value-env VAR | --value-file F|-]
 dial pki      init [--cn NAME] [--force] | ca | issue | certs | revoke ...
 dial vault    list|add|get|rm ...
-dial totp     <base32-or-otpauth-uri>
+dial vault    add <title> <password | --value-env VAR | --value-file F|-> [--user U] [--url URL] [--totp S | --totp-env VAR | --totp-file F]
+dial totp     <base32-or-otpauth-uri | --value-env VAR | --value-file F|->
 dial gen      [length] [--no-symbols] [--hex]
 dial token    create [--subject S] [--shared-subject] [--policies P] [--ttl SECS] | list | revoke <id>
 dial audit    [--verify [--state PATH]]
 ```
 
+- `dial help` lists every command. `dial <command> --help` (or `-h`, or `dial help <command>`) prints that command's usage and exits 0 without doing anything else: `dial server --help` opens no database and listens on no port, and client commands contact no server.
+- Secret values can stay out of the process arguments, where `ps`, `/proc/<pid>/cmdline` and shell history would show them. Wherever a command takes a secret value (`kv set`, `transit encrypt|decrypt|rewrap`, `vault add`, `totp`, `unseal`), `--value-env VAR` reads it from the environment variable `VAR`, `--value-file F` reads it from the file `F`, and `--value-file -` reads it from stdin. `vault add` takes its TOTP secret the same way with `--totp-env` / `--totp-file`. One trailing newline (`\n` or `\r\n`) is dropped from file and stdin input; anything else is kept as is (unseal shares and TOTP secrets are also trimmed of surrounding whitespace). Giving a value both as an argument and with a flag, an unset or empty variable, and an empty or unreadable file are errors (exit 2), and nothing is sent. Input is limited to 1 MiB.
+
+  ```bash
+  read -rs DB_PASS && export DB_PASS
+  dial kv set prod/db_pass --value-env DB_PASS
+  dial kv set prod/tls_key --value-file ./tls.key
+  printf '%s' "$STRIPE_KEY" | dial kv set prod/stripe --value-file -   # printf is a shell builtin: no process argv
+  dial unseal --value-file ~/share-1.txt
+  ```
+
+  Other secrets already have a non-argv path: `--token` falls back to `DIAL_TOKEN`, `dial server --root-token` to `DIAL_ROOT_TOKEN`, and `dial encrypt|decrypt|run --key` to `--key-file`, `DIAL_SOPS_KEY` or `DIAL_KEY`.
 - `dial init` without `--threshold` asks for a threshold of `min(3, shares)`. The server answers `400` for a shares or threshold value out of range (`1 <= threshold <= shares <= 255`) and `409` only when the vault is already initialized.
 - `dial pki init` refuses to replace an existing root CA unless `--force` is given. Certificates the old CA issued stop chaining.
 - `dial audit --verify --state PATH` checks a database file directly, even while the vault is sealed. It checks structure only; see [SECURITY.md](../SECURITY.md#versioned-formats).

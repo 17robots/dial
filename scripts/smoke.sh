@@ -30,10 +30,11 @@ S5="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["shares"][4])' 
 
 "$DIAL_BIN" seal >/dev/null
 "$DIAL_BIN" unseal "$S1" >/dev/null
-"$DIAL_BIN" unseal "$S3" >/dev/null
-UNSEAL_RES="$("$DIAL_BIN" unseal "$S5")"
+# Shares can stay out of the process arguments too: from a variable and from stdin.
+SMOKE_SHARE="$S3" "$DIAL_BIN" unseal --value-env SMOKE_SHARE | grep '"unseal_progress":2' >/dev/null
+UNSEAL_RES="$(printf '%s\n' "$S5" | "$DIAL_BIN" unseal --value-file -)"
 echo "$UNSEAL_RES" | grep '"sealed":false' >/dev/null
-echo "[PASS] Shamir 5-of-3 init -> seal -> unseal"
+echo "[PASS] Shamir 5-of-3 init -> seal -> unseal (argv, --value-env, --value-file -)"
 
 # 2. KV set/get + Doppler-style `dial run`
 "$DIAL_BIN" kv set prod/api_secret "top-secret-42" >/dev/null
@@ -42,6 +43,53 @@ GOT="$("$DIAL_BIN" kv get prod/api_secret)"
 RUN_OUT="$("$DIAL_BIN" run --ns prod -- env)"
 echo "$RUN_OUT" | grep 'API_SECRET=top-secret-42' >/dev/null
 echo "[PASS] KV v2 + dial run env injection"
+
+# 2b. Secret values outside argv: --value-env, --value-file, --value-file - (stdin).
+SMOKE_KV_VALUE="from-env-42" "$DIAL_BIN" kv set argv/env_secret --value-env SMOKE_KV_VALUE >/dev/null
+[[ "$("$DIAL_BIN" kv get argv/env_secret)" == "from-env-42" ]] || { echo "[FAIL] kv set --value-env" >&2; exit 1; }
+printf 'from-file-42\n' > "$TMP_DIR/kv_value"
+"$DIAL_BIN" kv set argv/file_secret --value-file "$TMP_DIR/kv_value" --ttl 3600 >/dev/null
+[[ "$("$DIAL_BIN" kv get argv/file_secret)" == "from-file-42" ]] || { echo "[FAIL] kv set --value-file" >&2; exit 1; }
+printf 'from-stdin-42' | "$DIAL_BIN" kv set argv/stdin_secret --value-file - >/dev/null
+[[ "$("$DIAL_BIN" kv get argv/stdin_secret)" == "from-stdin-42" ]] || { echo "[FAIL] kv set --value-file -" >&2; exit 1; }
+if "$DIAL_BIN" kv set argv/unset --value-env SMOKE_SURELY_UNSET_VAR >/dev/null 2>&1; then echo "[FAIL] kv set accepted an unset variable" >&2; exit 1; fi
+if SMOKE_KV_VALUE=x "$DIAL_BIN" kv set argv/both "v" --value-env SMOKE_KV_VALUE >/dev/null 2>&1; then echo "[FAIL] kv set accepted a value and --value-env" >&2; exit 1; fi
+if "$DIAL_BIN" kv get argv/unset >/dev/null 2>&1 || "$DIAL_BIN" kv get argv/both >/dev/null 2>&1; then echo "[FAIL] a refused kv set stored something" >&2; exit 1; fi
+SMOKE_PT="hello-env-kms" "$DIAL_BIN" transit create argv-kek >/dev/null
+CT_ENV="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["data"]["ciphertext"])' "$(SMOKE_PT="hello-env-kms" "$DIAL_BIN" transit encrypt argv-kek --value-env SMOKE_PT)")"
+PT_ENV="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["data"]["plaintext"])' "$(printf '%s' "$CT_ENV" | "$DIAL_BIN" transit decrypt argv-kek --value-file -)")"
+[[ "$(python3 -c 'import base64,sys; print(base64.b64decode(sys.argv[1]).decode())' "$PT_ENV")" == "hello-env-kms" ]] || { echo "[FAIL] transit --value-env/--value-file" >&2; exit 1; }
+printf 'vault-pw-42\n' > "$TMP_DIR/vault_pw"
+VADD="$(SMOKE_TOTP="GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" "$DIAL_BIN" vault add "ArgvItem" --value-file "$TMP_DIR/vault_pw" --user bob --totp-env SMOKE_TOTP)"
+VITEM="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$VADD")"
+VREV="$("$DIAL_BIN" vault get "$VITEM")"
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["secret"]=="vault-pw-42", d; assert len(d["totp_code"])==6, d' "$VREV" || { echo "[FAIL] vault add --value-file/--totp-env: $VREV" >&2; exit 1; }
+SMOKE_TOTP="GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" "$DIAL_BIN" totp --value-env SMOKE_TOTP | grep '^[0-9]\{6\} ' >/dev/null || { echo "[FAIL] totp --value-env" >&2; exit 1; }
+echo "[PASS] kv/transit/vault/totp/unseal secrets via --value-env and --value-file (file and stdin)"
+
+# 2c. Every subcommand answers --help/-h with usage, exit 0 and no side effects.
+HELP_DIR="$TMP_DIR/help"
+mkdir -p "$HELP_DIR"
+DIAL_HELP="$(cd "$(dirname "$DIAL_BIN")" && pwd)/$(basename "$DIAL_BIN")"
+HELP_CMDS="$("$DIAL_BIN" help | sed -n 's/^  dial \([a-z-]*\).*/\1/p' | sort -u) kv_set kv_get transit_encrypt vault_add pki_issue token_create audit_--verify"
+for c in $HELP_CMDS; do
+  for flag in --help -h; do
+    # Empty directory, empty HOME, no server address: nothing may be created, nothing may listen.
+    ( cd "$HELP_DIR" && HOME="$HELP_DIR" DIAL_ADDR="http://127.0.0.1:9" exec "$DIAL_HELP" $(echo "$c" | tr '_' ' ') "$flag" ) >"$TMP_DIR/help.out" 2>&1 &
+    pid=$!
+    n=0
+    while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      echo "[FAIL] dial $c $flag did not exit (it started something)" >&2; exit 1
+    fi
+    rc=0; wait "$pid" || rc=$?
+    [ "$rc" -eq 0 ] || { echo "[FAIL] dial $c $flag exited $rc" >&2; cat "$TMP_DIR/help.out" >&2; exit 1; }
+    grep -i 'usage' "$TMP_DIR/help.out" >/dev/null || { echo "[FAIL] dial $c $flag printed no usage" >&2; cat "$TMP_DIR/help.out" >&2; exit 1; }
+    if [ -n "$(ls -A "$HELP_DIR")" ]; then echo "[FAIL] dial $c $flag created files: $(ls -A "$HELP_DIR")" >&2; exit 1; fi
+  done
+done
+echo "[PASS] every subcommand prints usage on --help/-h without side effects"
 
 # 3. Vault-compatible Transit KMS encrypt -> rotate -> rewrap -> decrypt
 "$DIAL_BIN" transit create desk-kek >/dev/null

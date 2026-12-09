@@ -122,6 +122,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   cmd := args[1]
   rest := args[2..]
   if bytes.equal(cmd, "help") || bytes.equal(cmd, "-h") || bytes.equal(cmd, "--help") {
+    if rest.len > 0 && print_command_usage(rest[0]) { return 0 }
     print_usage()
     return 0
   }
@@ -132,6 +133,13 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "self-update") {
     if !self_update_downgrade_ok(rest) { return 1 }
     return core.run_self_update(arena, "17robots/dial", "dial", core.dial_version(), rest, "Restart running dial servers to pick up the new binary.")
+  }
+  // `dial CMD --help` must not start a server, open a store or touch the network.
+  if wants_help(rest) {
+    if print_command_usage(cmd) { return 0 }
+    console.eprintln("error: unknown command '{}'", cmd)
+    print_usage()
+    return 2
   }
   if bytes.equal(cmd, "server") { return cmd_server(arena, rest) }
   if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
@@ -155,27 +163,88 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   return 2
 }
 
+// One line per command, printed by `dial help` and, filtered to one command, by `dial CMD --help`.
+usage_lines: [18]str = [
+  "  dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--state PATH] [--ui] [--auto-unseal-keyfile P | --auto-unseal-tpm]",
+  "  dial init     [--shares 5] [--threshold min(3,shares)] [--server URL]",
+  "  dial unseal   <share | --value-env VAR | --value-file F|-> [--server URL]",
+  "  dial seal     [--server URL --token TOK]",
+  "  dial status   [--server URL]",
+  "  dial kv       set|get|list|rm <ns/path> [value | --value-env VAR | --value-file F|-] [--ttl SECS]",
+  "  dial run      [--ns prod | --file f.dcf --key-file K] -- <cmd...>  Inject secrets into any command",
+  "  dial encrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]",
+  "  dial decrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]",
+  "  dial transit  create|encrypt|decrypt|rotate|rewrap <key> [value | --value-env VAR | --value-file F|-]",
+  "  dial pki      init [--cn NAME] [--force] | ca | issue | certs | revoke ...",
+  "  dial vault    list|add|get|rm ...                  Personal Passwords + 2FA TOTP",
+  "  dial vault    add <title> <password | --value-env VAR | --value-file F|-> [--user U] [--url URL] [--totp S | --totp-env VAR | --totp-file F]",
+  "  dial totp     <secret | --value-env VAR | --value-file F|->  Compute live 6-digit RFC 6238 TOTP",
+  "  dial gen      [length] [--no-symbols] [--hex]      Generate CSPRNG password or hex key",
+  "  dial token    create [--subject S] [--shared-subject] [--policies P] [--ttl SECS] | list | revoke <id>",
+  "  dial audit    [--verify [--state PATH]]",
+  "  dial self-update [VERSION] [--check] [--force]   Upgrade this dial binary to the latest release",
+]
+
 fn print_usage() {
   console.println("dial {} — Pure-Dyn Secrets Manager, Vault-Compatible KMS, Internal PKI & Password Vault", core.dial_version())
   console.println("")
   console.println("Usage:")
-  console.println("  dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--state PATH] [--ui] [--auto-unseal-keyfile P | --auto-unseal-tpm]")
-  console.println("  dial init     [--shares 5] [--threshold min(3,shares)] [--server URL]")
-  console.println("  dial unseal   <share> [--server URL]")
-  console.println("  dial seal     [--server URL --token TOK]")
-  console.println("  dial status   [--server URL]")
-  console.println("  dial kv       set|get|list|rm <ns/path> [value] [--ttl SECS]")
-  console.println("  dial run      [--ns prod | --file f.dcf --key-file K] -- <cmd...>  Inject secrets into any command")
-  console.println("  dial encrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]")
-  console.println("  dial decrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]")
-  console.println("  dial transit  create|encrypt|decrypt|rotate|rewrap <key> [value]")
-  console.println("  dial pki      init [--cn NAME] [--force] | ca | issue | certs | revoke ...")
-  console.println("  dial vault    list|add|get|rm ...                  Personal Passwords + 2FA TOTP")
-  console.println("  dial totp     <base32-or-otpauth-uri>              Compute live 6-digit RFC 6238 TOTP")
-  console.println("  dial gen      [length] [--no-symbols] [--hex]      Generate CSPRNG password or hex key")
-  console.println("  dial token    create [--subject S] [--shared-subject] [--policies P] [--ttl SECS] | list | revoke <id>")
-  console.println("  dial audit    [--verify [--state PATH]]")
-  console.println("  dial self-update [VERSION] [--check] [--force]   Upgrade this dial binary to the latest release")
+  for line in usage_lines { console.println("{}", line) }
+  console.println("")
+  console.println("Secret values can stay out of the process arguments: --value-env VAR reads a variable,")
+  console.println("--value-file F reads a file and --value-file - reads stdin (one trailing newline is dropped).")
+}
+
+// True when the arguments ask for help (`--help` or `-h` before any `--`), so a subcommand prints
+// its usage and exits 0 without opening a store, writing files or listening on a port.
+fn wants_help(args: [][]const u8) bool {
+  for a in args {
+    if bytes.equal(a, "--") { return false }
+    if bytes.equal(a, "--help") || bytes.equal(a, "-h") { return true }
+  }
+  return false
+}
+
+// Prints the usage line(s) of one command; returns false when the command is unknown.
+fn print_command_usage(cmd: str) bool {
+  found := false
+  for line in usage_lines {
+    // "  dial NAME  args..." -> NAME
+    rest := line[7..]
+    end: usize = 0
+    for end < rest.len && rest[end] != ' ' { end += 1 }
+    if bytes.equal(rest[..end], cmd) {
+      if !found { console.println("Usage:") }
+      console.println("{}", line)
+      found = true
+    }
+  }
+  if found && (bytes.equal(cmd, "kv") || bytes.equal(cmd, "transit") || bytes.equal(cmd, "vault") || bytes.equal(cmd, "unseal") || bytes.equal(cmd, "totp")) {
+    console.println("")
+    console.println("--value-env VAR reads the secret from a variable, --value-file F from a file, --value-file - from stdin.")
+  }
+  return found
+}
+
+// A flag the dial CLI parses, as opposed to a positional value that happens to follow.
+fn is_cli_flag(a: []const u8) bool {
+  if core.is_secret_input_flag(a) { return true }
+  known: [10]str = ["--server", "--token", "--ttl", "--json", "--user", "--url", "--totp", "--type", "--version", "--ns"]
+  for k in known {
+    if bytes.equal(a, k) { return true }
+  }
+  return false
+}
+
+// The secret at positional index `idx`, or from --<name>-env / --<name>-file. Prints the error and
+// returns `given: false` with a non-empty error when the input is unusable.
+fn secret_arg(arena: *mem.Arena, args: [][]const u8, idx: usize, name: str) core.SecretInput {
+  has_pos := idx < args.len && !is_cli_flag(args[idx])
+  pos: str = ""
+  if has_pos { pos = args[idx] }
+  si := core.read_secret_input(arena, args, name, pos, has_pos)
+  if si.error.len > 0 { console.eprintln("error: {}", si.error) }
+  return si
 }
 
 fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
@@ -317,12 +386,14 @@ fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 fn cmd_unseal(arena: *mem.Arena, args: [][]const u8) i32 {
-  if args.len < 1 {
-    console.eprintln("usage: dial unseal <share> [--server URL]")
+  share := secret_arg(arena, args, 0, "value")
+  if share.error.len > 0 { return 2 }
+  if !share.given {
+    console.eprintln("usage: dial unseal <share | --value-env VAR | --value-file F|-> [--server URL]")
     return 2
   }
   srv := resolve_server(arena, args)
-  body := strings.format(arena, "{{\"share\":{}}}", json.write_string(arena, args[0]))
+  body := strings.format(arena, "{{\"share\":{}}}", json.write_string(arena, core.trim_ascii(share.value)))
   resp := core.dial_api_request(arena, srv, "", "POST", "/v1/sys/unseal", body) catch {
     console.eprintln("error: cannot reach dial server at {}", srv)
     return 1
@@ -375,13 +446,16 @@ fn cmd_kv(arena: *mem.Arena, args: [][]const u8) i32 {
   srv := resolve_server(arena, args)
   tok := resolve_token(arena, args)
   if bytes.equal(sub, "set") || bytes.equal(sub, "put") {
-    if args.len < 3 {
-      console.eprintln("usage: dial kv set <ns/path> <value> [--ttl SECS]")
+    // The value may come from --value-env VAR or --value-file F|- so it stays out of `ps`.
+    sv := secret_arg(arena, args, 2, "value")
+    if sv.error.len > 0 { return 2 }
+    if args.len < 2 || is_cli_flag(args[1]) || !sv.given {
+      console.eprintln("usage: dial kv set <ns/path> <value | --value-env VAR | --value-file F|-> [--ttl SECS]")
       return 2
     }
     sp := split_ns_path(args[1])
     ttl := parse.value<i64>(find_flag(args, "--ttl", "0")) catch 0
-    body := strings.format(arena, "{{\"namespace\":{},\"path\":{},\"value\":{},\"ttl_secs\":{}}}", json.write_string(arena, sp.ns), json.write_string(arena, sp.path), json.write_string(arena, args[2]), ttl)
+    body := strings.format(arena, "{{\"namespace\":{},\"path\":{},\"value\":{},\"ttl_secs\":{}}}", json.write_string(arena, sp.ns), json.write_string(arena, sp.path), json.write_string(arena, sv.value), ttl)
     resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/kv", body) catch {
       console.eprintln("error: request failed")
       return 1
@@ -681,8 +755,13 @@ fn cmd_transit(arena: *mem.Arena, args: [][]const u8) i32 {
     if !resp.ok { return 1 }
     return 0
   }
-  if args.len < 3 { return 2 }
-  val := args[2]
+  tv := secret_arg(arena, args, 2, "value")
+  if tv.error.len > 0 { return 2 }
+  if !tv.given {
+    console.eprintln("usage: dial transit {} <key> <value | --value-env VAR | --value-file F|->", sub)
+    return 2
+  }
+  val := tv.value
   if bytes.equal(sub, "encrypt") {
     body := strings.format(arena, "{{\"plaintext\":{}}}", json.write_string(arena, base64.encode(arena, val)))
     resp := core.dial_api_request(arena, srv, tok, "POST", strings.format(arena, "/v1/transit/encrypt/{}", enc(arena, key_name)), body) catch { return 1 }
@@ -755,14 +834,21 @@ fn cmd_vault(arena: *mem.Arena, args: [][]const u8) i32 {
     return 0
   }
   if bytes.equal(sub, "add") {
-    if args.len < 3 {
-      console.eprintln("usage: dial vault add <title> <password> [--user U] [--url URL] [--totp SECRET]")
+    pw := secret_arg(arena, args, 2, "value")
+    if pw.error.len > 0 { return 2 }
+    if args.len < 2 || is_cli_flag(args[1]) || !pw.given {
+      console.eprintln("usage: dial vault add <title> <password | --value-env VAR | --value-file F|-> [--user U] [--url URL] [--totp SECRET | --totp-env VAR | --totp-file F]")
       return 2
     }
     user := find_flag(args, "--user", "")
     url := find_flag(args, "--url", "")
-    totp := find_flag(args, "--totp", "")
-    body := strings.format(arena, "{{\"title\":{},\"secret\":{},\"username\":{},\"url\":{},\"totp_secret\":{}}}", json.write_string(arena, args[1]), json.write_string(arena, args[2]), json.write_string(arena, user), json.write_string(arena, url), json.write_string(arena, totp))
+    totp_arg := find_flag(args, "--totp", "")
+    totp_in := core.read_secret_input(arena, args, "totp", totp_arg, has_flag(args, "--totp"))
+    if totp_in.error.len > 0 {
+      console.eprintln("error: {}", totp_in.error)
+      return 2
+    }
+    body := strings.format(arena, "{{\"title\":{},\"secret\":{},\"username\":{},\"url\":{},\"totp_secret\":{}}}", json.write_string(arena, args[1]), json.write_string(arena, pw.value), json.write_string(arena, user), json.write_string(arena, url), json.write_string(arena, core.trim_ascii(totp_in.value)))
     resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/vault/items", body) catch { return 1 }
     console.println("{}", resp.body)
     if !resp.ok { return 1 }
@@ -784,11 +870,13 @@ fn cmd_vault(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 fn cmd_totp(arena: *mem.Arena, args: [][]const u8) i32 {
-  if args.len < 1 {
-    console.eprintln("usage: dial totp <base32-secret-or-otpauth-uri>")
+  ts := secret_arg(arena, args, 0, "value")
+  if ts.error.len > 0 { return 2 }
+  if !ts.given {
+    console.eprintln("usage: dial totp <base32-secret-or-otpauth-uri | --value-env VAR | --value-file F|->")
     return 2
   }
-  tc := core.totp_now(arena, args[0]) catch {
+  tc := core.totp_now(arena, core.trim_ascii(ts.value)) catch {
     console.eprintln("error: invalid Base32 TOTP secret")
     return 1
   }
