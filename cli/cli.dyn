@@ -276,10 +276,10 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
       return 1
     }
     if boot.freshly_initialized {
-      sb := strings.Builder{}
-      strings.append(arena, &sb, strings.format(arena, "  Root Token     : {}\n", boot.root_token))
+      sb := strings.Builder{ arena: arena }
+      strings.push(&sb, strings.format(arena, "  Root Token     : {}\n", boot.root_token))
       for i in 0..boot.recovery_shares.len {
-        strings.append(arena, &sb, strings.format(arena, "  Recovery Share {}: {}\n", i + 1, boot.recovery_shares[i]))
+        strings.push(&sb, strings.format(arena, "  Recovery Share {}: {}\n", i + 1, boot.recovery_shares[i]))
       }
       deliver_init_secrets(arena, state_path, strings.format(arena, "dial auto-unseal ({}) initialized vault:", boot.mode), strings.bytes(&sb))
       console.println("  (Save recovery shares offline; subsequent reboots auto-unseal via {})", boot.mode)
@@ -517,16 +517,16 @@ fn cmd_kv(arena: *mem.Arena, args: [][]const u8) i32 {
 
 // Doppler-style secret env injection (`dial run --ns prod -- <cmd...>`): zero .env files written to disk!
 fn env_name_upper(arena: *mem.Arena, p: str) str {
-  eb := strings.Builder{}
+  eb := strings.Builder{ arena: arena }
   for ch in p {
     if ch >= 'a' && ch <= 'z' {
       one: [1]u8 = [ch - 32]
-      strings.append(arena, &eb, one[..])
+      strings.push(&eb, one[..])
     } else if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
       one: [1]u8 = [ch]
-      strings.append(arena, &eb, one[..])
+      strings.push(&eb, one[..])
     } else {
-      strings.append(arena, &eb, "_")
+      strings.push(&eb, "_")
     }
   }
   return strings.bytes(&eb)
@@ -564,7 +564,7 @@ fn cmd_run(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   cmd_args := args[sep_idx + 1..]
 
-  env := array.make<[]const u8>(arena)
+  env := array.make_in<[]const u8>(arena)
   inherit_keys: [15]str = [
     "PATH", "HOME", "USER", "TERM", "LANG", "SHELL", "TMPDIR",
     "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",

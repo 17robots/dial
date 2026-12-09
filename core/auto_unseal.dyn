@@ -67,7 +67,7 @@ pub fn load_tpm2_unseal_key(arena: *mem.Arena, handle: str) [32]u8!io.IoErr {
   h := handle
   if h.len == 0 { h = "0x81000001" }
   argv: [3]str = ["tpm2_unseal", "-c", h]
-  env := array.make<[]const u8>(arena)
+  env := array.make_in<[]const u8>(arena)
   empty_e: []u8
   path_v := process.environment(arena, "PATH") catch empty_e
   if path_v.len > 0 { array.push(&env, strings.format(arena, "PATH={}", path_v)) }

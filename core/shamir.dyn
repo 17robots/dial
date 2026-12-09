@@ -60,7 +60,7 @@ fn poly_eval(coeffs: []const u8, x: u8) u8 {
 // Format: `dial-share-v1:<x_u8>:<64-char-hex-y>`
 pub fn shamir_split(arena: *mem.Arena, secret: *const [32]u8, shares_n: u8, threshold_k: u8) []str!io.IoErr {
   if shares_n < 1 || threshold_k < 1 || threshold_k > shares_n { fail .InvalidInput }
-  out := array.make<str>(arena)
+  out := array.make_in<str>(arena)
   // For k == 1 (homelab single-key split), every share carries the raw key at x=1..n
   if threshold_k == 1 {
     hex_k := hex_encode(arena, secret.*[..])

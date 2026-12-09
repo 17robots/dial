@@ -268,13 +268,13 @@ fn h_init(res: *http.Response, req: *const http.Request, st: *DialServerState) !
     return
   }
   sync.unlock(&st.lock)
-  b := strings.Builder{}
-  strings.append(arena, &b, strings.format(arena, "{{\"initialized\":true,\"sealed\":false,\"threshold\":{},\"root_token\":{},\"shares\":[", thr_k, json.write_string(arena, res_init.root_token)))
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, strings.format(arena, "{{\"initialized\":true,\"sealed\":false,\"threshold\":{},\"root_token\":{},\"shares\":[", thr_k, json.write_string(arena, res_init.root_token)))
   for i in 0..res_init.shares.len {
-    if i > 0 { strings.append(arena, &b, ",") }
-    strings.append(arena, &b, json.write_string(arena, res_init.shares[i]))
+    if i > 0 { strings.push(&b, ",") }
+    strings.push(&b, json.write_string(arena, res_init.shares[i]))
   }
-  strings.append(arena, &b, "]}")
+  strings.push(&b, "]}")
   try send_json(res, 200, strings.bytes(&b))
 }
 
@@ -327,7 +327,7 @@ fn h_unseal(res: *http.Response, req: *const http.Request, st: *DialServerState)
     // Reset pending shares after every attempt: which share was wrong is unknowable.
     mem.arena_release(st.unseal_arena)
     st.unseal_arena = mem.arena_alloc(0)
-    st.pending_shares = array.make<str>(st.unseal_arena)
+    st.pending_shares = array.make_in<str>(st.unseal_arena)
     if !ok {
       refusal := st.store.unseal_refusal
       sync.unlock(&st.lock)
@@ -422,13 +422,12 @@ fn h_kv_list(res: *http.Response, req: *const http.Request, st: *DialServerState
     return
   }
   sync.unlock(&st.lock)
-  b := strings.Builder{}
-  strings.append(arena, &b, "{\"secrets\":[")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"secrets\":[")
   for i in 0..recs.len {
-    if i > 0 { strings.append(arena, &b, ",") }
+    if i > 0 { strings.push(&b, ",") }
     r := &recs[i]
-    strings.append(
-      arena,
+    strings.push(
       &b,
       strings.format(
       arena,
@@ -443,7 +442,7 @@ fn h_kv_list(res: *http.Response, req: *const http.Request, st: *DialServerState
     ),
     )
   }
-  strings.append(arena, &b, "]}")
+  strings.push(&b, "]}")
   try send_json(res, 200, strings.bytes(&b))
 }
 
@@ -507,14 +506,14 @@ fn h_kv_versions(res: *http.Response, req: *const http.Request, st: *DialServerS
     return
   }
   sync.unlock(&st.lock)
-  b := strings.Builder{}
-  strings.append(arena, &b, "{\"versions\":[")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"versions\":[")
   for i in 0..vers.len {
-    if i > 0 { strings.append(arena, &b, ",") }
+    if i > 0 { strings.push(&b, ",") }
     v := &vers[i]
-    strings.append(arena, &b, strings.format(arena, "{{\"version\":{},\"created_by\":{},\"created_at\":{}}}", v.version, json.write_string(arena, v.created_by), v.created_at))
+    strings.push(&b, strings.format(arena, "{{\"version\":{},\"created_by\":{},\"created_at\":{}}}", v.version, json.write_string(arena, v.created_by), v.created_at))
   }
-  strings.append(arena, &b, "]}")
+  strings.push(&b, "]}")
   try send_json(res, 200, strings.bytes(&b))
 }
 
@@ -611,14 +610,14 @@ fn h_transit_list(res: *http.Response, req: *const http.Request, st: *DialServer
     return
   }
   sync.unlock(&st.lock)
-  b := strings.Builder{}
-  strings.append(arena, &b, "{\"keys\":[")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"keys\":[")
   for i in 0..keys.len {
-    if i > 0 { strings.append(arena, &b, ",") }
+    if i > 0 { strings.push(&b, ",") }
     k := &keys[i]
-    strings.append(arena, &b, strings.format(arena, "{{\"name\":{},\"key_type\":{},\"latest_version\":{},\"rotated_at\":{}}}", json.write_string(arena, k.name), json.write_string(arena, k.key_type), k.latest_version, k.rotated_at))
+    strings.push(&b, strings.format(arena, "{{\"name\":{},\"key_type\":{},\"latest_version\":{},\"rotated_at\":{}}}", json.write_string(arena, k.name), json.write_string(arena, k.key_type), k.latest_version, k.rotated_at))
   }
-  strings.append(arena, &b, "]}")
+  strings.push(&b, "]}")
   try send_json(res, 200, strings.bytes(&b))
 }
 
@@ -931,7 +930,7 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
     try send_json(res, 400, json_err(arena, "missing common_name"))
     return
   }
-  sans := array.make<str>(arena)
+  sans := array.make_in<str>(arena)
   sa := json.object_get(parsed, "sans")
   if json.is_array(sa) {
     si := sa.first
@@ -964,10 +963,10 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
     try send_json(res, status, json_err(arena, store_err_msg(status, "cert issue failed")))
     return
   }
-  sb := strings.Builder{}
+  sb := strings.Builder{ arena: arena }
   for i in 0..issued.sans.len {
-    if i > 0 { strings.append(arena, &sb, ",") }
-    strings.append(arena, &sb, issued.sans[i])
+    if i > 0 { strings.push(&sb, ",") }
+    strings.push(&sb, issued.sans[i])
   }
   rec := PkiCertRecord{
     serial: issued.serial,
@@ -1055,7 +1054,7 @@ fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialSer
     try send_json(res, 400, json_err(arena, strings.format(arena, "'ttl_secs' must be an integer from 1 to {}", MaxTtlSecs)))
     return
   }
-  targets := array.make<str>(arena)
+  targets := array.make_in<str>(arena)
   ta := json.object_get(parsed, "targets")
   if json.is_array(ta) {
     ti := ta.first
@@ -1101,16 +1100,16 @@ fn h_pki_certs(res: *http.Response, req: *const http.Request, st: *DialServerSta
     return
   }
   sync.unlock(&st.lock)
-  b := strings.Builder{}
-  strings.append(arena, &b, "{\"certs\":[")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"certs\":[")
   for i in 0..certs.len {
-    if i > 0 { strings.append(arena, &b, ",") }
+    if i > 0 { strings.push(&b, ",") }
     c := &certs[i]
     rs: str = "false"
     if c.revoked { rs = "true" }
-    strings.append(arena, &b, strings.format(arena, "{{\"serial\":{},\"common_name\":{},\"sans\":{},\"fingerprint\":{},\"not_after\":{},\"revoked\":{}}}", c.serial, json.write_string(arena, c.common_name), json.write_string(arena, c.sans), json.write_string(arena, c.fingerprint), c.not_after, rs))
+    strings.push(&b, strings.format(arena, "{{\"serial\":{},\"common_name\":{},\"sans\":{},\"fingerprint\":{},\"not_after\":{},\"revoked\":{}}}", c.serial, json.write_string(arena, c.common_name), json.write_string(arena, c.sans), json.write_string(arena, c.fingerprint), c.not_after, rs))
   }
-  strings.append(arena, &b, "]}")
+  strings.push(&b, "]}")
   try send_json(res, 200, strings.bytes(&b))
 }
 
@@ -1155,16 +1154,16 @@ fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *DialServerS
     return
   }
   sync.unlock(&st.lock)
-  b := strings.Builder{}
-  strings.append(arena, &b, "{\"tokens\":[")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"tokens\":[")
   for i in 0..toks.len {
-    if i > 0 { strings.append(arena, &b, ",") }
+    if i > 0 { strings.push(&b, ",") }
     t := &toks[i]
     rs: str = "false"
     if t.revoked { rs = "true" }
-    strings.append(arena, &b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"policies\":{},\"expires_at\":{},\"revoked\":{}}}", json.write_string(arena, t.id), json.write_string(arena, t.subject), json.write_string(arena, t.policies), t.expires_at, rs))
+    strings.push(&b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"policies\":{},\"expires_at\":{},\"revoked\":{}}}", json.write_string(arena, t.id), json.write_string(arena, t.subject), json.write_string(arena, t.policies), t.expires_at, rs))
   }
-  strings.append(arena, &b, "]}")
+  strings.push(&b, "]}")
   try send_json(res, 200, strings.bytes(&b))
 }
 
@@ -1310,14 +1309,14 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       return
     }
     sync.unlock(&st.lock)
-    b := strings.Builder{}
-    strings.append(arena, &b, "{\"audit\":[")
+    b := strings.Builder{ arena: arena }
+    strings.push(&b, "{\"audit\":[")
     for i in 0..recs.len {
-      if i > 0 { strings.append(arena, &b, ",") }
+      if i > 0 { strings.push(&b, ",") }
       a := &recs[i]
-      strings.append(arena, &b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"action\":{},\"path\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"entry_hash\":{}}}", a.id, json.write_string(arena, a.subject), json.write_string(arena, a.action), json.write_string(arena, a.path), json.write_string(arena, a.outcome), json.write_string(arena, a.detail), a.created_at, json.write_string(arena, a.entry_hash)))
+      strings.push(&b, strings.format(arena, "{{\"id\":{},\"subject\":{},\"action\":{},\"path\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"entry_hash\":{}}}", a.id, json.write_string(arena, a.subject), json.write_string(arena, a.action), json.write_string(arena, a.path), json.write_string(arena, a.outcome), json.write_string(arena, a.detail), a.created_at, json.write_string(arena, a.entry_hash)))
     }
-    strings.append(arena, &b, "]}")
+    strings.push(&b, "]}")
     try send_json(res, 200, strings.bytes(&b))
     return
   }
@@ -1361,10 +1360,10 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       return
     }
     sync.unlock(&st.lock)
-    b := strings.Builder{}
-    strings.append(arena, &b, "{\"items\":[")
+    b := strings.Builder{ arena: arena }
+    strings.push(&b, "{\"items\":[")
     for i in 0..items.len {
-      if i > 0 { strings.append(arena, &b, ",") }
+      if i > 0 { strings.push(&b, ",") }
       it := &items[i]
       tcode: str = ""
       trem: i64 = 0
@@ -1376,8 +1375,7 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       }
       corrupt_s: str = ""
       if it.corrupt { corrupt_s = ",\"corrupt\":true" }
-      strings.append(
-        arena,
+      strings.push(
         &b,
         strings.format(
         arena,
@@ -1395,7 +1393,7 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       ),
       )
     }
-    strings.append(arena, &b, "]}")
+    strings.push(&b, "]}")
     try send_json(res, 200, strings.bytes(&b))
     return
   }
@@ -1542,7 +1540,7 @@ pub fn serve_dial(store: *DialStore, cfg: *const DialServerConfig) !io.IoErr {
     store: store,
     enable_ui: cfg.enable_ui,
     unseal_arena: unseal_arena,
-    pending_shares: array.make<str>(unseal_arena),
+    pending_shares: array.make_in<str>(unseal_arena),
     lock: sync.mutex(),
   }
   defer mem.arena_release(st.unseal_arena)

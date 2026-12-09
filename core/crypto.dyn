@@ -128,18 +128,18 @@ pub fn aead_open_str(arena: *mem.Arena, key: *const [32]u8, aad: str, envelope: 
 
 // Appends `<len>:<bytes>` so no field can absorb a separator from its neighbour.
 pub fn append_length_prefixed(arena: *mem.Arena, b: *strings.Builder, field: []const u8) {
-  strings.append(arena, b, strings.format(arena, "{}:", field.len))
-  strings.append(arena, b, field)
+  strings.push(b, strings.format(arena, "{}:", field.len))
+  strings.push(b, field)
 }
 
 // The unambiguous AEAD binding used by `dial-v2:` envelopes: a version tag, the domain
 // and every part, each length-prefixed.
 pub fn aad_v2(arena: *mem.Arena, domain: str, parts: []const []const u8) str {
-  b := strings.Builder{}
-  strings.append(arena, &b, "dial-aad-v2|")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "dial-aad-v2|")
   append_length_prefixed(arena, &b, domain)
   for p in parts {
-    strings.append(arena, &b, "|")
+    strings.push(&b, "|")
     append_length_prefixed(arena, &b, p)
   }
   return strings.bytes(&b)

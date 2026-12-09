@@ -34,7 +34,7 @@ pub fn native_http_do(
     for i in 0..body.len { b[i] = body[i] }
     body_copy = b
   }
-  hdrs := array.make<http.Header>(req_arena)
+  hdrs := array.make_borrowing<http.Header>(req_arena)
   for h in headers {
     array.push(&hdrs, http.Header{
       name: strings.clone(req_arena, h.name),
@@ -70,7 +70,7 @@ pub fn dial_api_request(
   base := trim_ascii(server_url)
   for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
   url := strings.format(arena, "{}{}", base, path)
-  hdrs := array.make<http.Header>(arena)
+  hdrs := array.make_borrowing<http.Header>(arena)
   if token.len > 0 {
     array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) })
     array.push(&hdrs, http.Header{ name: "X-Vault-Token", value: token })

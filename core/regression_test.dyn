@@ -171,13 +171,13 @@ fn test_policy_prefixes_stop_at_path_boundaries() {
 fn test_store_and_key_files_are_private() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  _ = fs.make_directory_all(".dial-perm-test") catch {}
+  fs.make_directory_all(".dial-perm-test") catch {}
   db := ".dial-perm-test/vault.db"
   old_db := ".dial-perm-test/old.db"
   kf := ".dial-perm-test/wrap.key"
-  _ = fs.remove(db) catch {}
-  _ = fs.remove(old_db) catch {}
-  _ = fs.remove(kf) catch {}
+  fs.remove(db) catch {}
+  fs.remove(old_db) catch {}
+  fs.remove(kf) catch {}
 
   st := open_store(arena, db) catch {
     testing.expect(false, "open new store")
@@ -236,11 +236,11 @@ fn test_store_and_key_files_are_private() {
   testing.expect((info4.mode & 0o777) == 0o600, "write_private_file tightens an existing file")
   testing.expect(bytes.equal(init_secrets_path(arena, db), ".dial-perm-test/vault.db.init-secrets"), "init secrets sit beside the database")
 
-  _ = fs.remove(db) catch {}
-  _ = fs.remove(old_db) catch {}
-  _ = fs.remove(kf) catch {}
-  _ = fs.remove(kf2) catch {}
-  _ = fs.remove_directory(".dial-perm-test") catch {}
+  fs.remove(db) catch {}
+  fs.remove(old_db) catch {}
+  fs.remove(kf) catch {}
+  fs.remove(kf2) catch {}
+  fs.remove_directory(".dial-perm-test") catch {}
 }
 
 fn test_audit_chain_detects_truncation_shift_and_rekeying() {
@@ -317,7 +317,9 @@ fn test_audit_chain_detects_truncation_shift_and_rekeying() {
 
 fn remove_db_files(arena: *mem.Arena, db: str) {
   sfx: [4]str = ["", "-journal", "-wal", "-shm"]
-  for x in sfx { _ = fs.remove(strings.format(arena, "{}{}", db, x)) catch {} }
+  for x in sfx {
+    fs.remove(strings.format(arena, "{}{}", db, x)) catch {}
+  }
 }
 
 fn canary_of(arena: *mem.Arena, store: *const DialStore) str {
@@ -345,7 +347,7 @@ fn downgrade_audit_rows(arena: *mem.Arena, store: *const DialStore) {
 fn test_audit_chain_written_by_earlier_release_still_verifies() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  _ = fs.make_directory_all(".dial-audit-test") catch {}
+  fs.make_directory_all(".dial-audit-test") catch {}
   db := ".dial-audit-test/old.db"
   remove_db_files(arena, db)
   mk: [32]u8
@@ -393,13 +395,13 @@ fn test_audit_chain_written_by_earlier_release_still_verifies() {
   testing.expect(!v2.ok && v2.broken_id == 2, "tampering with a legacy row is still detected")
   close_store(&st)
   remove_db_files(arena, db)
-  _ = fs.remove_directory(".dial-audit-test") catch {}
+  fs.remove_directory(".dial-audit-test") catch {}
 }
 
 fn test_audit_chain_downgrade_to_unkeyed_is_detected() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  _ = fs.make_directory_all(".dial-downgrade-test") catch {}
+  fs.make_directory_all(".dial-downgrade-test") catch {}
   db := ".dial-downgrade-test/v.db"
   remove_db_files(arena, db)
   mk: [32]u8
@@ -437,7 +439,7 @@ fn test_audit_chain_downgrade_to_unkeyed_is_detected() {
   testing.expect(ok && !vu.ok, "unsealing does not launder the rewrite")
   close_store(&st)
   remove_db_files(arena, db)
-  _ = fs.remove_directory(".dial-downgrade-test") catch {}
+  fs.remove_directory(".dial-downgrade-test") catch {}
 }
 
 fn test_pki_dates_from_2050_use_generalized_time() {
@@ -727,7 +729,7 @@ fn test_one_undecryptable_vault_item_does_not_break_the_list() {
 fn test_rolled_back_canary_is_refused() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  _ = fs.make_directory_all(".dial-rollback-test") catch {}
+  fs.make_directory_all(".dial-rollback-test") catch {}
   db := ".dial-rollback-test/v.db"
   remove_db_files(arena, db)
   mk: [32]u8
@@ -788,7 +790,7 @@ fn test_rolled_back_canary_is_refused() {
   testing.expect(!ok2 && st.sealed && st.unseal_refusal.len > 0, "keyed audit rows without their head are refused with a v1 canary")
   close_store(&st)
   remove_db_files(arena, db)
-  _ = fs.remove_directory(".dial-rollback-test") catch {}
+  fs.remove_directory(".dial-rollback-test") catch {}
 }
 
 fn test_unseal_state_changes_only_after_the_canary_upgrade_commits() {
@@ -809,7 +811,9 @@ fn test_unseal_state_changes_only_after_the_canary_upgrade_commits() {
     break false
   }
   zero := true
-  for b in store.master_key { if b != 0 { zero = false } }
+  for b in store.master_key {
+    if b != 0 { zero = false }
+  }
   testing.expect(failed && !ok && store.sealed && zero, "a failed canary upgrade leaves the vault sealed, without the key in memory")
   rows := 0
   q := sq.prepare(store.db, "SELECT COUNT(*) FROM audit_log") catch {
@@ -867,7 +871,7 @@ fn test_offline_verify_opens_read_only() {
   defer mem.arena_release(arena)
   dir := ".dial-ro-test"
   db := ".dial-ro-test/old.db"
-  _ = fs.make_directory_all(dir) catch {}
+  fs.make_directory_all(dir) catch {}
   // A run that failed halfway may have left the directory read-only.
   d0 := fs.open(dir) catch {
     testing.expect(false, "open dir")
@@ -925,17 +929,17 @@ fn test_offline_verify_opens_read_only() {
   fs.set_permissions(&d2, 0o755) catch {}
   fs.close(&d2)
   remove_db_files(arena, db)
-  _ = fs.remove_directory(dir) catch {}
+  fs.remove_directory(dir) catch {}
 }
 
 fn test_write_private_file_refuses_a_symlink() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   dir := ".dial-link-test"
-  _ = fs.make_directory_all(dir) catch {}
+  fs.make_directory_all(dir) catch {}
   victim := ".dial-link-test/victim"
   link := ".dial-link-test/link"
-  _ = fs.remove(link) catch {}
+  fs.remove(link) catch {}
   fs.write_all(victim, "original") catch {}
   fs.symbolic_link("victim", link) catch { testing.expect(false, "symlink") }
   refused := false
@@ -943,7 +947,7 @@ fn test_write_private_file_refuses_a_symlink() {
   empty_b: []u8
   got := fs.read_all(arena, victim, 64) catch empty_b
   testing.expect(refused && bytes.equal(got, "original"), "write_private_file does not follow a symlink")
-  _ = fs.remove(link) catch {}
-  _ = fs.remove(victim) catch {}
-  _ = fs.remove_directory(dir) catch {}
+  fs.remove(link) catch {}
+  fs.remove(victim) catch {}
+  fs.remove_directory(dir) catch {}
 }

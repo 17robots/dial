@@ -16,6 +16,7 @@ use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/net/http"
+use "std/thread"
 use "std/thread/posix"
 use sq "vendor/sqlite"
 
@@ -503,14 +504,13 @@ struct WebhookTask {
   body: str,
 }
 
-fn webhook_send_thread(t: *WebhookTask) isize {
+fn webhook_send_thread(t: *WebhookTask) {
   arena := t.arena
   mem.arena_transfer(arena)
   defer mem.arena_release(arena)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
   empty_r := NativeHttpResp{}
   _ = native_http_do(arena, "POST", t.url, hdrs[..], t.body, true, 5) catch empty_r
-  return 0
 }
 
 fn emit_audit_webhook(url: str, subject: str, action: str, path: str, outcome: str, detail: str, entry_hash: str, ts: i64) {
@@ -532,7 +532,7 @@ fn emit_audit_webhook(url: str, subject: str, action: str, path: str, outcome: s
   task.url = strings.clone(a, url)
   task.body = body
   no_t: *posix.Thread = nil
-  th := posix.spawn<WebhookTask>(a, 256 * mem.KiB, webhook_send_thread, task) catch no_t
+  th := posix.spawn<WebhookTask>(a, webhook_send_thread, task, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
   if th == nil {
     mem.arena_release(a)
   }
@@ -558,8 +558,8 @@ fn audit_key_of(mk: *const [32]u8) [32]u8 {
 }
 
 fn audit_v2_hash(arena: *mem.Arena, key: *const [32]u8, id: i64, prev_hash: str, ts: i64, subject: str, action: str, path: str, outcome: str, detail: str) str {
-  b := strings.Builder{}
-  strings.append(arena, &b, "dial-audit-v2")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "dial-audit-v2")
   append_length_prefixed(arena, &b, strings.format(arena, "{}", id))
   append_length_prefixed(arena, &b, prev_hash)
   append_length_prefixed(arena, &b, strings.format(arena, "{}", ts))
@@ -579,8 +579,8 @@ fn audit_legacy_hash(arena: *mem.Arena, prev_hash: str, ts: i64, subject: str, a
 }
 
 fn audit_head_mac(arena: *mem.Arena, key: *const [32]u8, last_id: i64, last_hash: str, count: i64) str {
-  b := strings.Builder{}
-  strings.append(arena, &b, "dial-audit-head-v2")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "dial-audit-head-v2")
   append_length_prefixed(arena, &b, strings.format(arena, "{}", last_id))
   append_length_prefixed(arena, &b, last_hash)
   append_length_prefixed(arena, &b, strings.format(arena, "{}", count))
@@ -712,7 +712,9 @@ pub fn record_audit(store: *const DialStore, subject: str, action: str, path: st
   empty_h: []u8
   eh := audit_append(a, store, &key, subject, action, path, outcome, detail, ts) catch empty_h
   if eh.len == 0 {
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     // The chain refused the entry (its head is missing or forged); the SIEM still hears of it.
     if store.audit_webhook_url.len > 0 {
       emit_audit_webhook(store.audit_webhook_url, subject, action, path, outcome, detail, "", ts)
@@ -733,7 +735,7 @@ pub fn list_audit(arena: *mem.Arena, store: *const DialStore, limit: i64) []Audi
   )
   defer sq.finalize(&prep.statement)
   try sq.bind_i64(&prep.statement, 1, limit)
-  rows := array.make<AuditRecord>(arena)
+  rows := array.make_borrowing<AuditRecord>(arena)
   for try sq.next(&prep.statement) {
     array.push(&rows, AuditRecord{
       id: sq.integer(&prep.statement, 0),
@@ -935,7 +937,7 @@ pub fn list_tokens(arena: *mem.Arena, store: *const DialStore) []TokenRecord!io.
   try require_unsealed(store)
   q := try sq.prepare(store.db, "SELECT id, subject, policies, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC")
   defer sq.finalize(&q.statement)
-  rows := array.make<TokenRecord>(arena)
+  rows := array.make_borrowing<TokenRecord>(arena)
   for try sq.next(&q.statement) {
     array.push(&rows, TokenRecord{
       id: sq.text(arena, &q.statement, 0),
@@ -1090,7 +1092,7 @@ pub fn kv_list(arena: *mem.Arena, store: *const DialStore, ns_filter: str) []KvR
   q := try sq.prepare(store.db, sql)
   defer sq.finalize(&q.statement)
   if ns_filter.len > 0 { try sq.bind_text(&q.statement, 1, ns_filter) }
-  rows := array.make<KvRecord>(arena)
+  rows := array.make_borrowing<KvRecord>(arena)
   now := now_unix_secs()
   for try sq.next(&q.statement) {
     exp := sq.integer(&q.statement, 4)
@@ -1118,7 +1120,7 @@ pub fn kv_versions(arena: *mem.Arena, store: *const DialStore, ns: str, path: st
   defer sq.finalize(&q.statement)
   try sq.bind_text(&q.statement, 1, ns)
   try sq.bind_text(&q.statement, 2, path)
-  rows := array.make<KvRecord>(arena)
+  rows := array.make_borrowing<KvRecord>(arena)
   for try sq.next(&q.statement) {
     array.push(&rows, KvRecord{
       namespace: sq.text(arena, &q.statement, 0),
@@ -1234,7 +1236,7 @@ pub fn transit_list_keys(arena: *mem.Arena, store: *const DialStore) []TransitKe
   try require_unsealed(store)
   q := try sq.prepare(store.db, "SELECT name, key_type, latest_version, min_decryption_version, created_at, rotated_at FROM transit_keys ORDER BY name")
   defer sq.finalize(&q.statement)
-  rows := array.make<TransitKeyRecord>(arena)
+  rows := array.make_borrowing<TransitKeyRecord>(arena)
   for try sq.next(&q.statement) {
     array.push(&rows, TransitKeyRecord{
       name: sq.text(arena, &q.statement, 0),
@@ -1256,23 +1258,23 @@ pub fn transit_rotate_key(arena: *mem.Arena, store: *const DialStore, name: str)
   nk := try generate_key32()
   nk_b64 := base64.encode(arena, nk[..])
 
-  b := strings.Builder{}
-  strings.append(arena, &b, "{")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{")
   first := true
   it := vobj.first
   for it != nil {
     if json.is_string(it) && it.key.len > 0 {
-      if !first { strings.append(arena, &b, ",") }
+      if !first { strings.push(&b, ",") }
       first = false
-      strings.append(arena, &b, json.write_string(arena, it.key))
-      strings.append(arena, &b, ":")
-      strings.append(arena, &b, json.write_string(arena, it.text))
+      strings.push(&b, json.write_string(arena, it.key))
+      strings.push(&b, ":")
+      strings.push(&b, json.write_string(arena, it.text))
     }
     it = it.next
   }
-  if !first { strings.append(arena, &b, ",") }
-  strings.append(arena, &b, strings.format(arena, "\"{}\":{}", next_ver, json.write_string(arena, nk_b64)))
-  strings.append(arena, &b, "}")
+  if !first { strings.push(&b, ",") }
+  strings.push(&b, strings.format(arena, "\"{}\":{}", next_ver, json.write_string(arena, nk_b64)))
+  strings.push(&b, "}")
 
   kparts: [1][]const u8 = [name]
   enc := try aead_seal_bound(arena, &store.master_key, "transit-key", kparts[..], strings.bytes(&b))
@@ -1488,7 +1490,7 @@ pub fn pki_list_certs(arena: *mem.Arena, store: *const DialStore) []PkiCertRecor
   try require_unsealed(store)
   q := try sq.prepare(store.db, "SELECT serial, ca_name, common_name, sans, fingerprint, not_before, not_after, revoked, created_at FROM pki_certs ORDER BY serial DESC")
   defer sq.finalize(&q.statement)
-  rows := array.make<PkiCertRecord>(arena)
+  rows := array.make_borrowing<PkiCertRecord>(arena)
   for try sq.next(&q.statement) {
     array.push(&rows, PkiCertRecord{
       serial: sq.integer(&q.statement, 0),
@@ -1644,7 +1646,7 @@ pub fn vault_list_items(arena: *mem.Arena, store: *const DialStore, owner: str, 
   defer sq.finalize(&q.statement)
   try sq.bind_text(&q.statement, 1, owner)
   try sq.bind_i64(&q.statement, 2, all_i)
-  rows := array.make<PersonalItemRecord>(arena)
+  rows := array.make_borrowing<PersonalItemRecord>(arena)
   for try sq.next(&q.statement) {
     array.push(&rows, try vault_row(arena, store, &q.statement, reveal))
   }
