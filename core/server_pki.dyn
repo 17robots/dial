@@ -1,0 +1,314 @@
+// `dial server` PKI routes (`/v1/pki/*`): root CA init and export, leaf issuance, Door
+// access certificates, the certificate list and revocation. Routing, auth and the seal gate
+// are in server.dyn.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/net/http"
+use "std/sync"
+
+// --- Internal PKI Handlers ---
+
+// Creating or replacing the root CA needs admin. An existing CA is replaced only when the
+// request says "force": true, since every certificate it issued stops chaining.
+fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  tok := require_auth(arena, req, st, "admin", "pki/init") catch {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  cn: str = "Dial Internal Root CA"
+  days: i64 = 3650
+  force := false
+  if trim_ascii(req.body).len > 0 {
+    parsed := json.parse(arena, req.body) catch {
+      try send_json(res, 400, json_err(arena, "invalid JSON"))
+      return
+    }
+    c := json.get<str>(parsed, "common_name") catch ""
+    if c.len > 0 { cn = c }
+    days = json_opt_i64(parsed, "ttl_days", 3650) catch -1
+    if days < 1 || days > PkiMaxCaDays {
+      try send_json(res, 400, json_err(arena, strings.format(arena, "'ttl_days' must be an integer from 1 to {}", PkiMaxCaDays)))
+      return
+    }
+    force = json_opt_bool(parsed, "force") catch {
+      try send_json(res, 400, json_err(arena, "'force' must be true or false"))
+      return
+    }
+  }
+  sync.lock(&st.lock)
+  exists := pki_ca_exists(st.store, "default") catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to read PKI state")))
+    return
+  }
+  if exists && !force {
+    sync.unlock(&st.lock)
+    try send_json(res, 409, json_err(arena, "a root CA already exists; send \"force\": true to replace it (certificates it issued will no longer chain)"))
+    return
+  }
+  ca := pki_generate_ca(arena, "default", cn, days) catch {
+    sync.unlock(&st.lock)
+    try send_json(res, 500, json_err(arena, "failed to generate CA"))
+    return
+  }
+  pki_save_ca(arena, st.store, &ca) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to save CA")))
+    return
+  }
+  act: str = "pki_init"
+  if exists { act = "pki_init_replace" }
+  record_audit(st.store, tok.subject, act, "default", "ok", ca.fingerprint) catch {}
+  sync.unlock(&st.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"name\":\"default\",\"common_name\":{},\"fingerprint\":{},\"cert_pem\":{}}}", json.write_string(arena, ca.common_name), json.write_string(arena, ca.fingerprint), json.write_string(arena, ca.cert_pem)))
+}
+
+fn h_pki_ca(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sync.lock(&st.lock)
+  ca := pki_load_ca(arena, st.store, "default") catch {
+    sync.unlock(&st.lock)
+    try send_json(res, 404, json_err(arena, "PKI CA not initialized"))
+    return
+  }
+  sync.unlock(&st.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"common_name\":{},\"fingerprint\":{},\"pub_key_b64\":{},\"cert_pem\":{}}}", json.write_string(arena, ca.common_name), json.write_string(arena, ca.fingerprint), json.write_string(arena, ca.pub_key_b64), json.write_string(arena, ca.cert_pem)))
+}
+
+fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  tok := require_auth(arena, req, st, "pki", "pki/issue") catch {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  cn := json.get<str>(parsed, "common_name") catch ""
+  ttl := json_opt_i64(parsed, "ttl_secs", 86400) catch -1
+  if ttl < 1 || ttl > MaxTtlSecs {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "'ttl_secs' must be an integer from 1 to {}", MaxTtlSecs)))
+    return
+  }
+  if cn.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing common_name"))
+    return
+  }
+  sans := array.make_in<str>(arena)
+  sa := json.object_get(parsed, "sans")
+  if json.is_array(sa) {
+    si := sa.first
+    for si != nil {
+      if json.is_string(si) && si.text.len > 0 { array.push(&sans, si.text) }
+      si = si.next
+    }
+  }
+  sync.lock(&st.lock)
+  ca := pki_load_ca(arena, st.store, "default") catch {
+    sync.unlock(&st.lock)
+    try send_json(res, 404, json_err(arena, "PKI CA not initialized (call POST /v1/pki/init first)"))
+    return
+  }
+  ca_seed := pki_decrypt_ca_seed(arena, st.store, &ca) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "CA key could not be decrypted")))
+    return
+  }
+  serial := pki_next_serial(st.store, "default") catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to allocate a serial number")))
+    return
+  }
+  issued := pki_issue_cert(arena, ca.common_name, ca.cert_pem, &ca_seed, serial, cn, sans.items, ttl) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "cert issue failed")))
+    return
+  }
+  sb := strings.Builder{ arena: arena }
+  for i in 0..issued.sans.len {
+    if i > 0 { strings.push(&sb, ",") }
+    strings.push(&sb, issued.sans[i])
+  }
+  rec := PkiCertRecord{
+    serial: issued.serial,
+    ca_name: "default",
+    common_name: issued.common_name,
+    sans: strings.bytes(&sb),
+    fingerprint: issued.fingerprint,
+    not_before: issued.not_before,
+    not_after: issued.not_after,
+    revoked: false,
+    created_at: now_unix_secs(),
+  }
+  pki_record_cert(st.store, &rec) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to record issued certificate")))
+    return
+  }
+  record_audit(st.store, tok.subject, "pki_issue", cn, "ok", strings.format(arena, "serial={}", issued.serial)) catch {}
+  sync.unlock(&st.lock)
+  try send_json(
+    res,
+    200,
+    strings.format(
+    arena,
+    "{{\"serial\":{},\"common_name\":{},\"fingerprint\":{},\"not_after\":{},\"cert_pem\":{},\"key_pem\":{},\"ca_pem\":{}}}",
+    issued.serial,
+    json.write_string(arena, issued.common_name),
+    json.write_string(arena, issued.fingerprint),
+    issued.not_after,
+    json.write_string(arena, issued.cert_pem),
+    json.write_string(arena, issued.key_pem),
+    json.write_string(arena, issued.ca_pem),
+  ),
+  )
+}
+
+pub struct AccessCertIdentity {
+  subject: str,
+  principal: str,
+}
+
+// Who a Door access certificate may name. The subject defaults to the caller's token
+// subject and the principal to the subject. A caller without admin may only name itself:
+// any other subject or principal is PermissionDenied (as is a token with no subject).
+// Admin may issue for anyone.
+pub fn access_cert_identity(tok_subject: str, is_admin: bool, body_subject: str, body_principal: str) AccessCertIdentity!io.IoErr {
+  subj := body_subject
+  if subj.len == 0 { subj = tok_subject }
+  princ := body_principal
+  if princ.len == 0 { princ = subj }
+  if !is_admin {
+    if tok_subject.len == 0 { fail .PermissionDenied }
+    if !bytes.equal(subj, tok_subject) || !bytes.equal(princ, tok_subject) { fail .PermissionDenied }
+  }
+  if subj.len == 0 { fail .InvalidInput }
+  return AccessCertIdentity{ subject: subj, principal: princ }
+}
+
+fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  tok := require_auth(arena, req, st, "pki", "pki/access-cert") catch {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  body_subj := json.get<str>(parsed, "subject") catch ""
+  body_princ := json.get<str>(parsed, "principal") catch ""
+  is_admin := policy_allows(tok.policies, "admin", "pki/access-cert")
+  ident := access_cert_identity(tok.subject, is_admin, body_subj, body_princ) catch err {
+    case err {
+      .PermissionDenied => { try send_json(res, 403, json_err(arena, "a non-admin token may only issue an access certificate for its own subject and principal")) }
+      _ => { try send_json(res, 400, json_err(arena, "missing subject")) }
+    }
+    return
+  }
+  subj := ident.subject
+  princ := ident.principal
+  ttl := json_opt_i64(parsed, "ttl_secs", 3600) catch -1
+  if ttl < 1 || ttl > MaxTtlSecs {
+    try send_json(res, 400, json_err(arena, strings.format(arena, "'ttl_secs' must be an integer from 1 to {}", MaxTtlSecs)))
+    return
+  }
+  targets := array.make_in<str>(arena)
+  ta := json.object_get(parsed, "targets")
+  if json.is_array(ta) {
+    ti := ta.first
+    for ti != nil {
+      if json.is_string(ti) && ti.text.len > 0 { array.push(&targets, ti.text) }
+      ti = ti.next
+    }
+  }
+  sync.lock(&st.lock)
+  ca := pki_load_ca(arena, st.store, "default") catch {
+    sync.unlock(&st.lock)
+    try send_json(res, 404, json_err(arena, "PKI CA not initialized"))
+    return
+  }
+  ca_seed := pki_decrypt_ca_seed(arena, st.store, &ca) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "CA key could not be decrypted")))
+    return
+  }
+  cert_json := pki_issue_access_cert(arena, &ca_seed, subj, princ, targets.items, ttl) catch {
+    sync.unlock(&st.lock)
+    try send_json(res, 500, json_err(arena, "access certificate signing failed"))
+    return
+  }
+  record_audit(st.store, tok.subject, "pki_access_cert", subj, "ok", strings.format(arena, "ttl={}s", ttl)) catch {}
+  sync.unlock(&st.lock)
+  try send_json(res, 200, cert_json)
+}
+
+fn h_pki_certs(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  _ = require_auth(arena, req, st, "pki", "pki/certs") catch {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sync.lock(&st.lock)
+  certs := pki_list_certs(arena, st.store) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to list certificates")))
+    return
+  }
+  sync.unlock(&st.lock)
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"certs\":[")
+  for i in 0..certs.len {
+    if i > 0 { strings.push(&b, ",") }
+    c := &certs[i]
+    rs: str = "false"
+    if c.revoked { rs = "true" }
+    strings.push(&b, strings.format(arena, "{{\"serial\":{},\"common_name\":{},\"sans\":{},\"fingerprint\":{},\"not_after\":{},\"revoked\":{}}}", c.serial, json.write_string(arena, c.common_name), json.write_string(arena, c.sans), json.write_string(arena, c.fingerprint), c.not_after, rs))
+  }
+  strings.push(&b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+fn h_pki_revoke(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  tok := require_auth(arena, req, st, "pki", "pki/revoke") catch {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  ser := json.get<i64>(parsed, "serial") catch 0
+  sync.lock(&st.lock)
+  pki_revoke_cert(st.store, ser) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to revoke certificate")))
+    return
+  }
+  record_audit(st.store, tok.subject, "pki_revoke", strings.format(arena, "#{}", ser), "ok", "revoked") catch {}
+  sync.unlock(&st.lock)
+  try send_json(res, 200, "{\"ok\":true}")
+}
