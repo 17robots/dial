@@ -102,17 +102,13 @@ fn env_or(arena: *mem.Arena, key: str, fallback: str) str {
 fn resolve_server(arena: *mem.Arena, args: [][]const u8) str {
   s := find_flag(args, "--server", "")
   if s.len > 0 { return s }
-  s = env_or(arena, "DIAL_ADDR", "")
-  if s.len > 0 { return s }
-  return env_or(arena, "VAULT_ADDR", "http://127.0.0.1:8200")
+  return env_or(arena, "DIAL_ADDR", "http://127.0.0.1:8200")
 }
 
 fn resolve_token(arena: *mem.Arena, args: [][]const u8) str {
   t := find_flag(args, "--token", "")
   if t.len > 0 { return t }
-  t = env_or(arena, "DIAL_TOKEN", "")
-  if t.len > 0 { return t }
-  return env_or(arena, "VAULT_TOKEN", "")
+  return env_or(arena, "DIAL_TOKEN", "")
 }
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
@@ -259,7 +255,6 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
   if root_override.len == 0 && dev_mode { root_override = "dial-dev-root" }
   ui_on := has_flag(args, "--ui") || dev_mode
   webhook := find_flag(args, "--audit-webhook", env_or(arena, "DIAL_AUDIT_WEBHOOK", ""))
-  unseal_file := find_flag(args, "--unseal-key-file", "")
   auto_keyfile := find_flag(args, "--auto-unseal-keyfile", env_or(arena, "DIAL_AUTO_UNSEAL_KEYFILE", ""))
   auto_tpm := has_flag(args, "--auto-unseal-tpm") || bytes.equal(env_or(arena, "DIAL_AUTO_UNSEAL_TPM", ""), "1")
   tpm_handle := find_flag(args, "--tpm-handle", env_or(arena, "DIAL_TPM_HANDLE", "0x81000001"))
@@ -313,7 +308,7 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     // Off a terminal (a service log) the key is shown only when no file holds it.
     if tty || !saved { console.println("  Unseal Key : {}", ir.shares[0]) }
     if ui_on { console.println("  Web Console: http://{}:{}/ui", bind_addr, port) }
-  } else if dev_mode && store.initialized && store.sealed && unseal_file.len == 0 {
+  } else if dev_mode && store.initialized && store.sealed {
     kp := core.dev_unseal_path(arena, state_path)
     empty_raw: []u8
     raw := fs.read_all(arena, kp, 4096) catch empty_raw
@@ -330,22 +325,6 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
         console.eprintln("warning: '{}' does not unseal this vault; unseal it with `dial unseal`", kp)
       }
     }
-  } else if unseal_file.len > 0 && store.initialized && store.sealed {
-    raw := fs.read_all(arena, unseal_file, 4096) catch {
-      console.eprintln("error: cannot read --unseal-key-file '{}'", unseal_file)
-      return 1
-    }
-    shares: [1]str = [core.trim_ascii(raw)]
-    ok := core.unseal_vault_with_shares(arena, &store, shares[..]) catch false
-    if !ok {
-      if store.unseal_refusal.len > 0 {
-        console.eprintln("error: {}", store.unseal_refusal)
-        return 1
-      }
-      console.eprintln("error: auto-unseal key file did not match vault master key")
-      return 1
-    }
-    console.println("dial: auto-unsealed from '{}'", unseal_file)
   }
 
   cfg := core.DialServerConfig{
@@ -446,7 +425,7 @@ fn cmd_kv(arena: *mem.Arena, args: [][]const u8) i32 {
   sub := args[0]
   srv := resolve_server(arena, args)
   tok := resolve_token(arena, args)
-  if bytes.equal(sub, "set") || bytes.equal(sub, "put") {
+  if bytes.equal(sub, "set") {
     // The value may come from --value-env VAR or --value-file F|- so it stays out of `ps`.
     sv := secret_arg(arena, args, 2, "value")
     if sv.error.len > 0 { return 2 }
@@ -492,7 +471,7 @@ fn cmd_kv(arena: *mem.Arena, args: [][]const u8) i32 {
     console.println("{}", json.get<str>(parsed, "value") catch "")
     return 0
   }
-  if bytes.equal(sub, "list") || bytes.equal(sub, "ls") {
+  if bytes.equal(sub, "list") {
     ns := find_flag(args, "--ns", "")
     q: str = "/v1/kv/list"
     if ns.len > 0 { q = strings.format(arena, "/v1/kv/list?ns={}", enc(arena, ns)) }
@@ -504,7 +483,7 @@ fn cmd_kv(arena: *mem.Arena, args: [][]const u8) i32 {
     if !resp.ok { return 1 }
     return 0
   }
-  if bytes.equal(sub, "rm") || bytes.equal(sub, "delete") {
+  if bytes.equal(sub, "rm") {
     if args.len < 2 { return 2 }
     sp := split_ns_path(args[1])
     body := strings.format(arena, "{{\"namespace\":{},\"path\":{}}}", json.write_string(arena, sp.ns), json.write_string(arena, sp.path))
@@ -513,6 +492,7 @@ fn cmd_kv(arena: *mem.Arena, args: [][]const u8) i32 {
     if !resp.ok { return 1 }
     return 0
   }
+  console.eprintln("error: unknown kv command '{}'; usage: dial kv set|get|list|rm ...", sub)
   return 2
 }
 
@@ -542,15 +522,35 @@ fn expand_home_path(arena: *mem.Arena, p: str) str {
   return p
 }
 
+// The hex `.dcf` key for `dial encrypt|decrypt|run --file`: --key, else --key-file, else
+// DIAL_KEY, else DIAL_KEY_FILE. `hex` is empty when none is given; `error` is set when the
+// key file cannot be read.
+struct DcfKey {
+  hex: str,
+  error: str,
+}
+
+fn resolve_dcf_key(arena: *mem.Arena, args: [][]const u8) DcfKey {
+  key_hex := find_flag(args, "--key", "")
+  if key_hex.len > 0 { return DcfKey{ hex: key_hex, error: "" } }
+  key_file := find_flag(args, "--key-file", "")
+  if key_file.len == 0 {
+    key_hex = env_or(arena, "DIAL_KEY", "")
+    if key_hex.len > 0 { return DcfKey{ hex: key_hex, error: "" } }
+    key_file = env_or(arena, "DIAL_KEY_FILE", "")
+  }
+  if key_file.len == 0 { return DcfKey{ hex: "", error: "" } }
+  raw := fs.read_all(arena, expand_home_path(arena, key_file), 1024) catch {
+    return DcfKey{ hex: "", error: strings.format(arena, "cannot read key file '{}'", key_file) }
+  }
+  return DcfKey{ hex: core.trim_ascii(raw), error: "" }
+}
+
 fn cmd_run(arena: *mem.Arena, args: [][]const u8) i32 {
   srv := resolve_server(arena, args)
   tok := resolve_token(arena, args)
   ns := find_flag(args, "--ns", "default")
   sops_file := find_flag(args, "--file", "")
-  key_file := find_flag(args, "--key-file", "")
-  key_hex := find_flag(args, "--key", "")
-  if key_file.len == 0 { key_file = env_or(arena, "DIAL_KEY_FILE", "") }
-  if key_hex.len == 0 { key_hex = env_or(arena, "DIAL_KEY", "") }
 
   sep_idx: usize = args.len
   for i in 0..args.len {
@@ -579,13 +579,12 @@ fn cmd_run(arena: *mem.Arena, args: [][]const u8) i32 {
 
   if sops_file.len > 0 {
     // Mode 1: Decrypt SOPS-encrypted `.dcf` file in memory & inject every key into the child process!
-    if key_hex.len == 0 && key_file.len > 0 {
-      raw_k := fs.read_all(arena, expand_home_path(arena, key_file), 1024) catch {
-        console.eprintln("error: cannot read key file '{}'", key_file)
-        return 1
-      }
-      key_hex = core.trim_ascii(raw_k)
+    dk := resolve_dcf_key(arena, args)
+    if dk.error.len > 0 {
+      console.eprintln("error: {}", dk.error)
+      return 1
     }
+    key_hex := dk.hex
     raw_dcf := fs.read_all(arena, expand_home_path(arena, sops_file), 4 * mem.MiB) catch {
       console.eprintln("error: cannot read secrets file '{}'", sops_file)
       return 1
@@ -593,7 +592,7 @@ fn cmd_run(arena: *mem.Arena, args: [][]const u8) i32 {
     plain_dcf: []const u8 = raw_dcf
     if bytes.contains(raw_dcf, "ENC[dial-v1:") {
       kb := core.hex_decode(arena, key_hex) catch {
-        console.eprintln("error: invalid or missing hex key (pass --key-file or set DIAL_KEY_FILE)")
+        console.eprintln("error: invalid or missing hex key (pass --key or --key-file, or set DIAL_KEY or DIAL_KEY_FILE)")
         return 1
       }
       if kb.len != 32 {
@@ -682,20 +681,14 @@ fn cmd_sops(arena: *mem.Arena, args: [][]const u8, is_encrypt: bool) i32 {
     return 2
   }
   path := args[0]
-  key_hex := find_flag(args, "--key", "")
-  key_file := find_flag(args, "--key-file", "")
-  if key_hex.len == 0 && key_file.len > 0 {
-    raw_k := fs.read_all(arena, key_file, 1024) catch {
-      console.eprintln("error: cannot read key file '{}'", key_file)
-      return 1
-    }
-    key_hex = core.trim_ascii(raw_k)
+  dk := resolve_dcf_key(arena, args)
+  if dk.error.len > 0 {
+    console.eprintln("error: {}", dk.error)
+    return 1
   }
-  if key_hex.len == 0 {
-    key_hex = env_or(arena, "DIAL_SOPS_KEY", "")
-  }
+  key_hex := dk.hex
   if key_hex.len != 64 {
-    console.eprintln("error: provide a 64-hex-char 32-byte key via --key, --key-file, or DIAL_SOPS_KEY")
+    console.eprintln("error: provide a 64-hex-char 32-byte key via --key, --key-file, DIAL_KEY or DIAL_KEY_FILE")
     return 2
   }
   kbytes := core.hex_decode(arena, key_hex) catch {
@@ -721,7 +714,7 @@ fn cmd_sops(arena: *mem.Arena, args: [][]const u8, is_encrypt: bool) i32 {
       return 1
     }
   }
-  if has_flag(args, "-i") || has_flag(args, "--in-place") {
+  if has_flag(args, "-i") {
     fs.write_all(path, out) catch {
       console.eprintln("error: failed to write '{}'", path)
       return 1

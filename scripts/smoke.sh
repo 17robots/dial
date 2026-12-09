@@ -151,7 +151,13 @@ printf 'db_pass = "my-prod-pass"\n' > "$TMP_DIR/sec.dcf"
 grep -q 'ENC\[dial-v1:' "$TMP_DIR/sec.dcf"
 "$DIAL_BIN" decrypt "$TMP_DIR/sec.dcf" --key "$KEY_HEX" -i >/dev/null
 grep -q 'my-prod-pass' "$TMP_DIR/sec.dcf"
-pass "SOPS-style Git-safe DCF encrypt/decrypt"
+# encrypt, decrypt and run --file take the key from DIAL_KEY or DIAL_KEY_FILE alike.
+printf '%s\n' "$KEY_HEX" > "$TMP_DIR/dcf.key"
+DIAL_KEY_FILE="$TMP_DIR/dcf.key" "$DIAL_BIN" encrypt "$TMP_DIR/sec.dcf" -i >/dev/null
+grep -q 'ENC\[dial-v1:' "$TMP_DIR/sec.dcf"
+DIAL_KEY="$KEY_HEX" "$DIAL_BIN" run --file "$TMP_DIR/sec.dcf" -- env | grep '^DB_PASS=my-prod-pass$' >/dev/null
+DIAL_KEY="$KEY_HEX" "$DIAL_BIN" decrypt "$TMP_DIR/sec.dcf" | grep -q 'my-prod-pass'
+pass "SOPS-style Git-safe DCF encrypt/decrypt; --key, DIAL_KEY and DIAL_KEY_FILE"
 
 # --- policies --------------------------------------------------------------
 
