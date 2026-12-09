@@ -14,6 +14,7 @@ use "std/fs"
 use "std/process"
 use "std/terminal"
 use core "../core"
+use kit "../deps/kit"
 
 // One query-string or path component, percent-encoded.
 fn enc(arena: *mem.Arena, s: []const u8) str {
@@ -83,7 +84,7 @@ fn self_update_downgrade_ok(args: [][]const u8) bool {
   }
   if want.len > 0 && (want[0] == 'v' || want[0] == 'V') { want = want[1..] }
   if want.len == 0 || bytes.equal(want, "latest") { return true }
-  if core.self_update_compare(want, VaultFormatFloor) >= 0 { return true }
+  if kit.self_update_compare(want, VaultFormatFloor) >= 0 { return true }
   console.eprintln("warning: dial {} cannot unseal a vault that dial {} or later has unsealed (the seal canary and audit chain were upgraded).", want, VaultFormatFloor)
   console.eprintln("  Roll back only with a database backup taken before the upgrade.")
   if force { return true }
@@ -132,7 +133,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   if bytes.equal(cmd, "self-update") {
     if !self_update_downgrade_ok(rest) { return 1 }
-    return core.run_self_update(arena, "17robots/dial", "dial", core.dial_version(), rest, "Restart running dial servers to pick up the new binary.")
+    return kit.run_self_update(arena, "17robots/dial", "dial", core.dial_version(), rest, "Restart running dial servers to pick up the new binary.")
   }
   // `dial CMD --help` must not start a server, open a store or touch the network.
   if wants_help(rest) {
