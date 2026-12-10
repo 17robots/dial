@@ -1,6 +1,5 @@
-# Desk build & local state artifacts
+# Build output and local state
 build/
-.desk/
 *.db
 *.db-wal
 *.db-shm

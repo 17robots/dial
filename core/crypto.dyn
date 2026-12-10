@@ -1,17 +1,14 @@
 // Pure-Dyn cryptographic primitives for dial:
-//   - ChaCha20-Poly1305 AEAD envelope encryption (`dial-v1:<nonce>:<tag>:<ct>`)
+//   - ChaCha20-Poly1305 AEAD envelopes (`dial-v2:` with a length-prefixed binding; `dial-v1:` still opens)
 //   - SHA-256 hex, constant-time equality, HMAC-SHA256 revocable tokens
-//   - OWASP Argon2id password/passphrase key derivation
-//   - CSPRNG password & passphrase generator
+//   - CSPRNG password generator
 //   - Pure-Dyn RFC 3174 SHA-1 + HMAC-SHA1 + RFC 6238 TOTP (2FA authenticator compatible!)
 
 use "core/bytes"
 use aead "core/crypto/chacha20poly1305"
 use "core/crypto/hmac"
-use "core/crypto/password"
 use "core/crypto/sha256"
 use "core/io"
-use "core/parse"
 use "heap/encoding/base64"
 use "heap/mem"
 use "heap/strings"
@@ -177,16 +174,6 @@ fn aead_open_prefixed(arena: *mem.Arena, key: *const [32]u8, aad: []const u8, re
   plain := mem.push_bytes(arena, cipher.len)
   aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch { fail .PermissionDenied }
   return plain
-}
-
-// Derives a 32-byte key from a passphrase + salt using OWASP Argon2id.
-pub fn derive_key_argon2id(arena: *mem.Arena, passphrase: str, salt: []const u8) [32]u8!io.IoErr {
-  params := password.Argon2Recommended
-  words := password.argon2id_workspace_words(params)
-  ws := mem.push_array<u64>(arena, words)
-  out: [32]u8
-  password.argon2id(out[..], passphrase, salt, params, ws) catch { fail .InvalidInput }
-  return out
 }
 
 // Generates a CSPRNG high-entropy password of `length` characters (default 24, min 8, max 128).

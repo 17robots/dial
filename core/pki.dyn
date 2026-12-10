@@ -3,7 +3,6 @@
 //
 // Every generated Root CA and leaf certificate is valid RFC 8410 DER/PEM verified by `core/crypto/x509`.
 
-use "core/bytes"
 use "core/crypto/ed25519"
 use "core/crypto/sha256"
 use "core/crypto/x509"

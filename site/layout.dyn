@@ -17,7 +17,7 @@ const ThemeScript: []const u8 = "<script>try{var t=localStorage.getItem(\"dcf-th
 
 const HeroSopsSample: []const u8 = "// Encrypted in-place by `dial encrypt secrets.dcf -i` — safe to commit to Git!\n// Keys stay readable for clean diffs; values are ChaCha20-Poly1305 authenticated.\n\ndb {\n  host = \"10.20.0.21\"\n  user = \"trackr\"\n  password = \"ENC[dial-v1:9f3a1c8e...:7b2e04a1...:4c12f8a0...]\"\n}\n\nstripe {\n  webhook_secret = \"ENC[dial-v1:4c12f8a0...:e91a5d33...:9f3a1c8e...]\"\n}\n"
 
-const HeroDeskSample: []const u8 = "// 100% Vault-compatible Transit KMS + Internal Ed25519 PKI CA\n// Point Desk's KMS and Door's Zero-Trust Gateway straight at Dial:\n\nDESK_KMS_VAULT_ADDR = \"http://10.20.0.10:8200\"\nDESK_KMS_VAULT_KEY  = \"desk-root\"\n\n// Door automatically trusts Dial's Ed25519 Root CA for short-lived access certs:\n// $ door server --dial-addr http://10.20.0.10:8200 --config door.dcf\n"
+const HeroDeskSample: []const u8 = "// 100% Vault-compatible Transit KMS + Internal Ed25519 PKI CA\n// Point Desk's KMS and Door's Zero-Trust Gateway straight at Dial:\n\nDESK_KMS_KEY = \"vault+http://10.20.0.10:8200/v1/transit/keys/desk-root\"\n\n// Door automatically trusts Dial's Ed25519 Root CA for short-lived access certs:\n// $ door server --dial-addr http://10.20.0.10:8200 --config door.dcf\n"
 
 fn section_tab(o: *Out, prefix: []const u8, target: []const u8, label: []const u8, active: bool) {
   raw(o, "<a href=\"")
@@ -223,7 +223,7 @@ fn home(o: *Out, site: *const Site) {
   text(o, site.version)
   raw(o, "</code><button type=\"button\" class=\"install-copy\" data-copy-target=\"dial-install-cmd\" aria-label=\"Copy install command\">Copy</button></div>\n<p class=\"install-meta\">311 KB single native binary &#183; Embedded Web Console (/ui) &#183; Zero external dependencies</p>\n</div>\n</div>\n")
 
-  raw(o, "<div class=\"hero-code\">\n<div class=\"hero-window\">\n<div class=\"hero-chrome\"><span class=\"dots\" aria-hidden=\"true\"><i></i><i></i><i></i></span><div class=\"hero-tabs\" role=\"tablist\" aria-label=\"Dial examples\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"hero-tab active\" data-tab=\"sops\">secrets.dcf</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"kms\">kms + pki</button></div><span class=\"chrome-tag\">AES-256-GCM</span></div>\n")
+  raw(o, "<div class=\"hero-code\">\n<div class=\"hero-window\">\n<div class=\"hero-chrome\"><span class=\"dots\" aria-hidden=\"true\"><i></i><i></i><i></i></span><div class=\"hero-tabs\" role=\"tablist\" aria-label=\"Dial examples\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"hero-tab active\" data-tab=\"sops\">secrets.dcf</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"kms\">kms + pki</button></div><span class=\"chrome-tag\">ChaCha20-Poly1305</span></div>\n")
   raw(o, "<div class=\"hero-pane\" data-pane=\"sops\"><div class=\"code\" data-lang=\"dcf\"><pre><code>")
   highlight_dcf(o, bytes.trim_right(HeroSopsSample))
   raw(o, "</code></pre></div></div>\n")
@@ -245,7 +245,7 @@ fn home(o: *Out, site: *const Site) {
   raw(o, "<div class=\"why-card\"><span class=\"why-num\">03</span><h3>Self-Hosted Password &amp; 2FA Vault</h3><p>Manage personal logins, CSPRNG passwords, and live 30-second RFC 6238 2FA TOTP codes right from Dial's built-in Web Console at <code>/ui</code>.</p></div>\n")
   raw(o, "</div>\n</div>\n</section>\n")
 
-  raw(o, "<section class=\"band band-build\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Everything Encrypted, Everything Audited</h2>\n<p class=\"band-sub\">AES-256-GCM storage barrier, HKDF key derivation, and a SHA-256 hash-chained tamper-evident audit log.</p>\n<div class=\"domain-grid\">\n")
+  raw(o, "<section class=\"band band-build\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Everything Encrypted, Everything Audited</h2>\n<p class=\"band-sub\">ChaCha20-Poly1305 storage barrier, a Shamir-split master key, and an HMAC-SHA256 keyed tamper-evident audit chain.</p>\n<div class=\"domain-grid\">\n")
   feature_card(o, "docs/secrets-and-sops.html", "KV v2, dial run & SOPS", "Versioned secrets with TTLs, zero-disk-file env injection (`dial run`), and Git-friendly in-place `.dcf` encryption.", "Secrets & SOPS")
   feature_card(o, "docs/kms-and-pki.html", "Transit KMS & Internal PKI", "Vault-compatible encrypt/decrypt/rotate/rewrap API plus Ed25519 X.509 v3 root & leaf certs and Door access certs.", "KMS & PKI")
   feature_card(o, "docs/personal-vault.html", "Personal Passwords & 2FA", "Built-in Vaultwarden-style Web UI & CLI for personal logins, password generator, and live RFC 6238 TOTP codes.", "Personal Vault")

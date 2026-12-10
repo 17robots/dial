@@ -5,7 +5,7 @@
 //   - Internal Ed25519 X.509 v3 PKI CA + leaf certificate validation via core/crypto/x509.validate
 //   - Versioned KV v2, Vault-compatible Transit KMS encrypt/decrypt/rotate/rewrap/sign/verify
 //   - SOPS-style in-place `.dcf` encryption/decryption
-//   - Personal Password + TOTP Vault & Tamper-Evident SHA-256 Audit Chain
+//   - Personal Password + TOTP Vault & Tamper-Evident Keyed Audit Chain
 
 use "core/bytes"
 use "std/fs"
@@ -171,7 +171,7 @@ fn test_vault_seal_unseal_kv_transit_personal_and_audit() {
   dcf_dec := sops_decrypt_dcf(arena, &store.master_key, dcf_enc) catch ""
   testing.expect(bytes.equal(dcf_dec, dcf_src), "SOPS decrypt restores exact original DCF")
 
-  // 6. Tamper-evident SHA-256 audit chain + tamper detection
+  // 6. Tamper-evident keyed audit chain + tamper detection
   record_audit(&store, "alice", "kv_read", "prod/api/db_url", "ok", "v2") catch {}
   vr_ok := verify_audit_chain(arena, &store)
   testing.expect(vr_ok.ok && vr_ok.checked >= 3, vr_ok.error)

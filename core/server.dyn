@@ -5,7 +5,7 @@
 //   - Versioned KV v2 Secrets API (`/v1/kv`, `/v1/kv/get`, `/v1/kv/list`, `/v1/kv/versions`, `/v1/kv/delete`)
 //   - Internal Ed25519 X.509 v3 PKI CA & `door` Access-Cert Issuer (`/v1/pki/*`, handlers in server_pki.dyn)
 //   - Personal Password + Live RFC 6238 TOTP Vault API (`/v1/vault/items*`)
-//   - Path-Scoped RBAC Tokens & SHA-256 Tamper-Evident Audit Chain (`/v1/auth/token/*`, `/v1/audit*`)
+//   - Path-Scoped RBAC Tokens & Keyed (HMAC-SHA256) Tamper-Evident Audit Chain (`/v1/auth/token/*`, `/v1/audit*`)
 //   - Embedded Zero-Dependency Web Console (`/ui`) with strict CSP headers
 
 use "core/bytes"

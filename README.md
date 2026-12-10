@@ -2,7 +2,7 @@
 
 **Pure-Dyn Secrets Manager, Vault-Compatible Transit KMS, Internal PKI CA, SOPS-style Git Encryption, and Personal Password + 2FA TOTP Vault.**
 
-`dial` is the secrets & cryptography pillar of the `17robots` stack (`dcf` · `draw` · `dam` · `desk` · `dial` · `door`). It ships as a single `<1 MB` native binary with zero external runtime or `curl` dependencies.
+`dial` is the secrets & cryptography pillar of the `17robots` stack (`dcf` · `draw` · `dam` · `desk` · `dial` · `door`). It ships as a single native binary that needs only the system `libsqlite3` (no `curl` or other runtime).
 
 ## Features
 

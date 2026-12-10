@@ -40,7 +40,7 @@ pub struct AuditVerifyResult {
   note: str,
 }
 
-// --- Tamper-Evident SHA-256 Hash-Chained Audit Log + Async SIEM Webhook ---
+// --- Tamper-Evident Keyed Hash-Chained Audit Log + Async SIEM Webhook ---
 
 struct WebhookTask {
   arena: *mem.Arena,

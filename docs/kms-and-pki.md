@@ -34,12 +34,11 @@ For scoping a token to one key with `transit:<key>`, see [Tokens & Policies](cli
 
 ### Wiring Desk's Cluster KMS to Dial
 
-Point `desk server` directly at Dial with zero configuration changes:
+Desk (and dam, with `DAM_KMS_KEY`) speaks the Vault Transit API, so it points at Dial like any Vault server. `vault+http://` is for a Dial server without TLS; `vault://` means HTTPS except on loopback:
 
 ```bash
-export DESK_KMS_VAULT_ADDR=http://10.20.0.10:8200
-export DESK_KMS_VAULT_TOKEN=<dial-token>
-export DESK_KMS_VAULT_KEY=desk-root
+export DESK_KMS_KEY=vault+http://10.20.0.10:8200/v1/transit/keys/desk-root
+export VAULT_TOKEN=<dial-token>   # e.g. a token with the transit:desk-root policy
 desk server --port 7443 --ui
 ```
 

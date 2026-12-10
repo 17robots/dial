@@ -1,4 +1,4 @@
-# Pin the Dyn and DCF toolchain for desk.
+# Pin the Dyn and DCF toolchain for dial.
 # Verified preview 72 SDK assets; keep checksums and version together.
 [tools."github:17robots/dyn"]
 version = "0.1.0-preview.72"

@@ -48,6 +48,7 @@ dial audit    [--verify [--state PATH]]
   ```
 
   Other secrets already have a non-argv path: `--token` falls back to `DIAL_TOKEN`, `dial server --root-token` to `DIAL_ROOT_TOKEN`, and `dial encrypt|decrypt|run --key` to `--key-file`, `DIAL_KEY` or `DIAL_KEY_FILE`.
+- `--ttl` and `--port` take whole numbers (seconds, a port up to 65535). Anything else, such as `--ttl 1h`, is an error (exit 2) and nothing is sent or started.
 - `dial init` without `--threshold` asks for a threshold of `min(3, shares)`. The server answers `400` for a shares or threshold value out of range (`1 <= threshold <= shares <= 255`) and `409` only when the vault is already initialized.
 - `dial pki init` refuses to replace an existing root CA unless `--force` is given. Certificates the old CA issued stop chaining.
 - `dial run`, `dial kv` and `dial vault` URL-encode namespaces, paths and ids in query strings.
@@ -86,7 +87,7 @@ So `read:prod` and `read:prod/` both work with `dial run --ns prod`, and `transi
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
 | `GET` | `/ui` | Embedded Web Console (KV, Personal Vault + 2FA, Transit KMS, PKI, Audit) |
-| `GET` | `/v1/sys/health` | Health & seal status (200 unsealed, 503 sealed) |
+| `GET` | `/v1/sys/health` | Health & seal status (always `200`; `initialized`, `sealed` and `unseal_progress` are in the body) |
 | `POST` | `/v1/sys/init`, `/v1/sys/unseal`, `/v1/sys/seal` | Shamir GF(256) initialization & barrier seal/unseal |
 | `GET` | `/v1/kv/get`, `/v1/kv/list`, `/v1/kv/versions` (`?ns=&path=&version=`) | Versioned KV v2 secrets |
 | `POST` | `/v1/kv`, `/v1/kv/delete` | Write and soft-delete KV secrets |
