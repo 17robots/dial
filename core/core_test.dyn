@@ -251,3 +251,53 @@ fn test_dev_unseal_key_file_is_private() {
   raw := fs.read_all(arena, kp, 4096) catch empty_raw
   testing.expect(bytes.equal(trim_ascii(raw), "dial-share-v1:1:abc"), "dev key round-trips")
 }
+
+fn test_hex_round_trip_and_bad_input() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  raw: [4]u8 = [0x00, 0x7f, 0xa0, 0xff]
+  hx := hex_encode(arena, raw[..])
+  testing.expect(bytes.equal(hx, "007fa0ff"), hx)
+  empty_b: []u8
+  back := hex_decode(arena, "007FA0ff") catch empty_b
+  testing.expect(bytes.equal(back, raw[..]), "hex_decode reads either case")
+  odd_refused := false
+  _ = hex_decode(arena, "abc") catch {
+    odd_refused = true
+    break empty_b
+  }
+  testing.expect(odd_refused, "an odd number of digits is refused")
+  bad_refused := false
+  _ = hex_decode(arena, "0g") catch {
+    bad_refused = true
+    break empty_b
+  }
+  testing.expect(bad_refused, "a non-hex digit is refused")
+}
+
+fn test_deleted_and_expired_kv_secrets_are_not_found() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := fresh_store(arena)
+  defer close_store(&store)
+  empty_kv := KvRecord{}
+
+  // A delete hides every version; writing again starts a new, readable version.
+  _ = kv_put(arena, &store, "prod", "gone", "v1", 0, "root") catch 0
+  _ = kv_put(arena, &store, "prod", "gone", "v2", 0, "root") catch 0
+  kv_delete(&store, "prod", "gone") catch { testing.expect(false, "kv_delete") }
+  latest := kv_get(arena, &store, "prod", "gone", 0) catch empty_kv
+  first := kv_get(arena, &store, "prod", "gone", 1) catch empty_kv
+  testing.expect(latest.version == 0 && first.version == 0, "a deleted secret has no readable version")
+  v3 := kv_put(arena, &store, "prod", "gone", "v3", 0, "root") catch 0
+  again := kv_get(arena, &store, "prod", "gone", 0) catch empty_kv
+  testing.expect(v3 == 3 && bytes.equal(again.value, "v3"), "a secret written after a delete is readable")
+
+  // A secret past its expiry is not returned.
+  _ = kv_put(arena, &store, "prod", "short", "brief", 60, "root") catch 0
+  live := kv_get(arena, &store, "prod", "short", 0) catch empty_kv
+  testing.expect(bytes.equal(live.value, "brief") && live.expires_at > 0, "a secret with a TTL is readable before it expires")
+  exec_sql(arena, &store, "UPDATE kv_secrets SET expires_at = 1 WHERE namespace = 'prod' AND path = 'short';")
+  expired := kv_get(arena, &store, "prod", "short", 0) catch empty_kv
+  testing.expect(expired.version == 0, "an expired secret is not found")
+}
