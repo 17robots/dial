@@ -1,0 +1,259 @@
+// `dial server` Transit KMS routes (`/v1/transit/*`): key list, create and rotate, and the
+// Vault-wire-compatible encrypt, decrypt, rewrap, sign and verify. Routing, auth and the
+// seal gate are in server.dyn.
+
+use "core/io"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/net/http"
+use "std/sync"
+
+fn transit_err_text(err: io.IoErr, fallback: str) str {
+  case err {
+    .NotFound => { return "transit key or key version not found" }
+    .Unsupported => { return "operation not supported by this key's type (chacha20-poly1305 keys encrypt; ed25519 keys sign)" }
+    .InvalidInput => { return "malformed input (expected base64 data and a vault:v<N>: value)" }
+    _ => { return fallback }
+  }
+}
+
+fn h_transit_list(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  _ = require_auth(arena, req, st, "transit", "transit/") catch {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sync.lock(&st.lock)
+  keys := transit_list_keys(arena, st.store) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "failed to list transit keys")))
+    return
+  }
+  sync.unlock(&st.lock)
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"keys\":[")
+  for i in 0..keys.len {
+    if i > 0 { strings.push(&b, ",") }
+    k := &keys[i]
+    strings.push(&b, strings.format(arena, "{{\"name\":{},\"key_type\":{},\"latest_version\":{},\"rotated_at\":{}}}", json.write_string(arena, k.name), json.write_string(arena, k.key_type), k.latest_version, k.rotated_at))
+  }
+  strings.push(&b, "]}")
+  try send_json(res, 200, strings.bytes(&b))
+}
+
+fn h_transit_create(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  name := transit_name(arena, req) catch {
+    try send_json(res, 400, json_err(arena, BadTransitName))
+    return
+  }
+  tok := require_auth(arena, req, st, "transit", transit_path(arena, name)) catch {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  kt: str = ""
+  parsed := json.parse(arena, req.body) catch nil
+  if parsed != nil {
+    kt = json.get<str>(parsed, "type") catch ""
+  }
+  _ = transit_validate_type(kt) catch {
+    try send_json(res, 400, json_err(arena, "unsupported transit key type (use chacha20-poly1305 or ed25519)"))
+    return
+  }
+  sync.lock(&st.lock)
+  rec := transit_create_key(arena, st.store, name, kt) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    msg: str = "failed to create transit key"
+    if status == 409 { msg = "transit key already exists with a different type" }
+    try send_json(res, status, json_err(arena, store_err_msg(status, msg)))
+    return
+  }
+  record_audit(st.store, tok.subject, "transit_create", name, "ok", rec.key_type) catch {}
+  sync.unlock(&st.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"name\":{},\"key_type\":{},\"latest_version\":{}}}", json.write_string(arena, rec.name), json.write_string(arena, rec.key_type), rec.latest_version))
+}
+
+fn h_transit_rotate(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  name := transit_name(arena, req) catch {
+    try send_json(res, 400, json_err(arena, BadTransitName))
+    return
+  }
+  tok := require_auth(arena, req, st, "transit", transit_path(arena, name)) catch {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  sync.lock(&st.lock)
+  rec := transit_rotate_key(arena, st.store, name) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, "transit key not found")))
+    return
+  }
+  record_audit(st.store, tok.subject, "transit_rotate", name, "ok", strings.format(arena, "v{}", rec.latest_version)) catch {}
+  sync.unlock(&st.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"name\":{},\"latest_version\":{}}}", json.write_string(arena, rec.name), rec.latest_version))
+}
+
+fn h_transit_encrypt(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  name := transit_name(arena, req) catch {
+    try send_json(res, 400, json_err(arena, BadTransitName))
+    return
+  }
+  tok := require_auth(arena, req, st, "transit", transit_path(arena, name)) catch {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  pt_b64 := json.get<str>(parsed, "plaintext") catch ""
+  if pt_b64.len == 0 {
+    try send_json(res, 400, json_err(arena, "missing base64 'plaintext'"))
+    return
+  }
+  sync.lock(&st.lock)
+  if st.store.sealed {
+    sync.unlock(&st.lock)
+    try send_json(res, 503, json_err(arena, "vault is sealed"))
+    return
+  }
+  er := transit_encrypt(arena, st.store, name, pt_b64) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, transit_err_text(err, "transit encrypt failed"))))
+    return
+  }
+  record_audit(st.store, tok.subject, "transit_encrypt", name, "ok", strings.format(arena, "v{}", er.key_version)) catch {}
+  sync.unlock(&st.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"data\":{{\"ciphertext\":{},\"key_version\":{}}}}}", json.write_string(arena, er.ciphertext), er.key_version))
+}
+
+fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  name := transit_name(arena, req) catch {
+    try send_json(res, 400, json_err(arena, BadTransitName))
+    return
+  }
+  tok := require_auth(arena, req, st, "transit", transit_path(arena, name)) catch {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  ct := json.get<str>(parsed, "ciphertext") catch ""
+  sync.lock(&st.lock)
+  if st.store.sealed {
+    sync.unlock(&st.lock)
+    try send_json(res, 503, json_err(arena, "vault is sealed"))
+    return
+  }
+  pt_b64 := transit_decrypt(arena, st.store, name, ct) catch err {
+    status := store_err_status(st.store, err)
+    if status == 403 { status = 400 }
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, transit_err_text(err, "transit decrypt failed"))))
+    return
+  }
+  record_audit(st.store, tok.subject, "transit_decrypt", name, "ok", "ok") catch {}
+  sync.unlock(&st.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"data\":{{\"plaintext\":{}}}}}", json.write_string(arena, pt_b64)))
+}
+
+fn h_transit_rewrap(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  name := transit_name(arena, req) catch {
+    try send_json(res, 400, json_err(arena, BadTransitName))
+    return
+  }
+  tok := require_auth(arena, req, st, "transit", transit_path(arena, name)) catch {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  ct := json.get<str>(parsed, "ciphertext") catch ""
+  sync.lock(&st.lock)
+  er := transit_rewrap(arena, st.store, name, ct) catch err {
+    status := store_err_status(st.store, err)
+    if status == 403 { status = 400 }
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, transit_err_text(err, "transit rewrap failed"))))
+    return
+  }
+  record_audit(st.store, tok.subject, "transit_rewrap", name, "ok", strings.format(arena, "v{}", er.key_version)) catch {}
+  sync.unlock(&st.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"data\":{{\"ciphertext\":{},\"key_version\":{}}}}}", json.write_string(arena, er.ciphertext), er.key_version))
+}
+
+fn h_transit_sign(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  name := transit_name(arena, req) catch {
+    try send_json(res, 400, json_err(arena, BadTransitName))
+    return
+  }
+  _ = require_auth(arena, req, st, "transit", transit_path(arena, name)) catch {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  inp := json.get<str>(parsed, "input") catch ""
+  sync.lock(&st.lock)
+  sig := transit_sign(arena, st.store, name, inp) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, transit_err_text(err, "transit sign failed"))))
+    return
+  }
+  sync.unlock(&st.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"data\":{{\"signature\":{}}}}}", json.write_string(arena, sig)))
+}
+
+fn h_transit_verify(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  name := transit_name(arena, req) catch {
+    try send_json(res, 400, json_err(arena, BadTransitName))
+    return
+  }
+  _ = require_auth(arena, req, st, "transit", transit_path(arena, name)) catch {
+    try send_json(res, 401, json_err(arena, "unauthorized"))
+    return
+  }
+  parsed := json.parse(arena, req.body) catch {
+    try send_json(res, 400, json_err(arena, "invalid JSON"))
+    return
+  }
+  inp := json.get<str>(parsed, "input") catch ""
+  sig := json.get<str>(parsed, "signature") catch ""
+  sync.lock(&st.lock)
+  valid := transit_verify(arena, st.store, name, inp, sig) catch err {
+    status := store_err_status(st.store, err)
+    sync.unlock(&st.lock)
+    try send_json(res, status, json_err(arena, store_err_msg(status, transit_err_text(err, "transit verify failed"))))
+    return
+  }
+  sync.unlock(&st.lock)
+  vs: str = "false"
+  if valid { vs = "true" }
+  try send_json(res, 200, strings.format(arena, "{{\"data\":{{\"valid\":{}}}}}", vs))
+}

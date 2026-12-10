@@ -1,0 +1,273 @@
+// The Vault-compatible Transit KMS engine behind `dial transit` and /v1/transit/*: typed keys
+// (ChaCha20-Poly1305 or Ed25519) with versions sealed under the master key, `vault:v<N>:`
+// wire-format encrypt/decrypt/rewrap, rotation and Ed25519 sign/verify. The store itself,
+// the seal and the other engines are in store.dyn.
+
+use "core/bytes"
+use "core/crypto/ed25519"
+use "core/io"
+use "heap/container/array"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use sq "vendor/sqlite"
+
+pub struct TransitKeyRecord {
+  name: str,
+  key_type: str,
+  latest_version: i64,
+  min_decryption_version: i64,
+  versions_enc: str,
+  created_at: i64,
+  rotated_at: i64,
+}
+
+// Transit key types. An encryption key never signs and a signing key never encrypts, so
+// one 32-byte secret is never both a ChaCha20-Poly1305 key and an Ed25519 seed.
+pub const TransitTypeAead: str = "chacha20-poly1305"
+pub const TransitTypeEd25519: str = "ed25519"
+
+// The canonical type for a create request: "" means chacha20-poly1305; anything other than
+// the two supported types fails with InvalidInput.
+pub fn transit_validate_type(key_type: str) str!io.IoErr {
+  if key_type.len == 0 || bytes.equal(key_type, TransitTypeAead) { return TransitTypeAead }
+  if bytes.equal(key_type, TransitTypeEd25519) { return TransitTypeEd25519 }
+  fail .InvalidInput
+}
+
+// Whether a stored key is a signing key. Keys an earlier release stored with an unknown
+// type string were only ever usable as encryption keys, so they stay encryption keys.
+fn transit_is_signing(meta: *const TransitKeyRecord) bool {
+  return bytes.equal(meta.key_type, TransitTypeEd25519)
+}
+
+fn transit_key_aad_legacy(arena: *mem.Arena, name: str) str {
+  return strings.format(arena, "transit:key:{}", name)
+}
+
+fn load_transit_versions_json(arena: *mem.Arena, store: *const DialStore, name: str) *const json.Value!io.IoErr {
+  try require_unsealed(store)
+  q := try sq.prepare(store.db, "SELECT versions_enc FROM transit_keys WHERE name = ?")
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, name)
+  if !(try sq.next(&q.statement)) { fail .NotFound }
+  enc := sq.text(arena, &q.statement, 0)
+  parts: [1][]const u8 = [name]
+  plain := try aead_open_bound(arena, &store.master_key, transit_key_aad_legacy(arena, name), "transit-key", parts[..], enc)
+  v := json.parse(arena, plain) catch { fail .InvalidInput }
+  return v
+}
+
+// Creates a transit key of `key_type` (see transit_validate_type). Creating a key that
+// exists returns it unchanged, unless a different type was asked for (AlreadyExists).
+pub fn transit_create_key(arena: *mem.Arena, store: *const DialStore, name: str, key_type: str) TransitKeyRecord!io.IoErr {
+  try require_unsealed(store)
+  try validate_path_name(name, false)
+  kt := try transit_validate_type(key_type)
+  empty_tk := TransitKeyRecord{}
+  existing := transit_get_key_meta(arena, store, name) catch empty_tk
+  if existing.name.len > 0 {
+    if key_type.len > 0 && transit_is_signing(&existing) != bytes.equal(kt, TransitTypeEd25519) { fail .AlreadyExists }
+    return existing
+  }
+  k := try generate_key32()
+  kb64 := base64.encode(arena, k[..])
+  vjson := strings.format(arena, "{{\"1\":{}}}", json.write_string(arena, kb64))
+  parts: [1][]const u8 = [name]
+  enc := try aead_seal_bound(arena, &store.master_key, "transit-key", parts[..], vjson)
+  now := now_unix_secs()
+  prep := try sq.prepare(
+    store.db,
+    "INSERT INTO transit_keys (name, key_type, latest_version, min_decryption_version, versions_enc, created_at, rotated_at) VALUES (?, ?, 1, 1, ?, ?, ?) ON CONFLICT(name) DO NOTHING",
+  )
+  defer sq.finalize(&prep.statement)
+  try sq.bind_text(&prep.statement, 1, name)
+  try sq.bind_text(&prep.statement, 2, kt)
+  try sq.bind_text(&prep.statement, 3, enc)
+  try sq.bind_i64(&prep.statement, 4, now)
+  try sq.bind_i64(&prep.statement, 5, now)
+  _ = try sq.step(&prep.statement)
+  return try transit_get_key_meta(arena, store, name)
+}
+
+pub fn transit_get_key_meta(arena: *mem.Arena, store: *const DialStore, name: str) TransitKeyRecord!io.IoErr {
+  try require_unsealed(store)
+  q := try sq.prepare(store.db, "SELECT name, key_type, latest_version, min_decryption_version, versions_enc, created_at, rotated_at FROM transit_keys WHERE name = ?")
+  defer sq.finalize(&q.statement)
+  try sq.bind_text(&q.statement, 1, name)
+  if !(try sq.next(&q.statement)) { fail .NotFound }
+  return TransitKeyRecord{
+    name: sq.text(arena, &q.statement, 0),
+    key_type: sq.text(arena, &q.statement, 1),
+    latest_version: sq.integer(&q.statement, 2),
+    min_decryption_version: sq.integer(&q.statement, 3),
+    versions_enc: sq.text(arena, &q.statement, 4),
+    created_at: sq.integer(&q.statement, 5),
+    rotated_at: sq.integer(&q.statement, 6),
+  }
+}
+
+pub fn transit_list_keys(arena: *mem.Arena, store: *const DialStore) []TransitKeyRecord!io.IoErr {
+  try require_unsealed(store)
+  q := try sq.prepare(store.db, "SELECT name, key_type, latest_version, min_decryption_version, created_at, rotated_at FROM transit_keys ORDER BY name")
+  defer sq.finalize(&q.statement)
+  rows := array.make_borrowing<TransitKeyRecord>(arena)
+  for try sq.next(&q.statement) {
+    array.push(&rows, TransitKeyRecord{
+      name: sq.text(arena, &q.statement, 0),
+      key_type: sq.text(arena, &q.statement, 1),
+      latest_version: sq.integer(&q.statement, 2),
+      min_decryption_version: sq.integer(&q.statement, 3),
+      created_at: sq.integer(&q.statement, 4),
+      rotated_at: sq.integer(&q.statement, 5),
+    })
+  }
+  return rows.items
+}
+
+pub fn transit_rotate_key(arena: *mem.Arena, store: *const DialStore, name: str) TransitKeyRecord!io.IoErr {
+  try require_unsealed(store)
+  meta := try transit_get_key_meta(arena, store, name)
+  vobj := try load_transit_versions_json(arena, store, name)
+  next_ver := meta.latest_version + 1
+  nk := try generate_key32()
+  nk_b64 := base64.encode(arena, nk[..])
+
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{")
+  first := true
+  it := vobj.first
+  for it != nil {
+    if json.is_string(it) && it.key.len > 0 {
+      if !first { strings.push(&b, ",") }
+      first = false
+      strings.push(&b, json.write_string(arena, it.key))
+      strings.push(&b, ":")
+      strings.push(&b, json.write_string(arena, it.text))
+    }
+    it = it.next
+  }
+  if !first { strings.push(&b, ",") }
+  strings.push(&b, strings.format(arena, "\"{}\":{}", next_ver, json.write_string(arena, nk_b64)))
+  strings.push(&b, "}")
+
+  kparts: [1][]const u8 = [name]
+  enc := try aead_seal_bound(arena, &store.master_key, "transit-key", kparts[..], strings.bytes(&b))
+  now := now_unix_secs()
+  upd := try sq.prepare(store.db, "UPDATE transit_keys SET latest_version = ?, versions_enc = ?, rotated_at = ? WHERE name = ?")
+  defer sq.finalize(&upd.statement)
+  try sq.bind_i64(&upd.statement, 1, next_ver)
+  try sq.bind_text(&upd.statement, 2, enc)
+  try sq.bind_i64(&upd.statement, 3, now)
+  try sq.bind_text(&upd.statement, 4, name)
+  _ = try sq.step(&upd.statement)
+  return try transit_get_key_meta(arena, store, name)
+}
+
+fn transit_extract_version_key(arena: *mem.Arena, vobj: *const json.Value, ver: i64) [32]u8!io.IoErr {
+  vk := strings.format(arena, "{}", ver)
+  kb64 := json.get<str>(vobj, vk) catch { fail .NotFound }
+  raw := base64.decode(arena, kb64) catch { fail .InvalidInput }
+  if raw.len != 32 { fail .InvalidInput }
+  out: [32]u8
+  for i in 0..32 { out[i] = raw[i] }
+  return out
+}
+
+// Splits `vault:v<N>:<payload>`, accepting only a canonical version number.
+fn parse_vault_wire(s: str) VaultWire!io.IoErr {
+  if !bytes.starts_with(s, "vault:v") { fail .InvalidInput }
+  rest := s[7..]
+  col := find_byte(rest, ':')
+  if col == 0 || col >= rest.len { fail .InvalidInput }
+  ver := try parse_canonical_version(rest[..col])
+  return VaultWire{ version: ver, payload: rest[col + 1..] }
+}
+
+struct VaultWire {
+  version: i64,
+  payload: str,
+}
+
+fn transit_data_aad_legacy(arena: *mem.Arena, name: str, ver: i64) str {
+  return strings.format(arena, "transit:{}:v{}", name, ver)
+}
+
+pub struct TransitEncryptResult {
+  ciphertext: str,
+  key_version: i64,
+}
+
+// Vault Transit wire-compatible encryption: returns `vault:v<N>:<base64(aead_envelope)>`.
+// Automatically creates the transit key if it does not yet exist (optional auto-create for seamless KMS).
+pub fn transit_encrypt(arena: *mem.Arena, store: *const DialStore, name: str, plaintext_b64: str) TransitEncryptResult!io.IoErr {
+  try require_unsealed(store)
+  empty_tk := TransitKeyRecord{}
+  meta := transit_get_key_meta(arena, store, name) catch empty_tk
+  if meta.name.len == 0 {
+    meta = try transit_create_key(arena, store, name, TransitTypeAead)
+  }
+  if transit_is_signing(&meta) { fail .Unsupported }
+  vobj := try load_transit_versions_json(arena, store, name)
+  key := try transit_extract_version_key(arena, vobj, meta.latest_version)
+  plain := base64.decode(arena, plaintext_b64) catch { fail .InvalidInput }
+  dparts: [2][]const u8 = [name, strings.format(arena, "{}", meta.latest_version)]
+  env := try aead_seal_bound(arena, &key, "transit-data", dparts[..], plain)
+  ct := strings.format(arena, "vault:v{}:{}", meta.latest_version, base64.encode(arena, env))
+  return TransitEncryptResult{ ciphertext: ct, key_version: meta.latest_version }
+}
+
+// Vault Transit wire-compatible decryption: accepts `vault:v<N>:<b64>` and returns base64 plaintext.
+// A signing key decrypts only `dial-v1:` envelopes an earlier release let it produce; it
+// never encrypts anything new.
+pub fn transit_decrypt(arena: *mem.Arena, store: *const DialStore, name: str, ciphertext: str) str!io.IoErr {
+  try require_unsealed(store)
+  wire := try parse_vault_wire(ciphertext)
+  ver := wire.version
+  env := base64.decode(arena, wire.payload) catch { fail .InvalidInput }
+
+  meta := try transit_get_key_meta(arena, store, name)
+  if transit_is_signing(&meta) && !bytes.starts_with(env, "dial-v1:") { fail .Unsupported }
+  if ver < meta.min_decryption_version { fail .PermissionDenied }
+  vobj := try load_transit_versions_json(arena, store, name)
+  key := try transit_extract_version_key(arena, vobj, ver)
+  dparts: [2][]const u8 = [name, strings.format(arena, "{}", ver)]
+  plain := try aead_open_bound(arena, &key, transit_data_aad_legacy(arena, name, ver), "transit-data", dparts[..], env)
+  return base64.encode(arena, plain)
+}
+
+// Re-encrypts ciphertext under the latest key version without returning plaintext.
+pub fn transit_rewrap(arena: *mem.Arena, store: *const DialStore, name: str, ciphertext: str) TransitEncryptResult!io.IoErr {
+  pt_b64 := try transit_decrypt(arena, store, name, ciphertext)
+  return try transit_encrypt(arena, store, name, pt_b64)
+}
+
+// Ed25519 sign & verify via Transit KMS.
+pub fn transit_sign(arena: *mem.Arena, store: *const DialStore, name: str, input_b64: str) str!io.IoErr {
+  try require_unsealed(store)
+  meta := try transit_get_key_meta(arena, store, name)
+  if !transit_is_signing(&meta) { fail .Unsupported }
+  vobj := try load_transit_versions_json(arena, store, name)
+  seed := try transit_extract_version_key(arena, vobj, meta.latest_version)
+  msg := base64.decode(arena, input_b64) catch { fail .InvalidInput }
+  sig: [64]u8
+  ed25519.sign(sig[..], msg, seed[..]) catch { fail .InvalidInput }
+  return strings.format(arena, "vault:v{}:{}", meta.latest_version, base64.encode(arena, sig[..]))
+}
+
+pub fn transit_verify(arena: *mem.Arena, store: *const DialStore, name: str, input_b64: str, signature: str) bool!io.IoErr {
+  try require_unsealed(store)
+  meta := try transit_get_key_meta(arena, store, name)
+  if !transit_is_signing(&meta) { fail .Unsupported }
+  wire := try parse_vault_wire(signature)
+  ver := wire.version
+  sig := base64.decode(arena, wire.payload) catch { fail .InvalidInput }
+  if sig.len != 64 { return false }
+  vobj := try load_transit_versions_json(arena, store, name)
+  seed := try transit_extract_version_key(arena, vobj, ver)
+  pub_k: [32]u8
+  ed25519.public_key(pub_k[..], seed[..]) catch { fail .InvalidInput }
+  msg := base64.decode(arena, input_b64) catch { fail .InvalidInput }
+  return ed25519.verify(sig, msg, pub_k[..])
+}
