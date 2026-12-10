@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # Live end-to-end checks against a real `dial server`, grouped by feature.
 # Usage: scripts/smoke.sh [path/to/dial]
+# Runs under macOS bash 3.2 and BSD tools; every port is picked free, so runs can overlap.
 set -euo pipefail
+# Name the line of any unexpected failure at the top level (set -e alone exits silently).
+trap 'echo "smoke: stopped at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 DIAL_BIN="${1:-./build/dial}"
-TMP_DIR="$(mktemp -d -t dial-smoke-XXXXXX)"
-PORT=18299
-SRV_PID=""
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dial-smoke.XXXXXX")"
+# Servers this script started; cleanup stops whichever are still running.
+SERVER_PIDS=""
 
 cleanup() {
-  if [[ -n "$SRV_PID" ]]; then kill "$SRV_PID" 2>/dev/null || true; wait "$SRV_PID" 2>/dev/null || true; fi
+  for p in $SERVER_PIDS; do kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; done
+  chmod -R u+rwx "$TMP_DIR" 2>/dev/null || true
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -27,9 +31,25 @@ print(d)' "$@"; }
 b64d() { python3 -c 'import base64,sys; print(base64.b64decode(sys.argv[1]).decode())' "$1"; }
 sha256_of() { python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
 file_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
-# wait_up CMD...: retry CMD for up to 4 seconds.
-wait_up() { for _ in $(seq 1 40); do if "$@" >/dev/null 2>&1; then return 0; fi; sleep 0.1; done; return 0; }
+# wait_up CMD...: retry CMD for up to 15 seconds; fails when it never succeeds.
+wait_up() { for _ in $(seq 1 150); do if "$@" >/dev/null 2>&1; then return 0; fi; sleep 0.1; done; return 1; }
 stop() { kill "$1" 2>/dev/null || true; wait "$1" 2>/dev/null || true; }
+# free_ports N: N distinct TCP ports that are free on 127.0.0.1 (held together while chosen).
+free_ports() { python3 -c 'import socket,sys
+ss=[socket.socket() for _ in range(int(sys.argv[1]))]
+for s in ss: s.bind(("127.0.0.1", 0))
+print(" ".join(str(s.getsockname()[1]) for s in ss))' "$1"; }
+# start_server LOG PORT ARGS...: `dial server` on PORT in the background (SERVER_PID), once it
+# answers its health check.
+start_server() {
+  local log="$1" port="$2"
+  shift 2
+  "$DIAL_BIN" server --port "$port" "$@" >"$log" 2>&1 &
+  SERVER_PID=$!
+  SERVER_PIDS="$SERVER_PIDS $SERVER_PID"
+  wait_up curl -s -o /dev/null "http://127.0.0.1:$port/v1/sys/health" || fail "dial server on port $port did not start: $(cat "$log")"
+  kill -0 "$SERVER_PID" 2>/dev/null || fail "dial server on port $port exited: $(cat "$log")"
+}
 
 # code METHOD PATH TOKEN [JSON] prints the HTTP status and leaves the body in $TMP_DIR/resp.
 code() {
@@ -50,16 +70,16 @@ mint() {
   jget token
 }
 
-"$DIAL_BIN" server --port "$PORT" --state "$TMP_DIR/vault.db" --ui >"$TMP_DIR/srv.log" 2>&1 &
-SRV_PID=$!
+read -r PORT INIT_PORT AU_PORT <<<"$(free_ports 3)"
+start_server "$TMP_DIR/srv.log" "$PORT" --state "$TMP_DIR/vault.db" --ui
 export DIAL_ADDR="http://127.0.0.1:$PORT"
-wait_up "$DIAL_BIN" status
 
 # --- seal and unseal -------------------------------------------------------
 
 # Init with 5 shares and threshold 3, seal, and unseal with 3 shares given three ways.
 INIT_JSON="$("$DIAL_BIN" init --shares 5 --threshold 3)"
-export DIAL_TOKEN="$(jpath "$INIT_JSON" root_token)"
+DIAL_TOKEN="$(jpath "$INIT_JSON" root_token)"
+export DIAL_TOKEN
 S1="$(jpath "$INIT_JSON" shares 0)"
 S3="$(jpath "$INIT_JSON" shares 2)"
 S5="$(jpath "$INIT_JSON" shares 4)"
@@ -109,7 +129,8 @@ HELP_CMDS="$("$DIAL_BIN" help | sed -n 's/^  dial \([a-z-]*\).*/\1/p' | sort -u)
 for c in $HELP_CMDS; do
   for flag in --help -h; do
     # Empty directory, empty HOME, no server address: nothing may be created, nothing may listen.
-    ( cd "$HELP_DIR" && HOME="$HELP_DIR" DIAL_ADDR="http://127.0.0.1:9" exec "$DIAL_HELP" $(echo "$c" | tr '_' ' ') "$flag" ) >"$TMP_DIR/help.out" 2>&1 &
+    IFS=_ read -r -a words <<<"$c"
+    ( cd "$HELP_DIR" && HOME="$HELP_DIR" DIAL_ADDR="http://127.0.0.1:9" exec "$DIAL_HELP" "${words[@]}" "$flag" ) >"$TMP_DIR/help.out" 2>&1 &
     pid=$!
     n=0
     while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
@@ -358,11 +379,9 @@ pass "unseal rejects malformed and duplicate shares, keeps progress"
 # --- fresh servers: init and auto-unseal -----------------------------------
 
 # Init: threshold defaults to min(3, shares); bad input is 400, only a second init is 409.
-INIT_PORT=$((PORT + 1))
-"$DIAL_BIN" server --port "$INIT_PORT" --state "$TMP_DIR/init.db" >"$TMP_DIR/init.log" 2>&1 &
-INIT_PID=$!
+start_server "$TMP_DIR/init.log" "$INIT_PORT" --state "$TMP_DIR/init.db"
+INIT_PID=$SERVER_PID
 INIT_ADDR="http://127.0.0.1:$INIT_PORT"
-wait_up curl -s -o /dev/null "$INIT_ADDR/v1/sys/health"
 DIAL_ADDR="$INIT_ADDR" expect_code 400 POST /v1/sys/init "" '{"shares":2,"threshold":3}'
 DIAL_ADDR="$INIT_ADDR" expect_code 400 POST /v1/sys/init "" '{"shares":0}'
 DIAL_ADDR="$INIT_ADDR" expect_code 400 POST /v1/sys/init "" '{"shares":"five"}'
@@ -373,13 +392,11 @@ stop "$INIT_PID"
 pass "init threshold defaults to min(3, shares); 400 for bad input, 409 only when initialized"
 
 # Auto-unseal first boot off a terminal: secrets go to a 0600 file, not the log; files are 0600.
-AU_PORT=$((PORT + 2))
-"$DIAL_BIN" server --port "$AU_PORT" --state "$TMP_DIR/au.db" --auto-unseal-keyfile "$TMP_DIR/au.key" >"$TMP_DIR/au.log" 2>&1 &
-AU_PID=$!
-wait_up test -f "$TMP_DIR/au.db.init-secrets"
-wait_up curl -s -o /dev/null "http://127.0.0.1:$AU_PORT/v1/sys/health"
+start_server "$TMP_DIR/au.log" "$AU_PORT" --state "$TMP_DIR/au.db" --auto-unseal-keyfile "$TMP_DIR/au.key"
+AU_PID=$SERVER_PID
+wait_up test -f "$TMP_DIR/au.db.init-secrets" || fail "no init secrets file: $(cat "$TMP_DIR/au.log")"
 stop "$AU_PID"
-if grep 'dial-share-v1\|dlt1\.' "$TMP_DIR/au.log" >/dev/null; then fail "init secrets printed to a non-terminal stdout"; fi
+if grep -e 'dial-share-v1' -e 'dlt1\.' "$TMP_DIR/au.log" >/dev/null; then fail "init secrets printed to a non-terminal stdout"; fi
 grep 'au.db.init-secrets' "$TMP_DIR/au.log" >/dev/null
 grep 'Recovery Share 5: dial-share-v1:' "$TMP_DIR/au.db.init-secrets" >/dev/null
 for f in au.db.init-secrets au.key au.db vault.db; do
