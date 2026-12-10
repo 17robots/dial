@@ -52,6 +52,24 @@ fn find_flag(args: [][]const u8, flag: str, fallback: str) str {
   return fallback
 }
 
+// The integer after `flag`, or `fallback` when the flag is absent. A value that is not an
+// integer is an error (printed here; `ok` is false), never the fallback: `--ttl 1h` must not
+// quietly mean "no expiry", nor `--port 99999` the default port.
+struct IntFlag {
+  value: i64,
+  ok: bool,
+}
+
+fn int_flag(args: [][]const u8, flag: str, fallback: i64) IntFlag {
+  raw := find_flag(args, flag, "")
+  if raw.len == 0 { return IntFlag{ value: fallback, ok: true } }
+  v := parse.value<i64>(raw) catch {
+    console.eprintln("error: {} must be an integer, got '{}'", flag, raw)
+    return IntFlag{ value: 0, ok: false }
+  }
+  return IntFlag{ value: v, ok: true }
+}
+
 fn has_flag(args: [][]const u8, flag: str) bool {
   for a in args {
     if bytes.equal(a, flag) { return true }
@@ -245,8 +263,13 @@ fn secret_arg(arena: *mem.Arena, args: [][]const u8, idx: usize, name: str) core
 }
 
 fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
-  port_s := find_flag(args, "--port", "8200")
-  port := parse.value<u16>(port_s) catch 8200
+  port_f := int_flag(args, "--port", 8200)
+  if !port_f.ok { return 2 }
+  if port_f.value < 0 || port_f.value > 65535 {
+    console.eprintln("error: --port must be between 0 and 65535, got {}", port_f.value)
+    return 2
+  }
+  port := #cast(u16, port_f.value)
   bind_addr := find_flag(args, "--bind", "127.0.0.1")
   state_path := find_flag(args, "--state", ".dial/vault.db")
   dev_mode := has_flag(args, "--dev")
@@ -434,7 +457,9 @@ fn cmd_kv(arena: *mem.Arena, args: [][]const u8) i32 {
       return 2
     }
     sp := split_ns_path(args[1])
-    ttl := parse.value<i64>(find_flag(args, "--ttl", "0")) catch 0
+    ttl_f := int_flag(args, "--ttl", 0)
+    if !ttl_f.ok { return 2 }
+    ttl := ttl_f.value
     body := strings.format(arena, "{{\"namespace\":{},\"path\":{},\"value\":{},\"ttl_secs\":{}}}", json.write_string(arena, sp.ns), json.write_string(arena, sp.path), json.write_string(arena, sv.value), ttl)
     resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/kv", body) catch {
       console.eprintln("error: request failed")
@@ -800,7 +825,9 @@ fn cmd_pki(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(sub, "issue") {
     if args.len < 2 { return 2 }
     cn := args[1]
-    ttl := parse.value<i64>(find_flag(args, "--ttl", "86400")) catch 86400
+    ttl_f := int_flag(args, "--ttl", 86400)
+    if !ttl_f.ok { return 2 }
+    ttl := ttl_f.value
     body := strings.format(arena, "{{\"common_name\":{},\"ttl_secs\":{}}}", json.write_string(arena, cn), ttl)
     resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/pki/issue", body) catch { return 1 }
     console.println("{}", resp.body)
@@ -914,7 +941,9 @@ fn cmd_token(arena: *mem.Arena, args: [][]const u8) i32 {
     // Without --subject the server gives the token a subject of its own ("tok-<id>").
     subj := find_flag(args, "--subject", "")
     pols := find_flag(args, "--policies", "read,transit")
-    ttl := parse.value<i64>(find_flag(args, "--ttl", "0")) catch 0
+    ttl_f := int_flag(args, "--ttl", 0)
+    if !ttl_f.ok { return 2 }
+    ttl := ttl_f.value
     shared_s: str = "false"
     if has_flag(args, "--shared-subject") { shared_s = "true" }
     body := strings.format(arena, "{{\"subject\":{},\"policies\":{},\"ttl_secs\":{},\"shared_subject\":{}}}", json.write_string(arena, subj), json.write_string(arena, pols), ttl, shared_s)

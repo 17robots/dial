@@ -280,6 +280,28 @@ expect_code 400 POST /v1/transit/decrypt/app "$DIAL_TOKEN" "{\"ciphertext\":\"${
 expect_code 400 POST /v1/transit/decrypt/app "$DIAL_TOKEN" "{\"ciphertext\":\"${CT/vault:v1:/vault:v+1:}\"}"
 pass "TTL bounds, transit key types and canonical ciphertext versions enforced"
 
+# A numeric flag that is not an integer is a usage error (exit 2), never read as its default:
+# `--ttl 1h` is not "no expiry" and `--port 99999` is not port 8200.
+# usage_error CMD...: CMD exits 2 within 5 seconds (a server that started would not exit).
+usage_error() {
+  "$DIAL_BIN" "$@" >"$TMP_DIR/usage.out" 2>&1 &
+  local pid=$! n=0 rc=0
+  while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+  if kill -0 "$pid" 2>/dev/null; then stop "$pid"; fail "dial $* did not exit"; fi
+  wait "$pid" || rc=$?
+  [ "$rc" -eq 2 ] || fail "dial $* exited $rc, want 2: $(cat "$TMP_DIR/usage.out")"
+  grep 'must be' "$TMP_DIR/usage.out" >/dev/null || fail "dial $* gave no reason: $(cat "$TMP_DIR/usage.out")"
+}
+usage_error kv set argv/ttl_word v --ttl 1h
+if "$DIAL_BIN" kv get argv/ttl_word >/dev/null 2>&1; then fail "kv set --ttl 1h stored the secret"; fi
+usage_error token create --subject ttl-word --ttl 1h
+if "$DIAL_BIN" token list | grep '"ttl-word"' >/dev/null; then fail "token create --ttl 1h minted a token"; fi
+usage_error pki issue ttl.home.arpa --ttl 1d
+usage_error server --port 99999 --state "$TMP_DIR/port.db"
+usage_error server --port http --state "$TMP_DIR/port.db"
+[ ! -e "$TMP_DIR/port.db" ] || fail "server with a bad --port created its state database"
+pass "non-integer --ttl and out-of-range --port are refused with exit 2"
+
 # Path names are percent-decoded once: a raw "app:kek" and the CLI's encoded "app%3Akek"
 # reach the same key; malformed escapes, '/' and NUL in key names are 400.
 "$DIAL_BIN" transit create 'app:kek' >/dev/null
