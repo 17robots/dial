@@ -12,6 +12,7 @@ use "std/fs"
 use "std/testing"
 use "heap/encoding/base64"
 use "heap/mem"
+use "heap/strings"
 use sq "vendor/sqlite"
 
 fn test_shamir_secret_sharing_5_of_3() {
@@ -188,15 +189,11 @@ fn test_auto_unseal_keyfile_init_and_reboot_recovery() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  db_path := "/tmp/dial-test-autounseal.db"
-  key_path := "/tmp/dial-test-autounseal.key"
-  bad_key_path := "/tmp/dial-test-autounseal-bad.key"
-  fs.remove(db_path) catch {}
-  fs.remove(key_path) catch {}
-  fs.remove(bad_key_path) catch {}
-  defer fs.remove(db_path) catch {}
-  defer fs.remove(key_path) catch {}
-  defer fs.remove(bad_key_path) catch {}
+  dir := scratch_dir(arena, "dial-autounseal-test")
+  defer remove_scratch_dir(arena, dir)
+  db_path := strings.format(arena, "{}/vault.db", dir)
+  key_path := strings.format(arena, "{}/wrap.key", dir)
+  bad_key_path := strings.format(arena, "{}/bad.key", dir)
 
   // Boot #1: fresh vault auto-initializes, creates keyfile, returns 5 Shamir recovery shares, stays unsealed
   st1 := open_store(arena, db_path) catch {
@@ -239,10 +236,11 @@ fn test_auto_unseal_keyfile_init_and_reboot_recovery() {
 fn test_dev_unseal_key_file_is_private() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  fs.make_directory_all(".dial-test") catch {}
-  kp := dev_unseal_path(arena, ".dial-test/dev.db")
-  testing.expect(bytes.equal(kp, ".dial-test/dev.db.dev-unseal"), "dev key sits beside the database")
-  fs.remove(kp) catch {}
+  dir := scratch_dir(arena, "dial-dev-key-test")
+  defer remove_scratch_dir(arena, dir)
+  db := strings.format(arena, "{}/dev.db", dir)
+  kp := dev_unseal_path(arena, db)
+  testing.expect(bytes.equal(kp, strings.format(arena, "{}.dev-unseal", db)), "dev key sits beside the database")
   write_private_file(kp, "dial-share-v1:1:abc\n") catch { testing.expect(false, "write dev key") }
   info := fs.metadata(kp) catch {
     testing.expect(false, "stat dev key")
@@ -252,6 +250,4 @@ fn test_dev_unseal_key_file_is_private() {
   empty_raw: []u8
   raw := fs.read_all(arena, kp, 4096) catch empty_raw
   testing.expect(bytes.equal(trim_ascii(raw), "dial-share-v1:1:abc"), "dev key round-trips")
-  fs.remove(kp) catch {}
-  fs.remove_directory(".dial-test") catch {}
 }

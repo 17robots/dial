@@ -171,13 +171,11 @@ fn test_policy_prefixes_stop_at_path_boundaries() {
 fn test_store_and_key_files_are_private() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  fs.make_directory_all(".dial-perm-test") catch {}
-  db := ".dial-perm-test/vault.db"
-  old_db := ".dial-perm-test/old.db"
-  kf := ".dial-perm-test/wrap.key"
-  fs.remove(db) catch {}
-  fs.remove(old_db) catch {}
-  fs.remove(kf) catch {}
+  dir := scratch_dir(arena, "dial-perm-test")
+  defer remove_scratch_dir(arena, dir)
+  db := strings.format(arena, "{}/vault.db", dir)
+  old_db := strings.format(arena, "{}/old.db", dir)
+  kf := strings.format(arena, "{}/wrap.key", dir)
 
   st := open_store(arena, db) catch {
     testing.expect(false, "open new store")
@@ -220,7 +218,7 @@ fn test_store_and_key_files_are_private() {
   testing.expect((info3.mode & 0o777) == 0o600, "auto-unseal keyfile is 0600")
 
   // write_private_file tightens a file that already exists with looser permissions.
-  kf2 := ".dial-perm-test/loose.txt"
+  kf2 := strings.format(arena, "{}/loose.txt", dir)
   fs.write_all(kf2, "x") catch {}
   lf := fs.open(kf2) catch {
     testing.expect(false, "open loose")
@@ -234,13 +232,7 @@ fn test_store_and_key_files_are_private() {
     return
   }
   testing.expect((info4.mode & 0o777) == 0o600, "write_private_file tightens an existing file")
-  testing.expect(bytes.equal(init_secrets_path(arena, db), ".dial-perm-test/vault.db.init-secrets"), "init secrets sit beside the database")
-
-  fs.remove(db) catch {}
-  fs.remove(old_db) catch {}
-  fs.remove(kf) catch {}
-  fs.remove(kf2) catch {}
-  fs.remove_directory(".dial-perm-test") catch {}
+  testing.expect(bytes.equal(init_secrets_path(arena, db), strings.format(arena, "{}/vault.db.init-secrets", dir)), "init secrets sit beside the database")
 }
 
 fn test_audit_chain_detects_truncation_shift_and_rekeying() {
@@ -315,6 +307,20 @@ fn test_audit_chain_detects_truncation_shift_and_rekeying() {
   }
 }
 
+// A new private directory for one test under $TMPDIR, so tests never share files with each
+// other or with a concurrent `dyn test` run. remove_scratch_dir deletes it with its contents.
+fn scratch_dir(arena: *mem.Arena, name: str) str {
+  d := testing.temporary_directory(arena, name) catch {
+    testing.expect(false, "create a temporary directory")
+    return name
+  }
+  return d.path
+}
+
+fn remove_scratch_dir(arena: *mem.Arena, dir: str) {
+  fs.remove_tree_in(arena, dir) catch {}
+}
+
 fn remove_db_files(arena: *mem.Arena, db: str) {
   sfx: [4]str = ["", "-journal", "-wal", "-shm"]
   for x in sfx {
@@ -347,9 +353,9 @@ fn downgrade_audit_rows(arena: *mem.Arena, store: *const DialStore) {
 fn test_audit_chain_written_by_earlier_release_still_verifies() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  fs.make_directory_all(".dial-audit-test") catch {}
-  db := ".dial-audit-test/old.db"
-  remove_db_files(arena, db)
+  dir := scratch_dir(arena, "dial-audit-test")
+  defer remove_scratch_dir(arena, dir)
+  db := strings.format(arena, "{}/old.db", dir)
   mk: [32]u8
   {
     st := open_store(arena, db) catch {
@@ -394,16 +400,14 @@ fn test_audit_chain_written_by_earlier_release_still_verifies() {
   v2 := verify_audit_chain(arena, &st)
   testing.expect(!v2.ok && v2.broken_id == 2, "tampering with a legacy row is still detected")
   close_store(&st)
-  remove_db_files(arena, db)
-  fs.remove_directory(".dial-audit-test") catch {}
 }
 
 fn test_audit_chain_downgrade_to_unkeyed_is_detected() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  fs.make_directory_all(".dial-downgrade-test") catch {}
-  db := ".dial-downgrade-test/v.db"
-  remove_db_files(arena, db)
+  dir := scratch_dir(arena, "dial-downgrade-test")
+  defer remove_scratch_dir(arena, dir)
+  db := strings.format(arena, "{}/v.db", dir)
   mk: [32]u8
   {
     st := open_store(arena, db) catch {
@@ -438,8 +442,6 @@ fn test_audit_chain_downgrade_to_unkeyed_is_detected() {
   vu := verify_audit_chain(arena, &st)
   testing.expect(ok && !vu.ok, "unsealing does not launder the rewrite")
   close_store(&st)
-  remove_db_files(arena, db)
-  fs.remove_directory(".dial-downgrade-test") catch {}
 }
 
 fn test_pki_dates_from_2050_use_generalized_time() {
@@ -729,9 +731,9 @@ fn test_one_undecryptable_vault_item_does_not_break_the_list() {
 fn test_rolled_back_canary_is_refused() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  fs.make_directory_all(".dial-rollback-test") catch {}
-  db := ".dial-rollback-test/v.db"
-  remove_db_files(arena, db)
+  dir := scratch_dir(arena, "dial-rollback-test")
+  defer remove_scratch_dir(arena, dir)
+  db := strings.format(arena, "{}/v.db", dir)
   mk: [32]u8
   old_canary: str = ""
   {
@@ -789,8 +791,6 @@ fn test_rolled_back_canary_is_refused() {
   ok2 := unseal_vault_with_key(arena, &st, &mk) catch false
   testing.expect(!ok2 && st.sealed && st.unseal_refusal.len > 0, "keyed audit rows without their head are refused with a v1 canary")
   close_store(&st)
-  remove_db_files(arena, db)
-  fs.remove_directory(".dial-rollback-test") catch {}
 }
 
 fn test_unseal_state_changes_only_after_the_canary_upgrade_commits() {
@@ -869,17 +869,9 @@ fn test_token_subjects_are_not_shared_by_default_and_empty_owns_nothing() {
 fn test_offline_verify_opens_read_only() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  dir := ".dial-ro-test"
-  db := ".dial-ro-test/old.db"
-  fs.make_directory_all(dir) catch {}
-  // A run that failed halfway may have left the directory read-only.
-  d0 := fs.open(dir) catch {
-    testing.expect(false, "open dir")
-    return
-  }
-  fs.set_permissions(&d0, 0o755) catch {}
-  fs.close(&d0)
-  remove_db_files(arena, db)
+  dir := scratch_dir(arena, "dial-ro-test")
+  defer remove_scratch_dir(arena, dir)
+  db := strings.format(arena, "{}/old.db", dir)
   {
     st := open_store(arena, db) catch {
       testing.expect(false, "open")
@@ -906,6 +898,8 @@ fn test_offline_verify_opens_read_only() {
   }
   fs.set_permissions(&d, 0o555) catch {}
   fs.close(&d)
+  // Writable again before the directory is removed, whatever the checks below find.
+  defer restore_dir_mode(dir)
 
   st := open_store_read_only(arena, db) catch {
     testing.expect(false, "open a read-only copy read-only")
@@ -921,25 +915,21 @@ fn test_offline_verify_opens_read_only() {
     return
   }
   testing.expect((info.mode & 0o777) == 0o444, "verifying does not chmod the file")
+}
 
-  d2 := fs.open(dir) catch {
-    testing.expect(false, "reopen dir")
-    return
-  }
-  fs.set_permissions(&d2, 0o755) catch {}
-  fs.close(&d2)
-  remove_db_files(arena, db)
-  fs.remove_directory(dir) catch {}
+fn restore_dir_mode(dir: str) {
+  d := fs.open(dir) catch { return }
+  fs.set_permissions(&d, 0o755) catch {}
+  fs.close(&d)
 }
 
 fn test_write_private_file_refuses_a_symlink() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  dir := ".dial-link-test"
-  fs.make_directory_all(dir) catch {}
-  victim := ".dial-link-test/victim"
-  link := ".dial-link-test/link"
-  fs.remove(link) catch {}
+  dir := scratch_dir(arena, "dial-link-test")
+  defer remove_scratch_dir(arena, dir)
+  victim := strings.format(arena, "{}/victim", dir)
+  link := strings.format(arena, "{}/link", dir)
   fs.write_all(victim, "original") catch {}
   fs.symbolic_link("victim", link) catch { testing.expect(false, "symlink") }
   refused := false
@@ -947,7 +937,4 @@ fn test_write_private_file_refuses_a_symlink() {
   empty_b: []u8
   got := fs.read_all(arena, victim, 64) catch empty_b
   testing.expect(refused && bytes.equal(got, "original"), "write_private_file does not follow a symlink")
-  fs.remove(link) catch {}
-  fs.remove(victim) catch {}
-  fs.remove_directory(dir) catch {}
 }
