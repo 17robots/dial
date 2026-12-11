@@ -16,6 +16,10 @@ use "std/terminal"
 use core "../core"
 use kit "../deps/kit"
 
+// The first dial release with a signed SHA256SUMS.txt: self-update refuses it and every
+// later release unless SHA256SUMS.txt.minisig verifies against kit's release keys.
+const SelfUpdateMinSigned: str = "0.4.2"
+
 // One query-string or path component, percent-encoded.
 fn enc(arena: *mem.Arena, s: []const u8) str {
   return urls.percent_encode(arena, s)
@@ -147,7 +151,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   if bytes.equal(cmd, "self-update") {
     if !self_update_downgrade_ok(rest) { return 1 }
-    return kit.run_self_update(arena, "17robots/dial", "dial", core.dial_version(), rest, "Restart running dial servers to pick up the new binary.")
+    return kit.run_self_update(arena, "17robots/dial", "dial", core.dial_version(), SelfUpdateMinSigned, rest, "Restart running dial servers to pick up the new binary.")
   }
   // `dial CMD --help` must not start a server, open a store or touch the network.
   if wants_help(rest) {
