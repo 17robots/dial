@@ -18,7 +18,7 @@ Or build from source with `dyn`:
 ```bash
 git clone https://github.com/17robots/dial
 cd dial
-just release
+deck run release
 ```
 
 ## Quick Dev Server

@@ -1,0 +1,64 @@
+//@schema $deck/deck.schema.dcf
+// Task recipes for dial (replaces justfile). Run `deck list` to see available recipes.
+
+shell = [bash, "-euo", pipefail, "-c"]
+default = verify
+
+vars {
+  dyn { env = DYN, default = "mise exec -- dyn" }
+}
+
+recipes {
+  deps {
+    doc = "Fetch Dyn dependencies"
+    sh = "{{dyn}} get"
+  }
+
+  check {
+    doc = "Typecheck dial for host and macOS arm64"
+    steps {
+      host  { sh = "{{dyn}} check ." }
+      macos { sh = "{{dyn}} check . --target aarch64-macos" }
+    }
+  }
+
+  vet {
+    doc = "Run static analysis on dial"
+    sh = "{{dyn}} vet ."
+  }
+
+  test {
+    doc = "Run unit tests"
+    sh = "{{dyn}} test core"
+  }
+
+  build {
+    doc = "Build debug binary into build/dial"
+    sh = "mkdir -p build && {{dyn}} build . --output build/dial"
+  }
+
+  release {
+    doc = "Build optimized release binary into build/dial"
+    sh = "mkdir -p build && {{dyn}} build . --release --output build/dial"
+  }
+
+  fmt {
+    doc = "Format all Dyn sources"
+    sh = "{{dyn}} fmt ."
+  }
+
+  site {
+    doc = "Build the static documentation site into build/site"
+    sh = """
+      mkdir -p build
+      {{dyn}} build site --release --output build/dial-site
+      ./build/dial-site . build/site
+    """
+  }
+
+  verify {
+    doc = "Run vet, unit tests, release build, and live smoke suite"
+    deps = [vet, test, release]
+    cmd = ["./scripts/smoke.sh", "./build/dial"]
+  }
+}
