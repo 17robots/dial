@@ -8,6 +8,7 @@
 //   - Path-Scoped RBAC Tokens & Keyed (HMAC-SHA256) Tamper-Evident Audit Chain (`/v1/auth/token/*`, `/v1/audit*`)
 //   - Embedded Zero-Dependency Web Console (`/ui`) with strict CSP headers
 
+use kit "../deps/kit"
 use "core/bytes"
 use "core/io"
 use "core/parse"
@@ -38,9 +39,10 @@ struct DialServerState {
   lock: sync.Mutex,
 }
 
-dial_routes: [30]http.Route<DialServerState> = [
+dial_routes: [31]http.Route<DialServerState> = [
   http.get("/ui", h_web_ui),
   http.get("/ui/", h_web_ui),
+  http.get("/ui/style.css", h_web_ui_css),
   http.get("/v1/sys/health", h_health),
   http.post("/v1/sys/init", h_init),
   http.post("/v1/sys/unseal", h_unseal),
@@ -177,9 +179,20 @@ fn h_web_ui(res: *http.Response, _req: *const http.Request, st: *DialServerState
     http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
     http.Header{ name: "X-Frame-Options", value: "DENY" },
     http.Header{ name: "Referrer-Policy", value: "no-referrer" },
-    http.Header{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
+    http.Header{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
   ]
   try http.respond(res, DialWebUiHtml, http.ResponseOptions{ status: 200, content_type: "text/html; charset=utf-8", headers: hdrs[..] })
+}
+
+fn h_web_ui_css(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
+  if !st.enable_ui {
+    try http.respond(res, "Dial Web UI disabled (pass --ui)\n", http.ResponseOptions{ status: 404, content_type: "text/plain" })
+    return
+  }
+  hdrs: [1]http.Header = [
+    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
+  ]
+  try http.respond(res, kit.console_css(), http.ResponseOptions{ status: 200, content_type: "text/css; charset=utf-8", headers: hdrs[..] })
 }
 
 fn h_health(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
@@ -202,7 +215,8 @@ fn h_health(res: *http.Response, _req: *const http.Request, st: *DialServerState
     200,
     strings.format(
     arena,
-    "{{\"status\":\"ok\",\"initialized\":{},\"sealed\":{},\"shares\":{},\"threshold\":{},\"unseal_progress\":{},\"auto_unseal\":{},\"auto_unseal_mode\":{}}}",
+    "{{\"status\":\"ok\",\"version\":{},\"initialized\":{},\"sealed\":{},\"shares\":{},\"threshold\":{},\"unseal_progress\":{},\"auto_unseal\":{},\"auto_unseal_mode\":{}}}",
+    json.write_string(arena, dial_version()),
     init_s,
     seal_s,
     shn,
@@ -948,7 +962,7 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
         empty_tc := TotpCode{}
         tcode = (totp_now(arena, it.totp_secret) catch empty_tc).code
       }
-      try send_json(res, 200, strings.format(arena, "{{\"id\":{},\"title\":{},\"username\":{},\"url\":{},\"secret\":{},\"totp_code\":{},\"notes\":{}}}", json.write_string(arena, it.id), json.write_string(arena, it.title), json.write_string(arena, it.username), json.write_string(arena, it.url), json.write_string(arena, it.secret), json.write_string(arena, tcode), json.write_string(arena, it.notes)))
+      try send_json(res, 200, strings.format(arena, "{{\"id\":{},\"title\":{},\"username\":{},\"url\":{},\"folder\":{},\"secret\":{},\"totp_secret\":{},\"totp_code\":{},\"notes\":{}}}", json.write_string(arena, it.id), json.write_string(arena, it.title), json.write_string(arena, it.username), json.write_string(arena, it.url), json.write_string(arena, it.folder), json.write_string(arena, it.secret), json.write_string(arena, it.totp_secret), json.write_string(arena, tcode), json.write_string(arena, it.notes)))
       return
     }
   }
@@ -959,7 +973,7 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
 // Paths a sealed vault still answers: health, init, unseal, seal and the static console
 // page (which only shows the unseal form until the vault opens).
 fn sealed_exempt(path: str) bool {
-  return bytes.equal(path, "/v1/sys/health") || bytes.equal(path, "/v1/sys/init") || bytes.equal(path, "/v1/sys/unseal") || bytes.equal(path, "/v1/sys/seal") || bytes.equal(path, "/ui") || bytes.equal(path, "/ui/")
+  return bytes.equal(path, "/v1/sys/health") || bytes.equal(path, "/v1/sys/init") || bytes.equal(path, "/v1/sys/unseal") || bytes.equal(path, "/v1/sys/seal") || bytes.equal(path, "/ui") || bytes.equal(path, "/ui/") || bytes.equal(path, "/ui/style.css")
 }
 
 // The one seal gate: while sealed, every route except sealed_exempt answers 503 before

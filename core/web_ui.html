@@ -1,598 +1,1666 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-app="dial">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Dial — Secrets, KMS, PKI &amp; Password Vault</title>
+<link rel="stylesheet" href="/ui/style.css" />
 <style>
-  :root {
-    --bg: #0b0f17; --panel: #121826; --panel2: #182032; --border: #263147;
-    --text: #e6edf7; --muted: #8fa0bc; --accent: #58a6ff; --green: #3fb950;
-    --red: #f85149; --amber: #d29922; --purple: #a371f7; --term: #070a10;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
-  header { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; background: var(--panel); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10; }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
-  .badge { font-size: 11px; padding: 2px 8px; border-radius: 99px; font-weight: 600; background: #1e2d4a; color: var(--accent); border: 1px solid #2b4470; display: inline-block; }
-  .badge.ok { background: #132c1d; color: var(--green); border-color: #215736; }
-  .badge.err { background: #361618; color: var(--red); border-color: #6b2429; }
-  .badge.warn { background: #33270d; color: var(--amber); border-color: #644b15; }
-  nav { display: flex; gap: 6px; padding: 10px 24px; background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
-  nav button { background: transparent; color: var(--muted); border: 1px solid transparent; padding: 7px 14px; border-radius: 7px; cursor: pointer; font-weight: 600; font-size: 13px; }
-  nav button.active { background: var(--panel2); color: var(--text); border-color: var(--border); }
-  nav button:hover { color: var(--text); }
-  main { max-width: 1360px; margin: 22px auto; padding: 0 24px 60px; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; }
-  .card h3 { margin: 0 0 10px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 18px; }
-  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-  @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
-  .stat { font-size: 26px; font-weight: 700; }
-  .sub { font-size: 12px; color: var(--muted); }
-  .mono { font-family: var(--mono); font-size: 12px; }
-  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; margin-bottom: 18px; }
-  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 13px; }
-  th { background: var(--panel2); color: var(--muted); font-size: 11px; text-transform: uppercase; }
-  tr:last-child td { border-bottom: none; }
-  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  input, select, textarea { background: var(--bg); color: var(--text); border: 1px solid var(--border); padding: 8px 11px; border-radius: 7px; font-size: 13px; }
-  textarea { width: 100%; min-height: 90px; font-family: var(--mono); font-size: 12px; }
-  .btn { background: var(--panel2); color: var(--text); border: 1px solid var(--border); padding: 6px 11px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600; }
-  .btn:hover { border-color: var(--accent); color: var(--accent); }
-  .btn.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
-  .btn.primary:hover { background: #388bfd; color: #fff; }
-  .btn.success { background: #1c6b35; border-color: #2ea043; color: #fff; }
-  .btn.danger { border-color: #6b2429; color: var(--red); }
-  .btn.danger:hover { background: #361618; }
-  .hidden { display: none !important; }
-  .totp-pill { display: inline-flex; align-items: center; gap: 8px; background: #10243d; border: 1px solid #264d7d; padding: 4px 10px; border-radius: 8px; font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--accent); cursor: pointer; }
-  .totp-sec { font-size: 11px; color: var(--muted); font-weight: 600; }
-  .box { max-width: 480px; margin: 70px auto; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 26px; }
-  .toast { position: fixed; bottom: 20px; right: 20px; background: var(--panel2); border: 1px solid var(--border); padding: 11px 16px; border-radius: 8px; font-size: 13px; box-shadow: 0 8px 30px rgba(0,0,0,0.45); z-index: 99; max-width: 520px; }
-  pre { background: var(--term); border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow: auto; font-family: var(--mono); font-size: 12px; max-height: 260px; white-space: pre-wrap; word-break: break-all; }
+  .auth-box.wide { max-width: 600px; }
+  .auth-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--k-line); }
+  .preset.active { background: var(--k-accent-soft); color: var(--k-accent); border-color: var(--k-accent-line); font-weight: 700; }
+  .input-group { display: flex; gap: 6px; align-items: stretch; }
+  .input-group input { flex: 1; min-width: 0; }
+  .share-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; background: var(--k-code); border: 1px solid var(--k-line); border-radius: var(--k-radius-sm); }
+  .share-row code { background: none; padding: 0; overflow-wrap: anywhere; font-size: 11.5px; }
+  .inline-err { color: var(--k-bad); font-size: 12.5px; font-weight: 600; }
+  .sb-status { display: flex; flex-wrap: wrap; gap: 5px; padding: 0 4px 10px; }
+  .sb-user { background: var(--k-raised); border: 1px solid var(--k-line); border-radius: var(--k-radius-sm); padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+  .sb-user-sub { font-weight: 700; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sb-user-pol { font-family: var(--k-mono); font-size: 11px; color: var(--k-fg-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .actions-cell { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+  .totp-pill.expiring { border-color: var(--k-warn-line); background: var(--k-warn-soft); color: var(--k-warn); }
+  .pill-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .reveal-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 16px; align-items: center; font-size: 13px; }
+  .reveal-grid dt { color: var(--k-fg-faint); font-weight: 600; }
+  .reveal-grid dd { margin: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; overflow-wrap: anywhere; }
+  .progress-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--k-fg-soft); margin-bottom: 4px; }
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">
-    <span>DIAL</span>
-    <span class="badge">Secrets · KMS · PKI · Vault</span>
-    <span id="hdr-seal" class="badge warn">checking…</span>
-    <span id="hdr-auto" class="badge hidden"></span>
-  </div>
-  <div class="row">
-    <button id="btn-seal" class="btn danger hidden" onclick="sealVault()">Seal Vault</button>
-    <button id="btn-refresh" class="btn hidden" onclick="refreshAll()">Refresh</button>
-    <button id="btn-logout" class="btn hidden" onclick="logout()">Sign out</button>
-  </div>
-</header>
 
-<div id="view-unseal" class="box hidden">
-  <h2 style="margin:0 0 8px;">Unseal Dial Vault</h2>
-  <p id="unseal-msg" class="sub" style="margin:0 0 16px;line-height:1.5;">Vault is sealed. Provide Shamir key shares to reconstruct the master key in memory.</p>
-  <div id="unseal-form" class="row" style="flex-direction:column;align-items:stretch;gap:10px;">
-    <input id="inp-share" type="password" placeholder="dial-share-v1:1:..." onkeydown="if(event.key==='Enter')submitShare()" />
-    <button class="btn primary" onclick="submitShare()">Submit Shamir Share</button>
-    <div id="unseal-err" class="sub" style="color:var(--red)"></div>
-  </div>
-  <div id="init-form" class="hidden" style="margin-top:14px;">
-    <div class="row" style="margin-bottom:10px;">
-      <label class="sub">Shares: <input id="init-n" type="number" value="5" min="1" max="15" style="width:70px;" /></label>
-      <label class="sub">Threshold: <input id="init-k" type="number" value="3" min="1" max="15" style="width:70px;" /></label>
+<!-- INITIALIZE VAULT VIEW -->
+<div id="view-init" class="auth-wrap hidden">
+  <div class="auth-box wide">
+    <div class="auth-head">
+      <div class="brand-left">
+        <span class="brand-mark">di</span>
+        <span>Dial</span>
+        <span class="ver js-ver"></span>
+      </div>
+      <span class="badge warn">Uninitialized</span>
     </div>
-    <button class="btn success" style="width:100%;" onclick="initVault()">Initialize New Vault</button>
-    <pre id="init-output" class="hidden" style="margin-top:12px;"></pre>
+    <h2>Initialize Dial Vault</h2>
+    <p>Generate Shamir secret sharing keys and the initial root bearer token. The master key is split across recovery shares and never stored on disk.</p>
+    <div id="init-form-wrap" class="stack">
+      <div class="form-grid">
+        <label class="field">
+          Total Shares (1–255)
+          <input id="init-n" type="number" value="5" min="1" max="255" />
+        </label>
+        <label class="field">
+          Unseal Threshold (1–shares)
+          <input id="init-k" type="number" value="3" min="1" max="255" />
+        </label>
+      </div>
+      <button id="btn-init-vault" class="btn primary" type="button">Initialize New Vault</button>
+      <div id="init-err" class="inline-err"></div>
+    </div>
+    <div id="init-output" class="stack hidden" style="margin-top:14px;">
+      <div class="banner">
+        <div>
+          <div class="banner-title">Save these credentials immediately</div>
+          <div class="banner-sub">The root token and Shamir recovery shares are shown only once and cannot be retrieved later.</div>
+        </div>
+      </div>
+      <div class="stack">
+        <div class="nav-label" style="padding:2px 0;">Root Bearer Token</div>
+        <div class="share-row">
+          <code id="init-root-tok"></code>
+          <button class="btn sm" type="button" data-action="copy-el" data-target="init-root-tok" data-label="root token">Copy</button>
+        </div>
+      </div>
+      <div class="stack">
+        <div class="nav-label" style="padding:2px 0;">Shamir Recovery Shares</div>
+        <div id="init-shares-list" class="stack"></div>
+      </div>
+      <div class="row" style="justify-content:space-between;margin-top:6px;">
+        <button id="btn-init-copy-all" class="btn" type="button">Copy All Recovery Info</button>
+        <button id="btn-init-continue" class="btn primary" type="button">Continue to Console</button>
+      </div>
+    </div>
+    <div class="theme-row" style="margin-top:18px;">
+      <button type="button" data-theme-btn="dark">Dark</button>
+      <button type="button" data-theme-btn="light">Light</button>
+      <button type="button" data-theme-btn="warm">Warm</button>
+    </div>
   </div>
 </div>
 
-<div id="view-login" class="box hidden">
-  <h2 style="margin:0 0 8px;">Sign in to Dial</h2>
-  <p class="sub" style="margin:0 0 16px;line-height:1.5;">Enter your Dial bearer token (<code>dlt1...</code> or root token). Stored in <code>sessionStorage</code> only.</p>
-  <div class="row" style="flex-direction:column;align-items:stretch;gap:10px;">
-    <input id="inp-token" type="password" placeholder="Dial token..." onkeydown="if(event.key==='Enter')login()" />
-    <button class="btn primary" onclick="login()">Unlock Console</button>
-    <div id="login-err" class="sub" style="color:var(--red)"></div>
+<!-- UNSEAL VAULT VIEW -->
+<div id="view-unseal" class="auth-wrap hidden">
+  <div class="auth-box">
+    <div class="auth-head">
+      <div class="brand-left">
+        <span class="brand-mark">di</span>
+        <span>Dial</span>
+        <span class="ver js-ver"></span>
+      </div>
+      <span id="unseal-badge" class="badge bad">SEALED</span>
+    </div>
+    <h2>Unseal Dial Vault</h2>
+    <p id="unseal-msg">Vault is sealed. Submit Shamir key shares to reconstruct the master key in memory.</p>
+    <div style="margin-bottom:14px;">
+      <div class="progress-meta">
+        <span>Unseal progress</span>
+        <span id="unseal-prog-text" class="mono">0 / 3</span>
+      </div>
+      <div class="bar"><span id="unseal-bar" style="width:0%"></span></div>
+    </div>
+    <div class="stack">
+      <label class="field">
+        Shamir Recovery Share
+        <input id="inp-share" type="password" autocomplete="off" placeholder="dial-share-v1:1:..." />
+      </label>
+      <button id="btn-submit-share" class="btn primary" type="button">Submit Shamir Share</button>
+      <div id="unseal-err" class="inline-err"></div>
+    </div>
+    <div class="theme-row" style="margin-top:18px;">
+      <button type="button" data-theme-btn="dark">Dark</button>
+      <button type="button" data-theme-btn="light">Light</button>
+      <button type="button" data-theme-btn="warm">Warm</button>
+    </div>
   </div>
 </div>
 
-<div id="view-app" class="hidden">
-  <nav>
-    <button class="active" data-tab="vault" onclick="switchTab('vault')">Passwords &amp; 2FA TOTP</button>
-    <button data-tab="kv" onclick="switchTab('kv')">KV Secrets</button>
-    <button data-tab="transit" onclick="switchTab('transit')">Transit KMS</button>
-    <button data-tab="pki" onclick="switchTab('pki')">Internal PKI CA</button>
-    <button data-tab="audit" onclick="switchTab('audit')">Tokens &amp; Audit</button>
-  </nav>
-  <main>
-    <section id="tab-vault">
-      <div class="card">
-        <h3>Add Login / 2FA Item</h3>
-        <div class="row" style="margin-bottom:8px;">
-          <input id="v-title" placeholder="Title (e.g. GitHub)" />
-          <input id="v-user" placeholder="Username / Email" />
-          <input id="v-url" placeholder="https://github.com" />
-          <input id="v-folder" placeholder="Folder (e.g. Personal)" value="General" style="width:150px;" />
-        </div>
-        <div class="row">
-          <input id="v-pass" type="password" placeholder="Password" style="flex:1;min-width:200px;" />
-          <button class="btn" onclick="genPassInto('v-pass')">Generate 24-char</button>
-          <input id="v-totp" placeholder="2FA TOTP Base32 or otpauth:// URI (optional)" style="flex:1;min-width:220px;" />
-          <button class="btn primary" onclick="addVaultItem()">Save Item</button>
-        </div>
+<!-- SIGN IN VIEW -->
+<div id="view-login" class="auth-wrap hidden">
+  <div class="auth-box">
+    <div class="auth-head">
+      <div class="brand-left">
+        <span class="brand-mark">di</span>
+        <span>Dial</span>
+        <span class="ver js-ver"></span>
       </div>
-      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-        <input id="v-search" placeholder="Search passwords &amp; TOTP..." oninput="renderVault()" style="min-width:280px;" />
-        <span id="v-count" class="sub"></span>
+      <div class="row" style="gap:5px;">
+        <span class="badge ok">UNSEALED</span>
+        <span id="login-auto-badge" class="badge info hidden"></span>
       </div>
-      <table>
-        <thead><tr><th>Title</th><th>Username</th><th>URL</th><th>2FA TOTP (Live)</th><th>Actions</th></tr></thead>
-        <tbody id="tbl-vault"></tbody>
-      </table>
-    </section>
+    </div>
+    <h2>Sign in to Dial</h2>
+    <p>Enter your Dial bearer token (<code>dlt1...</code> or root token). Stored in <code>sessionStorage</code> for this browser tab only.</p>
+    <div class="stack">
+      <label class="field">
+        Bearer Token
+        <input id="inp-token" type="password" autocomplete="off" placeholder="dlt1..." />
+      </label>
+      <button id="btn-login" class="btn primary" type="button">Unlock Console</button>
+      <div id="login-err" class="inline-err"></div>
+    </div>
+    <div class="theme-row" style="margin-top:18px;">
+      <button type="button" data-theme-btn="dark">Dark</button>
+      <button type="button" data-theme-btn="light">Light</button>
+      <button type="button" data-theme-btn="warm">Warm</button>
+    </div>
+  </div>
+</div>
 
-    <section id="tab-kv" class="hidden">
-      <div class="card">
-        <h3>Write Versioned KV Secret</h3>
-        <div class="row">
-          <input id="kv-ns" placeholder="Namespace" value="prod" style="width:130px;" />
-          <input id="kv-path" placeholder="Path (e.g. api/db_url)" style="min-width:220px;" />
-          <input id="kv-val" type="password" placeholder="Secret value..." style="flex:1;min-width:220px;" />
-          <button class="btn" onclick="genPassInto('kv-val')">Generate</button>
-          <input id="kv-ttl" type="number" placeholder="TTL secs (0=none)" value="0" style="width:140px;" />
-          <button class="btn primary" onclick="putKv()">Save Secret</button>
+<!-- MAIN CONSOLE SHELL -->
+<div id="view-app" class="shell hidden">
+  <aside class="sidebar">
+    <div>
+      <div class="brand-row">
+        <div class="brand-left">
+          <span class="brand-mark">di</span>
+          <span>Dial</span>
         </div>
+        <span class="ver js-ver"></span>
       </div>
-      <div class="row" style="margin-bottom:10px;">
-        <input id="kv-list-ns" placeholder="Namespace to list (admin: blank lists all)" style="min-width:280px;" onkeydown="if (event.key === 'Enter') refreshAll()" />
-        <button class="btn" onclick="refreshAll()">List</button>
+      <div class="sb-status">
+        <span id="sb-seal" class="badge ok">UNSEALED</span>
+        <span id="sb-auto" class="badge info hidden"></span>
       </div>
-      <table>
-        <thead><tr><th>Namespace / Path</th><th>Version</th><th>TTL / Expiry</th><th>Updated By</th><th>Actions</th></tr></thead>
-        <tbody id="tbl-kv"></tbody>
-      </table>
-    </section>
+      <div class="nav-group">
+        <div class="nav-label">Secrets &amp; Crypto</div>
+        <button class="nav-item active" type="button" data-tab="vault">
+          <span>Vault &amp; 2FA</span>
+          <span id="cnt-vault" class="nav-count">0</span>
+        </button>
+        <button class="nav-item" type="button" data-tab="kv">
+          <span>KV Secrets</span>
+          <span id="cnt-kv" class="nav-count">0</span>
+        </button>
+        <button class="nav-item" type="button" data-tab="transit">
+          <span>Transit KMS</span>
+          <span id="cnt-transit" class="nav-count">0</span>
+        </button>
+        <button class="nav-item" type="button" data-tab="pki">
+          <span>Internal PKI CA</span>
+          <span id="cnt-pki" class="nav-count">0</span>
+        </button>
+        <div class="nav-label">Access &amp; Audit</div>
+        <button class="nav-item" type="button" data-tab="audit">
+          <span>Tokens &amp; Audit</span>
+          <span id="cnt-tokens" class="nav-count">0</span>
+        </button>
+      </div>
+    </div>
 
-    <section id="tab-transit" class="hidden">
-      <div class="split">
-        <div class="card">
-          <h3>Transit KMS Keys (Vault-Compatible)</h3>
-          <div class="row" style="margin-bottom:12px;">
-            <input id="tk-name" placeholder="Key name (e.g. desk-kek)" />
-            <select id="tk-type">
-              <option value="chacha20-poly1305">chacha20-poly1305 (AEAD)</option>
-              <option value="ed25519">ed25519 (Signing)</option>
-            </select>
-            <button class="btn primary" onclick="createTransitKey()">Create Key</button>
-          </div>
-          <table>
-            <thead><tr><th>Key Name</th><th>Type</th><th>Latest Ver</th><th>Actions</th></tr></thead>
-            <tbody id="tbl-transit"></tbody>
-          </table>
+    <div class="sidebar-foot">
+      <div class="sb-user">
+        <div class="row" style="justify-content:space-between;gap:6px;">
+          <span id="sb-subject" class="sb-user-sub">—</span>
+          <span id="sb-role-badge" class="badge accent">token</span>
         </div>
-        <div class="card">
-          <h3>Live Encrypt / Decrypt / Rewrap Tester</h3>
-          <div class="row" style="margin-bottom:8px;">
-            <input id="tr-key" placeholder="Key name (e.g. desk-kek)" style="flex:1;" />
-          </div>
-          <textarea id="tr-in" placeholder="Plaintext (or vault:v1:... ciphertext for decrypt/rewrap)"></textarea>
-          <div class="row" style="margin:8px 0;">
-            <button class="btn primary" onclick="transitOp('encrypt')">Encrypt</button>
-            <button class="btn" onclick="transitOp('decrypt')">Decrypt</button>
-            <button class="btn success" onclick="transitOp('rewrap')">Rewrap to Latest</button>
-          </div>
-          <pre id="tr-out">(output appears here)</pre>
-        </div>
+        <div id="sb-policies" class="sb-user-pol" title="">—</div>
       </div>
-    </section>
+      <div class="theme-row">
+        <button type="button" data-theme-btn="dark">Dark</button>
+        <button type="button" data-theme-btn="light">Light</button>
+        <button type="button" data-theme-btn="warm">Warm</button>
+      </div>
+      <div class="row" style="gap:5px;">
+        <button id="sb-refresh" class="btn sm" style="flex:1;" type="button">Refresh</button>
+        <button id="sb-seal-btn" class="btn sm danger" type="button">Seal</button>
+        <button id="sb-logout" class="btn sm" type="button">Sign out</button>
+      </div>
+    </div>
+  </aside>
 
-    <section id="tab-pki" class="hidden">
-      <div class="split">
-        <div class="card">
-          <h3>Internal Root Certificate Authority (Ed25519 X.509 v3)</h3>
-          <div class="row" style="margin-bottom:10px;">
-            <input id="ca-cn" placeholder="CA Common Name" value="Dial Internal Root CA" style="flex:1;" />
-            <button class="btn primary" onclick="initCa()">Init / Rotate CA</button>
-          </div>
-          <pre id="ca-pem">(no CA initialized yet)</pre>
-        </div>
-        <div class="card">
-          <h3>Issue Short-Lived TLS / mTLS Certificate</h3>
-          <div class="row" style="margin-bottom:8px;">
-            <input id="cert-cn" placeholder="CN (e.g. api.home.arpa)" style="flex:1;" />
-            <input id="cert-ttl" type="number" value="86400" style="width:120px;" />
-          </div>
-          <div class="row" style="margin-bottom:8px;">
-            <input id="cert-sans" placeholder="SANs comma-separated (e.g. api.home.arpa,localhost)" style="flex:1;" />
-            <button class="btn success" onclick="issueCert()">Issue Cert</button>
-          </div>
-          <pre id="cert-out">(issued certificate &amp; private key PEM appear here)</pre>
-        </div>
+  <div class="content">
+    <header class="topbar">
+      <div class="topbar-title">
+        <h1 id="page-title">Vault &amp; 2FA</h1>
+        <span id="page-subtitle" class="badge">Personal encrypted passwords &amp; RFC 6238 TOTP</span>
       </div>
-      <table>
-        <thead><tr><th>Serial</th><th>Common Name</th><th>SANs</th><th>Fingerprint</th><th>Expires</th><th>Status</th><th>Actions</th></tr></thead>
-        <tbody id="tbl-certs"></tbody>
-      </table>
-    </section>
+      <div class="topbar-actions">
+        <button id="top-refresh" class="btn" type="button">Refresh</button>
+        <button id="top-seal" class="btn danger" type="button">Seal Vault</button>
+        <button id="top-logout" class="btn" type="button">Sign out</button>
+      </div>
+    </header>
 
-    <section id="tab-audit" class="hidden">
-      <div class="card">
-        <h3>Mint Path-Scoped RBAC Token</h3>
-        <div class="row">
-          <input id="tok-sub" placeholder="Subject (blank: a new one of its own)" />
-          <label class="sub" title="Tokens with the same subject share its personal vault items"><input id="tok-shared" type="checkbox" /> shared subject</label>
-          <input id="tok-pol" placeholder="Policies (e.g. read:prod/,transit)" value="read,transit" style="min-width:240px;" />
-          <input id="tok-ttl" type="number" value="86400" style="width:120px;" />
-          <button class="btn primary" onclick="mintToken()">Mint Token</button>
+    <main class="body">
+      <!-- TAB 1: VAULT & 2FA -->
+      <section id="tab-vault" class="stack">
+        <div class="card">
+          <div class="card-hd">
+            <h3 id="vault-form-title">Add Login / 2FA Item</h3>
+            <button id="v-cancel-edit" class="btn sm hidden" type="button">Cancel Edit</button>
+          </div>
+          <div class="card-bd stack">
+            <div class="form-grid">
+              <label class="field">
+                Title *
+                <input id="v-title" type="text" placeholder="e.g. GitHub" />
+              </label>
+              <label class="field">
+                Username / Email
+                <input id="v-user" type="text" placeholder="alice@example.com" />
+              </label>
+              <label class="field">
+                URL
+                <input id="v-url" type="url" placeholder="https://github.com" />
+              </label>
+              <label class="field">
+                Folder
+                <input id="v-folder" type="text" value="General" placeholder="General" />
+              </label>
+            </div>
+            <div class="form-grid">
+              <label class="field">
+                Password / Secret
+                <div class="input-group">
+                  <input id="v-pass" type="password" autocomplete="new-password" placeholder="Password..." />
+                  <button class="btn sm" type="button" data-action="toggle-pw" data-target="v-pass">Show</button>
+                  <button class="btn sm" type="button" data-action="gen-pw" data-target="v-pass">24-char</button>
+                </div>
+              </label>
+              <label class="field">
+                2FA TOTP Secret or otpauth:// URI
+                <input id="v-totp" type="text" autocomplete="off" placeholder="Base32 secret or otpauth://totp/..." />
+              </label>
+            </div>
+            <div class="form-grid">
+              <label class="field full">
+                Notes (optional)
+                <input id="v-notes" type="text" placeholder="Recovery hints, account notes..." />
+              </label>
+            </div>
+            <div class="row" style="justify-content:space-between;">
+              <div id="v-form-err" class="inline-err"></div>
+              <button id="v-save-btn" class="btn primary" type="button">Save Item</button>
+            </div>
+          </div>
         </div>
-        <pre id="tok-out" class="hidden" style="margin-top:10px;"></pre>
-      </div>
-      <table>
-        <thead><tr><th>Token ID</th><th>Subject</th><th>Policies</th><th>Expires</th><th>Status</th><th>Actions</th></tr></thead>
-        <tbody id="tbl-tokens"></tbody>
-      </table>
-      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-        <h3 style="margin:0;font-size:14px;">HMAC-SHA256 Tamper-Evident Audit Chain</h3>
-        <button class="btn primary" onclick="verifyAudit()">Verify Audit Chain</button>
-      </div>
-      <div id="audit-banner" class="card hidden"></div>
-      <table>
-        <thead><tr><th>ID</th><th>Subject</th><th>Action</th><th>Path</th><th>Outcome</th><th>Detail</th><th>Entry Hash</th></tr></thead>
-        <tbody id="tbl-audit"></tbody>
-      </table>
-    </section>
-  </main>
+
+        <div id="vault-reveal-card" class="card hidden">
+          <div class="card-hd">
+            <h3 id="vr-heading">Revealed Item</h3>
+            <button id="vr-close" class="btn sm" type="button">Hide</button>
+          </div>
+          <div class="card-bd">
+            <dl id="vr-body" class="reveal-grid"></dl>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>Stored Credentials</h3>
+            <div class="row">
+              <input id="v-search" type="text" placeholder="Search title, user, URL, folder..." style="min-width:240px;" />
+              <span id="v-count" class="badge">0 items</span>
+            </div>
+          </div>
+          <div class="card-bd" style="padding-bottom:10px;border-bottom:1px solid var(--k-line);">
+            <div id="v-folders" class="pill-bar"></div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Title &amp; Folder</th>
+                  <th>Username</th>
+                  <th>URL</th>
+                  <th>2FA TOTP (Live)</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-vault"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: KV SECRETS -->
+      <section id="tab-kv" class="stack hidden">
+        <div class="card">
+          <div class="card-hd">
+            <h3>Write Versioned KV Secret</h3>
+          </div>
+          <div class="card-bd stack">
+            <div class="form-grid">
+              <label class="field">
+                Namespace
+                <input id="kv-ns" type="text" value="default" placeholder="default" />
+              </label>
+              <label class="field">
+                Path *
+                <input id="kv-path" type="text" placeholder="api/db_url" />
+              </label>
+              <label class="field">
+                TTL Seconds (0 = permanent)
+                <input id="kv-ttl" type="number" value="0" min="0" />
+              </label>
+            </div>
+            <div class="form-grid">
+              <label class="field full">
+                Secret Value
+                <div class="input-group">
+                  <input id="kv-val" type="password" autocomplete="new-password" placeholder="Secret value..." />
+                  <button class="btn sm" type="button" data-action="toggle-pw" data-target="kv-val">Show</button>
+                  <button class="btn sm" type="button" data-action="gen-pw" data-target="kv-val">24-char</button>
+                </div>
+              </label>
+            </div>
+            <div class="row" style="justify-content:space-between;">
+              <div id="kv-form-err" class="inline-err"></div>
+              <button id="btn-kv-save" class="btn primary" type="button">Save Secret</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="kv-inspector" class="card hidden">
+          <div class="card-hd">
+            <h3 id="kv-insp-title">Secret Inspector</h3>
+            <button id="kv-insp-close" class="btn sm" type="button">Close</button>
+          </div>
+          <div class="card-bd stack">
+            <div id="kv-insp-val-wrap" class="stack hidden">
+              <div class="row" style="justify-content:space-between;">
+                <span id="kv-insp-meta" class="badge accent"></span>
+                <button id="kv-insp-copy" class="btn sm primary" type="button">Copy Value</button>
+              </div>
+              <pre id="kv-insp-val" class="codebox"></pre>
+            </div>
+            <div id="kv-insp-vers-wrap" class="stack hidden">
+              <div class="nav-label" style="padding:0;">Version History</div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th>Version</th><th>Created By</th><th>Created At</th><th>Actions</th></tr>
+                  </thead>
+                  <tbody id="tbl-kv-vers"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>KV Secrets</h3>
+            <div class="row">
+              <input id="kv-list-ns" type="text" placeholder="Namespace (blank = all for admin)" style="min-width:250px;" />
+              <button id="btn-kv-list" class="btn" type="button">List</button>
+            </div>
+          </div>
+          <div class="card-bd" style="padding-bottom:10px;border-bottom:1px solid var(--k-line);">
+            <div id="kv-ns-pills" class="pill-bar">
+              <span class="faint">Namespaces:</span>
+              <button class="preset active" type="button" data-kv-ns="">All (admin)</button>
+              <button class="preset" type="button" data-kv-ns="default">default</button>
+              <button class="preset" type="button" data-kv-ns="homelab">homelab</button>
+              <button class="preset" type="button" data-kv-ns="cloudlab">cloudlab</button>
+              <button class="preset" type="button" data-kv-ns="prod">prod</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Namespace / Path</th>
+                  <th>Version</th>
+                  <th>TTL / Expiry</th>
+                  <th>Updated By</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-kv"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: TRANSIT KMS -->
+      <section id="tab-transit" class="stack hidden">
+        <div class="card">
+          <div class="card-hd">
+            <h3>Transit KMS Keys (Vault-Compatible)</h3>
+          </div>
+          <div class="card-bd stack" style="border-bottom:1px solid var(--k-line);">
+            <div class="form-grid">
+              <label class="field">
+                Key Name *
+                <input id="tk-name" type="text" placeholder="e.g. desk-kek or release-signer" />
+              </label>
+              <label class="field">
+                Key Type / Cipher
+                <select id="tk-type">
+                  <option value="chacha20-poly1305">chacha20-poly1305 (AEAD Encrypt/Decrypt)</option>
+                  <option value="ed25519">ed25519 (Digital Sign/Verify)</option>
+                </select>
+              </label>
+              <div>
+                <button id="btn-tk-create" class="btn primary" type="button">Create Key</button>
+              </div>
+            </div>
+            <div id="tk-err" class="inline-err"></div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Key Name</th>
+                  <th>Type</th>
+                  <th>Latest Version</th>
+                  <th>Last Rotated</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-transit"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="split">
+          <div class="card">
+            <div class="card-hd">
+              <h3>Encrypt / Decrypt / Rewrap Playground</h3>
+              <span class="badge">AEAD</span>
+            </div>
+            <div class="card-bd stack">
+              <label class="field">
+                Encryption Key Name
+                <input id="tr-key" type="text" list="dl-aead-keys" placeholder="Select or type AEAD key name..." />
+                <datalist id="dl-aead-keys"></datalist>
+              </label>
+              <label class="field">
+                Plaintext (for Encrypt) or <code>vault:vN:...</code> Ciphertext (for Decrypt / Rewrap)
+                <textarea id="tr-in" placeholder="Enter plaintext or vault:v1:... ciphertext"></textarea>
+              </label>
+              <div class="row">
+                <button class="btn primary" type="button" data-transit-op="encrypt">Encrypt</button>
+                <button class="btn" type="button" data-transit-op="decrypt">Decrypt</button>
+                <button class="btn success" type="button" data-transit-op="rewrap">Rewrap to Latest</button>
+                <button id="btn-tr-swap" class="btn sm" type="button">Use Output as Input</button>
+                <button class="btn sm" type="button" data-action="copy-el" data-target="tr-out" data-label="transit output">Copy</button>
+              </div>
+              <pre id="tr-out" class="codebox">(output appears here)</pre>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-hd">
+              <h3>Sign / Verify Playground</h3>
+              <span class="badge">Ed25519</span>
+            </div>
+            <div class="card-bd stack">
+              <label class="field">
+                Signing Key Name
+                <input id="ts-key" type="text" list="dl-sign-keys" placeholder="Select or type ed25519 key name..." />
+                <datalist id="dl-sign-keys"></datalist>
+              </label>
+              <label class="field">
+                Message Input (UTF-8, base64-encoded automatically)
+                <textarea id="ts-in" placeholder="Message payload to sign or verify..."></textarea>
+              </label>
+              <label class="field">
+                Signature (<code>vault:v1:...</code> — filled automatically on Sign)
+                <input id="ts-sig" type="text" class="mono" placeholder="vault:v1:..." />
+              </label>
+              <div class="row">
+                <button id="btn-ts-sign" class="btn primary" type="button">Sign Message</button>
+                <button id="btn-ts-verify" class="btn success" type="button">Verify Signature</button>
+                <button id="btn-ts-copy-sig" class="btn sm" type="button">Copy Signature</button>
+                <span id="ts-status" class="badge hidden"></span>
+              </div>
+              <pre id="ts-out" class="codebox">(signature or verification result appears here)</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: INTERNAL PKI CA -->
+      <section id="tab-pki" class="stack hidden">
+        <div class="split">
+          <div class="card">
+            <div class="card-hd">
+              <h3>Root Certificate Authority (Ed25519 X.509 v3)</h3>
+              <span id="ca-status-badge" class="badge warn">Checking...</span>
+            </div>
+            <div class="card-bd stack">
+              <dl id="ca-meta" class="kv-dl">
+                <dt>Common Name</dt><dd id="ca-meta-cn" class="mono">—</dd>
+                <dt>SHA-256 Fingerprint</dt><dd id="ca-meta-fp" class="mono">—</dd>
+                <dt>Public Key (b64)</dt><dd id="ca-meta-pub" class="mono">—</dd>
+              </dl>
+              <div class="row">
+                <button id="btn-ca-copy" class="btn sm" type="button" disabled>Copy Root CA PEM</button>
+                <button id="btn-ca-dl" class="btn sm" type="button" disabled>Download root-ca.pem</button>
+              </div>
+              <details class="panel">
+                <summary>View Root CA Certificate PEM</summary>
+                <div class="card-bd">
+                  <pre id="ca-pem" class="codebox">(no CA initialized yet)</pre>
+                </div>
+              </details>
+              <fieldset class="stack">
+                <legend>Initialize / Replace Root CA</legend>
+                <div class="form-grid">
+                  <label class="field">
+                    Common Name
+                    <input id="ca-cn" type="text" value="Dial Internal Root CA" />
+                  </label>
+                  <label class="field">
+                    TTL Days (1–36500)
+                    <input id="ca-days" type="number" value="3650" min="1" max="36500" />
+                  </label>
+                </div>
+                <div class="row" style="justify-content:space-between;">
+                  <label class="check-lbl" title="Replacing an existing CA invalidates chains for previously issued certificates">
+                    <input id="ca-force" type="checkbox" />
+                    Force replace existing CA
+                  </label>
+                  <button id="btn-ca-init" class="btn primary" type="button">Initialize Root CA</button>
+                </div>
+                <div id="ca-err" class="inline-err"></div>
+              </fieldset>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-hd">
+              <h3>Issue Short-Lived TLS / mTLS Certificate</h3>
+            </div>
+            <div class="card-bd stack">
+              <div class="form-grid">
+                <label class="field">
+                  Common Name *
+                  <input id="cert-cn" type="text" placeholder="api.home.arpa" />
+                </label>
+                <label class="field">
+                  TTL Seconds
+                  <input id="cert-ttl" type="number" value="86400" min="1" />
+                </label>
+              </div>
+              <label class="field">
+                DNS SANs (comma-separated, optional)
+                <input id="cert-sans" type="text" placeholder="api.home.arpa, localhost" />
+              </label>
+              <div class="row" style="justify-content:space-between;">
+                <div id="cert-err" class="inline-err"></div>
+                <button id="btn-cert-issue" class="btn success" type="button">Issue Certificate</button>
+              </div>
+              <div id="cert-result" class="stack hidden">
+                <div class="row" style="justify-content:space-between;">
+                  <span id="cert-res-meta" class="badge ok"></span>
+                  <div class="row">
+                    <button id="btn-copy-cert" class="btn sm" type="button">Copy Cert</button>
+                    <button id="btn-copy-key" class="btn sm" type="button">Copy Key</button>
+                    <button id="btn-dl-cert" class="btn sm" type="button">Download Bundle</button>
+                  </div>
+                </div>
+                <pre id="cert-out" class="codebox"></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>Issue Door Zero-Trust Access Certificate</h3>
+            <span class="badge">dial-access-cert-v1</span>
+          </div>
+          <div class="card-bd stack">
+            <div class="form-grid">
+              <label class="field">
+                Subject (blank = your token subject)
+                <input id="ac-sub" type="text" placeholder="alice" />
+              </label>
+              <label class="field">
+                Principal (blank = subject)
+                <input id="ac-princ" type="text" placeholder="deploy" />
+              </label>
+              <label class="field">
+                Targets (comma-separated, optional)
+                <input id="ac-targets" type="text" placeholder="prod-web-1, db-primary" />
+              </label>
+              <label class="field">
+                TTL Seconds
+                <input id="ac-ttl" type="number" value="3600" min="1" />
+              </label>
+            </div>
+            <div class="row" style="justify-content:space-between;">
+              <div id="ac-err" class="inline-err"></div>
+              <button id="btn-ac-issue" class="btn primary" type="button">Issue Access Cert</button>
+            </div>
+            <div id="ac-result" class="stack hidden">
+              <div class="row" style="justify-content:space-between;">
+                <span id="ac-meta" class="badge ok"></span>
+                <button class="btn sm" type="button" data-action="copy-el" data-target="ac-out" data-label="access cert JSON">Copy JSON</button>
+              </div>
+              <pre id="ac-out" class="codebox"></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>Issued Certificates</h3>
+            <span id="pki-cert-count" class="badge">0 certs</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Serial</th>
+                  <th>Common Name</th>
+                  <th>SANs</th>
+                  <th>Fingerprint</th>
+                  <th>Expires</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-certs"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: TOKENS & AUDIT -->
+      <section id="tab-audit" class="stack hidden">
+        <div class="split">
+          <div class="card">
+            <div class="card-hd">
+              <h3>Current Session (lookup-self)</h3>
+              <span class="badge ok">Authenticated</span>
+            </div>
+            <div class="card-bd">
+              <dl class="kv-dl">
+                <dt>Token ID</dt><dd id="self-id" class="mono">—</dd>
+                <dt>Subject</dt><dd id="self-sub" class="mono">—</dd>
+                <dt>Policies</dt><dd id="self-pols" class="row" style="gap:4px;"></dd>
+                <dt>Expires</dt><dd id="self-exp" class="mono">—</dd>
+              </dl>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-hd">
+              <h3>Mint Path-Scoped RBAC Token</h3>
+            </div>
+            <div class="card-bd stack">
+              <div class="form-grid">
+                <label class="field">
+                  Subject (blank = auto unique)
+                  <input id="tok-sub" type="text" placeholder="e.g. prod-runner" />
+                </label>
+                <label class="field">
+                  Policies
+                  <input id="tok-pol" type="text" value="read,transit" placeholder="read:prod/,transit:app" />
+                </label>
+                <label class="field">
+                  TTL Seconds (0 = never)
+                  <input id="tok-ttl" type="number" value="86400" min="0" />
+                </label>
+              </div>
+              <div class="row" style="justify-content:space-between;">
+                <label class="check-lbl" title="Tokens sharing a subject also share its personal vault items">
+                  <input id="tok-shared" type="checkbox" />
+                  Allow shared subject
+                </label>
+                <button id="btn-tok-mint" class="btn primary" type="button">Mint Token</button>
+              </div>
+              <div id="tok-err" class="inline-err"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="tok-banner" class="banner ok hidden">
+          <div style="min-width:0;flex:1;">
+            <div class="banner-title">New Bearer Token Minted (shown once)</div>
+            <div id="tok-banner-meta" class="banner-sub"></div>
+            <div class="share-row" style="margin-top:8px;">
+              <code id="tok-banner-val"></code>
+              <button class="btn sm primary" type="button" data-action="copy-el" data-target="tok-banner-val" data-label="bearer token">Copy Token</button>
+            </div>
+          </div>
+          <button id="btn-tok-dismiss" class="btn sm" type="button">Dismiss</button>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>Active &amp; Revoked Tokens</h3>
+            <span id="tok-count" class="badge">0 tokens</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Token ID</th>
+                  <th>Subject</th>
+                  <th>Policies</th>
+                  <th>Expires</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-tokens"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>HMAC-SHA256 Tamper-Evident Audit Chain</h3>
+            <button id="btn-audit-verify" class="btn primary sm" type="button">Verify Chain</button>
+          </div>
+          <div id="audit-banner-wrap" class="card-bd hidden" style="border-bottom:1px solid var(--k-line);">
+            <div id="audit-banner" class="banner"></div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Time</th>
+                  <th>Subject</th>
+                  <th>Action</th>
+                  <th>Path</th>
+                  <th>Outcome</th>
+                  <th>Detail</th>
+                  <th>Entry Hash</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-audit"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
 </div>
 
 <div id="toast" class="toast hidden"></div>
 
 <script>
-let token = sessionStorage.getItem("dial_token") || "";
-let vaultItems = [];
-let vaultError = "";
-let totpTimer = null;
+(function () {
+  "use strict";
 
-function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-function fmtTime(ts) { return ts ? new Date(ts * 1000).toLocaleString() : "never"; }
-function toast(m) {
-  const el = document.getElementById("toast");
-  el.textContent = m; el.classList.remove("hidden");
-  clearTimeout(el._t); el._t = setTimeout(() => el.classList.add("hidden"), 4000);
-}
-// A button action whose request fails (401, 403, 409...) says so instead of failing silently.
-window.addEventListener("unhandledrejection", e => { const r = e.reason; toast("Error: " + ((r && r.message) || r)); });
-// A table row that shows an API error (401, 403, 503...) instead of an empty table.
-function errRow(cols, msg) { return `<tr><td colspan="${cols}"><span class="badge err">error</span> ${esc(msg)}</td></tr>`; }
-// For Promise.all: keep a failed request's message instead of swallowing it.
-function soft(p) { return p.catch(e => ({ __err: e.message || String(e) })); }
+  const TAB_META = {
+    vault:   { title: "Vault & 2FA",      sub: "Personal encrypted passwords & RFC 6238 TOTP" },
+    kv:      { title: "KV Secrets",       sub: "Versioned namespace secrets & history" },
+    transit: { title: "Transit KMS",      sub: "Vault-compatible AEAD & Ed25519 key engine" },
+    pki:     { title: "Internal PKI CA",  sub: "Ed25519 X.509 v3 CA, leaf TLS & Door access certs" },
+    audit:   { title: "Tokens & Audit",   sub: "Path-scoped RBAC tokens & HMAC-SHA256 audit log" },
+  };
 
-async function api(method, path, body) {
-  const headers = {};
-  if (token) { headers["Authorization"] = "Bearer " + token; headers["X-Vault-Token"] = token; }
-  const opts = { method, headers };
-  if (body !== undefined) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
-  const r = await fetch(path, opts);
-  const txt = await r.text();
-  let d = null;
-  try { d = JSON.parse(txt); } catch (_) { d = { raw: txt }; }
-  if (!r.ok) throw new Error((d && d.error) || ("HTTP " + r.status));
-  return d;
-}
+  let token = sessionStorage.getItem("dial_token") || "";
+  let selfInfo = null;
+  let healthInfo = null;
+  let vaultItems = [];
+  let vaultError = "";
+  let vaultFolderFilter = "";
+  let vaultEditingId = "";
+  let vaultFetchedAt = 0;
+  let kvSecrets = [];
+  let transitKeys = [];
+  let lastCaPem = "";
+  let lastIssuedCert = null;
+  let lastInitData = null;
+  let currentTab = "vault";
+  let totpTickTimer = null;
+  let totpSyncTimer = null;
 
-async function checkHealth() {
-  const h = await api("GET", "/v1/sys/health");
-  const b = document.getElementById("hdr-seal");
-  if (!h.initialized) {
-    b.className = "badge warn"; b.textContent = "uninitialized";
-    showView("unseal");
-    document.getElementById("unseal-form").classList.add("hidden");
-    document.getElementById("init-form").classList.remove("hidden");
-    document.getElementById("unseal-msg").textContent = "Vault is not initialized yet. Generate Shamir key shares and initial root token below.";
-    return;
+  /* --- Helpers --- */
+  function $(id) { return document.getElementById(id); }
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
   }
-  if (h.sealed) {
-    b.className = "badge err"; b.textContent = `SEALED (${h.unseal_progress}/${h.threshold})`;
-    showView("unseal");
-    document.getElementById("unseal-form").classList.remove("hidden");
-    document.getElementById("init-form").classList.add("hidden");
-    document.getElementById("unseal-msg").textContent = `Vault is sealed. Progress: ${h.unseal_progress} of ${h.threshold} Shamir shares submitted.`;
-    return;
+
+  function fmtTime(ts) {
+    return ts ? new Date(ts * 1000).toLocaleString() : "never";
   }
-  b.className = "badge ok"; b.textContent = "UNSEALED";
-  const ab = document.getElementById("hdr-auto");
-  if (h.auto_unseal && h.auto_unseal_mode) {
-    ab.className = "badge ok"; ab.textContent = "Auto-Unseal: " + h.auto_unseal_mode;
-  } else {
-    ab.className = "badge hidden";
+
+  function utf8ToB64(str) {
+    const bytes = new TextEncoder().encode(str);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
   }
-  if (token) {
-    try { await api("GET", "/v1/auth/token/lookup-self"); enterApp(); } catch (_) { showView("login"); }
-  } else {
+
+  function b64ToUtf8(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  }
+
+  function toast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(el._t);
+    el._t = setTimeout(function () { el.classList.add("hidden"); }, 4200);
+  }
+
+  function copyText(txt, label) {
+    if (!navigator.clipboard) {
+      toast("Clipboard unavailable in this browser context");
+      return;
+    }
+    navigator.clipboard.writeText(String(txt || "")).then(
+      function () { toast("Copied " + label); },
+      function () { toast("Copy failed — browser blocked clipboard"); }
+    );
+  }
+
+  function downloadText(filename, content) {
+    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  }
+
+  function genPassword(len) {
+    const chars = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_=+";
+    const arr = new Uint8Array(len || 24);
+    crypto.getRandomValues(arr);
+    let out = "";
+    for (let i = 0; i < arr.length; i++) out += chars[arr[i] % chars.length];
+    return out;
+  }
+
+  function errRow(cols, msg) {
+    return '<tr><td colspan="' + cols + '"><span class="badge bad">error</span> ' + esc(msg) + "</td></tr>";
+  }
+
+  function soft(p) {
+    return p.then(
+      function (v) { return v; },
+      function (e) { return { __err: (e && e.message) || String(e) }; }
+    );
+  }
+
+  window.addEventListener("unhandledrejection", function (e) {
+    const r = e.reason;
+    toast("Error: " + ((r && r.message) || r));
+  });
+
+  async function api(method, path, body) {
+    const headers = {};
+    if (token) {
+      headers["Authorization"] = "Bearer " + token;
+      headers["X-Vault-Token"] = token;
+    }
+    const opts = { method: method, headers: headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const r = await fetch(path, opts);
+    const txt = await r.text();
+    let d = null;
+    try { d = JSON.parse(txt); } catch (_) { d = { raw: txt }; }
+    if (!r.ok) {
+      const err = new Error((d && d.error) || ("HTTP " + r.status));
+      err.status = r.status;
+      err.data = d;
+      throw err;
+    }
+    return d;
+  }
+
+  /* --- Theme Switcher --- */
+  function applyTheme(t) {
+    if (t === "dark" || t === "light" || t === "warm") {
+      document.documentElement.dataset.theme = t;
+      try { localStorage.setItem("dial_theme", t); } catch (_) {}
+    } else {
+      delete document.documentElement.dataset.theme;
+    }
+    const active = document.documentElement.dataset.theme || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    const btns = document.querySelectorAll("[data-theme-btn]");
+    for (let i = 0; i < btns.length; i++) {
+      btns[i].classList.toggle("active", btns[i].dataset.themeBtn === active);
+    }
+  }
+
+  (function initTheme() {
+    let saved = "";
+    try { saved = localStorage.getItem("dial_theme") || ""; } catch (_) {}
+    applyTheme(saved);
+  })();
+
+  /* --- View & Tab Switching --- */
+  function showView(name) {
+    const views = ["view-init", "view-unseal", "view-login", "view-app"];
+    for (let i = 0; i < views.length; i++) {
+      $(views[i]).classList.toggle("hidden", views[i] !== "view-" + name);
+    }
+  }
+
+  function setVersionBadges(ver) {
+    const text = ver ? "v" + ver : "";
+    const els = document.querySelectorAll(".js-ver");
+    for (let i = 0; i < els.length; i++) els[i].textContent = text;
+  }
+
+  function switchTab(name) {
+    if (!TAB_META[name]) return;
+    currentTab = name;
+    const navs = document.querySelectorAll(".nav-item[data-tab]");
+    for (let i = 0; i < navs.length; i++) {
+      navs[i].classList.toggle("active", navs[i].dataset.tab === name);
+    }
+    const tabs = Object.keys(TAB_META);
+    for (let i = 0; i < tabs.length; i++) {
+      $("tab-" + tabs[i]).classList.toggle("hidden", tabs[i] !== name);
+    }
+    $("page-title").textContent = TAB_META[name].title;
+    $("page-subtitle").textContent = TAB_META[name].sub;
+  }
+
+  /* --- Health, Init, Unseal, Seal, Auth --- */
+  async function checkHealth() {
+    try {
+      const h = await api("GET", "/v1/sys/health");
+      healthInfo = h;
+      setVersionBadges(h.version || "");
+
+      if (!h.initialized) {
+        stopTimers();
+        showView("init");
+        return;
+      }
+
+      if (h.sealed) {
+        stopTimers();
+        const prog = h.unseal_progress || 0;
+        const thr = h.threshold || 1;
+        const pct = Math.min(100, Math.round((prog / thr) * 100));
+        $("unseal-badge").textContent = "SEALED (" + prog + "/" + thr + ")";
+        $("unseal-msg").textContent = "Vault is sealed. Progress: " + prog + " of " + thr + " Shamir shares submitted.";
+        $("unseal-prog-text").textContent = prog + " / " + thr;
+        $("unseal-bar").style.width = pct + "%";
+        showView("unseal");
+        return;
+      }
+
+      const autoText = h.auto_unseal && h.auto_unseal_mode ? "Auto-Unseal: " + h.auto_unseal_mode : "";
+      $("login-auto-badge").textContent = autoText;
+      $("login-auto-badge").classList.toggle("hidden", !autoText);
+      $("sb-auto").textContent = autoText;
+      $("sb-auto").classList.toggle("hidden", !autoText);
+      $("sb-seal").className = "badge ok";
+      $("sb-seal").textContent = "UNSEALED";
+
+      if (token) {
+        try {
+          const selfRes = await api("GET", "/v1/auth/token/lookup-self");
+          applySelfInfo(selfRes.data);
+          enterApp();
+        } catch (_) {
+          token = "";
+          sessionStorage.removeItem("dial_token");
+          showView("login");
+        }
+      } else {
+        showView("login");
+      }
+    } catch (e) {
+      toast("Health check failed: " + e.message);
+    }
+  }
+
+  function applySelfInfo(d) {
+    selfInfo = d || null;
+    if (!d) return;
+    $("sb-subject").textContent = d.subject || d.id || "authenticated";
+    $("sb-policies").textContent = d.policies || "";
+    $("sb-policies").title = d.policies || "";
+    const isAdmin = /(^|,)\s*admin(\s|,|:|$)/.test(d.policies || "");
+    $("sb-role-badge").textContent = isAdmin ? "admin" : "scoped";
+    $("sb-role-badge").className = isAdmin ? "badge ok" : "badge accent";
+
+    $("self-id").textContent = d.id || "—";
+    $("self-sub").textContent = d.subject || "(no subject)";
+    $("self-exp").textContent = d.expire_time ? fmtTime(d.expire_time) : "never";
+    const pols = (d.policies || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+    $("self-pols").innerHTML = pols.length
+      ? pols.map(function (p) { return '<span class="badge accent mono">' + esc(p) + "</span>"; }).join("")
+      : '<span class="faint">none</span>';
+  }
+
+  async function initVault() {
+    $("init-err").textContent = "";
+    const n = parseInt($("init-n").value, 10);
+    const k = parseInt($("init-k").value, 10);
+    if (!n || n < 1 || n > 255) { $("init-err").textContent = "Shares must be between 1 and 255."; return; }
+    if (!k || k < 1 || k > n) { $("init-err").textContent = "Threshold must be between 1 and total shares."; return; }
+    try {
+      const r = await api("POST", "/v1/sys/init", { shares: n, threshold: k });
+      lastInitData = r;
+      $("init-form-wrap").classList.add("hidden");
+      $("init-output").classList.remove("hidden");
+      $("init-root-tok").textContent = r.root_token || "";
+      $("init-shares-list").innerHTML = (r.shares || []).map(function (sh, idx) {
+        return '<div class="share-row"><code><span class="faint">#' + (idx + 1) + "</span> " + esc(sh) + '</code>' +
+          '<button class="btn sm" type="button" data-action="copy-raw" data-copy="' + esc(sh) + '" data-label="share #' + (idx + 1) + '">Copy</button></div>';
+      }).join("");
+      toast("Vault initialized and unsealed! Save your Shamir shares.");
+    } catch (e) {
+      $("init-err").textContent = e.message;
+    }
+  }
+
+  async function submitShare() {
+    const inp = $("inp-share");
+    const sh = inp.value.trim();
+    $("unseal-err").textContent = "";
+    if (!sh) return;
+    try {
+      const r = await api("POST", "/v1/sys/unseal", { share: sh });
+      inp.value = "";
+      if (!r.sealed) {
+        toast("Vault unsealed!");
+      } else {
+        toast("Share accepted (" + r.unseal_progress + "/" + r.threshold + ")");
+      }
+      await checkHealth();
+    } catch (e) {
+      $("unseal-err").textContent = e.message;
+    }
+  }
+
+  async function sealVault() {
+    if (!confirm("Seal the vault and zero the master key in memory?")) return;
+    try {
+      await api("POST", "/v1/sys/seal", {});
+      stopTimers();
+      toast("Vault sealed");
+      await checkHealth();
+    } catch (e) {
+      toast("Seal failed: " + e.message);
+    }
+  }
+
+  async function login() {
+    const raw = $("inp-token").value.trim();
+    $("login-err").textContent = "";
+    if (!raw) { $("login-err").textContent = "Enter a bearer token."; return; }
+    token = raw;
+    try {
+      const selfRes = await api("GET", "/v1/auth/token/lookup-self");
+      sessionStorage.setItem("dial_token", token);
+      $("inp-token").value = "";
+      applySelfInfo(selfRes.data);
+      enterApp();
+    } catch (e) {
+      token = "";
+      $("login-err").textContent = "Authentication failed: " + e.message;
+    }
+  }
+
+  function logout() {
+    stopTimers();
+    sessionStorage.removeItem("dial_token");
+    token = "";
+    selfInfo = null;
     showView("login");
   }
-}
 
-function showView(v) {
-  for (const id of ["view-unseal", "view-login", "view-app"]) document.getElementById(id).classList.toggle("hidden", id !== "view-" + v);
-  for (const id of ["btn-seal", "btn-refresh", "btn-logout"]) document.getElementById(id).classList.toggle("hidden", v !== "app");
-}
+  function stopTimers() {
+    if (totpTickTimer) { clearInterval(totpTickTimer); totpTickTimer = null; }
+    if (totpSyncTimer) { clearInterval(totpSyncTimer); totpSyncTimer = null; }
+  }
 
-async function initVault() {
-  const n = parseInt(document.getElementById("init-n").value, 10) || 5;
-  const k = parseInt(document.getElementById("init-k").value, 10) || 3;
-  try {
-    const r = await api("POST", "/v1/sys/init", { shares: n, threshold: k });
-    const out = document.getElementById("init-output");
-    out.classList.remove("hidden");
-    out.textContent = "SAVE THESE IMMEDIATELY (shown once):\n\nRoot Token:\n" + r.root_token + "\n\nShamir Shares:\n" + r.shares.join("\n");
-    token = r.root_token;
-    sessionStorage.setItem("dial_token", token);
-    toast("Vault initialized and unsealed! Save your Shamir shares.");
-  } catch (e) { toast("Init failed: " + e.message); }
-}
+  function enterApp() {
+    showView("app");
+    refreshAll();
+    stopTimers();
+    totpTickTimer = setInterval(tickVaultTotp, 1000);
+    totpSyncTimer = setInterval(refreshVaultTotp, 15000);
+  }
 
-async function submitShare() {
-  const inp = document.getElementById("inp-share");
-  const sh = inp.value.trim();
-  if (!sh) return;
-  try {
-    const r = await api("POST", "/v1/sys/unseal", { share: sh });
-    inp.value = "";
-    document.getElementById("unseal-err").textContent = "";
-    if (!r.sealed) { toast("Vault unsealed!"); checkHealth(); }
-    else { toast(`Share accepted (${r.unseal_progress}/${r.threshold})`); checkHealth(); }
-  } catch (e) { document.getElementById("unseal-err").textContent = e.message; }
-}
+  /* --- Tab 1: Vault & 2FA --- */
+  function clearVaultForm() {
+    vaultEditingId = "";
+    $("vault-form-title").textContent = "Add Login / 2FA Item";
+    $("v-save-btn").textContent = "Save Item";
+    $("v-cancel-edit").classList.add("hidden");
+    $("v-form-err").textContent = "";
+    $("v-title").value = "";
+    $("v-user").value = "";
+    $("v-url").value = "";
+    $("v-folder").value = "General";
+    $("v-pass").value = "";
+    $("v-pass").type = "password";
+    $("v-totp").value = "";
+    $("v-notes").value = "";
+  }
 
-async function sealVault() {
-  if (!confirm("Seal the vault and zero the master key in memory?")) return;
-  await api("POST", "/v1/sys/seal", {});
-  if (totpTimer) clearInterval(totpTimer);
-  checkHealth();
-}
-
-async function login() {
-  token = document.getElementById("inp-token").value.trim();
-  if (!token) return;
-  try {
-    await api("GET", "/v1/auth/token/lookup-self");
-    sessionStorage.setItem("dial_token", token);
-    document.getElementById("login-err").textContent = "";
-    enterApp();
-  } catch (e) { document.getElementById("login-err").textContent = "Auth failed: " + e.message; }
-}
-
-function logout() {
-  sessionStorage.removeItem("dial_token"); token = "";
-  if (totpTimer) clearInterval(totpTimer);
-  showView("login");
-}
-
-function enterApp() {
-  showView("app");
-  refreshAll();
-  if (totpTimer) clearInterval(totpTimer);
-  totpTimer = setInterval(refreshVaultTotp, 3000);
-}
-
-function switchTab(name) {
-  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("active", b.dataset.tab === name);
-  for (const s of document.querySelectorAll("main > section")) s.classList.toggle("hidden", s.id !== "tab-" + name);
-}
-
-/* --- Personal Password & 2FA TOTP Vault --- */
-function genPassInto(id) {
-  const chars = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_=+";
-  const arr = new Uint8Array(24);
-  crypto.getRandomValues(arr);
-  const pw = [...arr].map(x => chars[x % chars.length]).join("");
-  const el = document.getElementById(id);
-  el.value = pw; el.type = "text";
-  navigator.clipboard?.writeText(pw).catch(() => {});
-  toast("Generated 24-char password & copied to clipboard");
-}
-
-async function addVaultItem() {
-  const body = {
-    title: document.getElementById("v-title").value.trim(),
-    username: document.getElementById("v-user").value.trim(),
-    url: document.getElementById("v-url").value.trim(),
-    folder: document.getElementById("v-folder").value.trim() || "General",
-    secret: document.getElementById("v-pass").value,
-    totp_secret: document.getElementById("v-totp").value.trim(),
-  };
-  if (!body.title) { toast("Title is required"); return; }
-  await api("POST", "/v1/vault/items", body);
-  for (const id of ["v-title", "v-user", "v-url", "v-pass", "v-totp"]) document.getElementById(id).value = "";
-  toast("Saved encrypted vault item");
-  refreshAll();
-}
-
-async function copyVaultSecret(id) {
-  const r = await api("GET", `/v1/vault/items/${encodeURIComponent(id)}/reveal`);
-  await navigator.clipboard?.writeText(r.secret || "");
-  toast(`Copied password for '${r.title}'`);
-}
-
-async function deleteVaultItem(id) {
-  if (!confirm("Delete this vault item?")) return;
-  await api("DELETE", `/v1/vault/items/${encodeURIComponent(id)}`);
-  toast("Deleted vault item");
-  refreshAll();
-}
-
-function copyText(txt, label) {
-  navigator.clipboard?.writeText(txt).then(() => toast(`Copied ${label}`)).catch(() => {});
-}
-
-function renderVault() {
-  const q = (document.getElementById("v-search").value || "").toLowerCase();
-  const list = q ? vaultItems.filter(x => (x.title + " " + x.username + " " + x.url + " " + x.folder).toLowerCase().includes(q)) : vaultItems;
-  document.getElementById("v-count").textContent = `${list.length} item(s)`;
-  document.getElementById("tbl-vault").innerHTML = list.length ? list.map(x => {
-    const totpHtml = x.totp_code
-      ? `<span class="totp-pill" title="Click to copy TOTP" onclick="copyText('${esc(x.totp_code)}','2FA code')">${esc(x.totp_code.slice(0,3))} ${esc(x.totp_code.slice(3))}<span class="totp-sec">${x.totp_remaining}s</span></span>`
-      : `<span class="sub">—</span>`;
-    return `<tr>
-      <td><b>${esc(x.title)}</b> <span class="badge">${esc(x.folder)}</span>${x.corrupt ? ' <span class="badge err" title="A field of this item does not decrypt; delete it and re-create it">cannot be decrypted</span>' : ''}</td>
-      <td class="mono">${esc(x.username)}</td>
-      <td class="mono">${esc(x.url)}</td>
-      <td>${totpHtml}</td>
-      <td class="row">
-        <button class="btn primary" onclick="copyVaultSecret('${esc(x.id)}')">Copy Password</button>
-        <button class="btn danger" onclick="deleteVaultItem('${esc(x.id)}')">Delete</button>
-      </td>
-    </tr>`;
-  }).join("") : `<tr><td colspan="5" class="sub">No password items stored yet.</td></tr>`;
-  if (vaultError) document.getElementById("tbl-vault").innerHTML = errRow(5, vaultError);
-}
-
-async function refreshVaultTotp() {
-  if (!token) return;
-  try {
-    const v = await api("GET", "/v1/vault/items");
-    vaultItems = v.items || [];
-    vaultError = "";
-    renderVault();
-  } catch (e) { vaultError = e.message; renderVault(); }
-}
-
-/* --- KV Secrets --- */
-async function putKv() {
-  const ns = document.getElementById("kv-ns").value.trim() || "default";
-  const path = document.getElementById("kv-path").value.trim();
-  const value = document.getElementById("kv-val").value;
-  const ttl = parseInt(document.getElementById("kv-ttl").value, 10) || 0;
-  if (!path) { toast("Path is required"); return; }
-  const r = await api("POST", "/v1/kv", { namespace: ns, path, value, ttl_secs: ttl });
-  document.getElementById("kv-val").value = "";
-  toast(`Saved ${ns}/${path} (v${r.version})`);
-  refreshAll();
-}
-async function revealKv(ns, path) {
-  const r = await api("GET", `/v1/kv/get?ns=${encodeURIComponent(ns)}&path=${encodeURIComponent(path)}`);
-  await navigator.clipboard?.writeText(r.value || "");
-  toast(`${ns}/${path} (v${r.version}): copied to clipboard`);
-}
-async function rotateKv(ns, path) {
-  const chars = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_=+";
-  const arr = new Uint8Array(24);
-  crypto.getRandomValues(arr);
-  const generated = [...arr].map(x => chars[x % chars.length]).join("");
-  const nextVal = prompt(`Rotate ${ns}/${path} (leave generated value or type your own):`, generated);
-  if (nextVal === null || !nextVal.length) return;
-  const r = await api("POST", "/v1/kv", { namespace: ns, path, value: nextVal, ttl_secs: 0 });
-  toast(`Rotated ${ns}/${path} -> v${r.version} (desk workloads auto-roll on dial:// watch)`);
-  refreshAll();
-}
-async function deleteKv(ns, path) {
-  if (!confirm(`Delete ${ns}/${path}?`)) return;
-  await api("POST", "/v1/kv/delete", { namespace: ns, path });
-  toast(`Deleted ${ns}/${path}`);
-  refreshAll();
-}
-
-/* --- Transit KMS --- */
-async function createTransitKey() {
-  const name = document.getElementById("tk-name").value.trim();
-  const key_type = document.getElementById("tk-type").value;
-  if (!name) return;
-  await api("POST", `/v1/transit/keys/${encodeURIComponent(name)}`, { type: key_type });
-  document.getElementById("tk-name").value = "";
-  toast(`Created transit key '${name}'`);
-  refreshAll();
-}
-async function rotateTransitKey(name) {
-  const r = await api("POST", `/v1/transit/keys/${encodeURIComponent(name)}/rotate`, {});
-  toast(`Rotated '${name}' -> v${r.latest_version}`);
-  refreshAll();
-}
-async function transitOp(op) {
-  const name = document.getElementById("tr-key").value.trim();
-  const raw = document.getElementById("tr-in").value;
-  if (!name) { toast("Enter a transit key name"); return; }
-  try {
-    let body = {};
-    if (op === "encrypt") body = { plaintext: btoa(unescape(encodeURIComponent(raw))) };
-    else body = { ciphertext: raw.trim() };
-    const r = await api("POST", `/v1/transit/${op}/${encodeURIComponent(name)}`, body);
-    if (op === "decrypt" && r.data && r.data.plaintext) {
-      document.getElementById("tr-out").textContent = decodeURIComponent(escape(atob(r.data.plaintext)));
-    } else {
-      document.getElementById("tr-out").textContent = JSON.stringify(r, null, 2);
+  async function saveVaultItem() {
+    $("v-form-err").textContent = "";
+    const body = {
+      title: $("v-title").value.trim(),
+      username: $("v-user").value.trim(),
+      url: $("v-url").value.trim(),
+      folder: $("v-folder").value.trim() || "General",
+      secret: $("v-pass").value,
+      totp_secret: $("v-totp").value.trim(),
+      notes: $("v-notes").value.trim(),
+    };
+    if (vaultEditingId) body.id = vaultEditingId;
+    if (!body.title) { $("v-form-err").textContent = "Title is required."; return; }
+    try {
+      await api("POST", "/v1/vault/items", body);
+      toast(vaultEditingId ? "Updated vault item" : "Saved encrypted vault item");
+      clearVaultForm();
+      await refreshAll();
+    } catch (e) {
+      $("v-form-err").textContent = e.message;
     }
-  } catch (e) { document.getElementById("tr-out").textContent = "Error: " + e.message; }
-}
-
-/* --- Internal PKI --- */
-async function initCa() {
-  const cn = document.getElementById("ca-cn").value.trim() || "Dial Internal Root CA";
-  let r;
-  try {
-    r = await api("POST", "/v1/pki/init", { common_name: cn });
-  } catch (e) {
-    if (!/already exists/.test(e.message) || !confirm("A root CA already exists. Replace it? Certificates it issued will stop chaining.")) { toast("CA init failed: " + e.message); return; }
-    try { r = await api("POST", "/v1/pki/init", { common_name: cn, force: true }); } catch (e2) { toast("CA init failed: " + e2.message); return; }
   }
-  document.getElementById("ca-pem").textContent = r.cert_pem || "";
-  toast("Internal Root CA initialized");
-  refreshAll();
-}
-async function issueCert() {
-  const cn = document.getElementById("cert-cn").value.trim();
-  const ttl = parseInt(document.getElementById("cert-ttl").value, 10) || 86400;
-  const sans = document.getElementById("cert-sans").value.split(",").map(s => s.trim()).filter(Boolean);
-  if (!cn) { toast("Enter Common Name"); return; }
-  const r = await api("POST", "/v1/pki/issue", { common_name: cn, sans, ttl_secs: ttl });
-  document.getElementById("cert-out").textContent = (r.cert_pem || "") + "\n" + (r.key_pem || "");
-  toast(`Issued cert #${r.serial} for ${cn}`);
-  refreshAll();
-}
-async function revokeCert(serial) {
-  await api("POST", "/v1/pki/revoke", { serial });
-  toast(`Revoked cert #${serial}`);
-  refreshAll();
-}
 
-/* --- Tokens & Audit --- */
-async function mintToken() {
-  // A blank subject lets the server give the token its own ("tok-<id>").
-  const subject = document.getElementById("tok-sub").value.trim();
-  const policies = document.getElementById("tok-pol").value.trim() || "read";
-  const ttl_secs = parseInt(document.getElementById("tok-ttl").value, 10) || 0;
-  const shared_subject = document.getElementById("tok-shared").checked;
-  let r;
-  try { r = await api("POST", "/v1/auth/token/create", { subject, policies, ttl_secs, shared_subject }); }
-  catch (e) { toast("Mint failed: " + e.message); return; }
-  const pre = document.getElementById("tok-out");
-  pre.classList.remove("hidden");
-  pre.textContent = `Token (shown once): ${r.token}\nID: ${r.id} · Subject: ${r.subject} · Policies: ${r.policies}`;
-  refreshAll();
-}
-async function revokeToken(id) {
-  await api("POST", "/v1/auth/token/revoke", { id });
-  toast(`Revoked token ${id}`);
-  refreshAll();
-}
-async function verifyAudit() {
-  const b = document.getElementById("audit-banner");
-  b.classList.remove("hidden");
-  try {
-    const r = await api("GET", "/v1/audit/verify");
-    b.innerHTML = `<span class="badge ok">CHAIN INTACT</span> &nbsp; <b>${r.checked}</b> entries verified · head <span class="mono">${esc(r.head_hash)}</span>`;
-  } catch (e) {
-    b.innerHTML = `<span class="badge err">TAMPER DETECTED</span> &nbsp; ${esc(e.message)}`;
+  async function editVaultItem(id) {
+    try {
+      const r = await api("GET", "/v1/vault/items/" + encodeURIComponent(id) + "/reveal");
+      const meta = vaultItems.find(function (x) { return x.id === id; });
+      vaultEditingId = r.id;
+      $("vault-form-title").textContent = "Edit Item: " + (r.title || id);
+      $("v-save-btn").textContent = "Update Item";
+      $("v-cancel-edit").classList.remove("hidden");
+      $("v-form-err").textContent = "";
+      $("v-title").value = r.title || "";
+      $("v-user").value = r.username || "";
+      $("v-url").value = r.url || "";
+      $("v-folder").value = r.folder || (meta && meta.folder) || "General";
+      $("v-pass").value = r.secret || "";
+      $("v-pass").type = "password";
+      $("v-totp").value = r.totp_secret || "";
+      $("v-notes").value = r.notes || "";
+      $("v-title").focus();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } catch (e) {
+      toast("Could not load item for editing: " + e.message);
+    }
   }
-}
 
-async function refreshAll() {
-  if (!token) return;
-  try {
-    // Listing every namespace needs admin; any other token lists one namespace it can read.
-    const kvNs = document.getElementById("kv-list-ns").value.trim();
-    const kvPath = kvNs ? `/v1/kv/list?ns=${encodeURIComponent(kvNs)}` : "/v1/kv/list";
-    const [v, kv, tr, ca, certs, toks, aud] = await Promise.all([
+  async function revealVaultItem(id) {
+    try {
+      const r = await api("GET", "/v1/vault/items/" + encodeURIComponent(id) + "/reveal");
+      $("vr-heading").textContent = "Revealed: " + (r.title || id);
+      const urlHtml = /^https?:\/\//i.test(r.url || "")
+        ? '<a href="' + esc(r.url) + '" target="_blank" rel="noopener noreferrer" class="mono">' + esc(r.url) + "</a>"
+        : '<span class="mono">' + esc(r.url || "—") + "</span>";
+      $("vr-body").innerHTML =
+        "<dt>Title</dt><dd><b>" + esc(r.title) + "</b>" + (r.folder ? ' <span class="badge">' + esc(r.folder) + "</span>" : "") + "</dd>" +
+        "<dt>Username</dt><dd><span class=\"mono\">" + esc(r.username || "—") + "</span>" +
+          (r.username ? ' <button class="btn sm" type="button" data-action="copy-raw" data-copy="' + esc(r.username) + '" data-label="username">Copy</button>' : "") + "</dd>" +
+        "<dt>URL</dt><dd>" + urlHtml + "</dd>" +
+        "<dt>Password</dt><dd><code id=\"vr-secret-val\">" + esc(r.secret || "") + "</code>" +
+          ' <button class="btn sm primary" type="button" data-action="copy-raw" data-copy="' + esc(r.secret || "") + '" data-label="password">Copy Password</button></dd>' +
+        (r.totp_code ? "<dt>2FA Code</dt><dd><span class=\"totp-pill\" data-action=\"copy-raw\" data-copy=\"" + esc(r.totp_code) + "\" data-label=\"2FA code\">" + esc(r.totp_code.slice(0, 3) + " " + r.totp_code.slice(3)) + "</span></dd>" : "") +
+        (r.notes ? "<dt>Notes</dt><dd>" + esc(r.notes) + "</dd>" : "");
+      $("vault-reveal-card").classList.remove("hidden");
+    } catch (e) {
+      toast("Reveal failed: " + e.message);
+    }
+  }
+
+  async function copyVaultSecret(id) {
+    try {
+      const r = await api("GET", "/v1/vault/items/" + encodeURIComponent(id) + "/reveal");
+      copyText(r.secret || "", "password for '" + (r.title || id) + "'");
+    } catch (e) {
+      toast("Copy failed: " + e.message);
+    }
+  }
+
+  async function deleteVaultItem(id) {
+    if (!confirm("Delete this vault item permanently?")) return;
+    try {
+      await api("DELETE", "/v1/vault/items/" + encodeURIComponent(id));
+      if (vaultEditingId === id) clearVaultForm();
+      $("vault-reveal-card").classList.add("hidden");
+      toast("Deleted vault item");
+      await refreshAll();
+    } catch (e) {
+      toast("Delete failed: " + e.message);
+    }
+  }
+
+  function renderVaultFolders() {
+    const counts = {};
+    for (let i = 0; i < vaultItems.length; i++) {
+      const f = vaultItems[i].folder || "General";
+      counts[f] = (counts[f] || 0) + 1;
+    }
+    const folders = Object.keys(counts).sort();
+    if (vaultFolderFilter && !counts[vaultFolderFilter]) vaultFolderFilter = "";
+    let html = '<span class="faint">Folders:</span>' +
+      '<button class="preset' + (vaultFolderFilter === "" ? " active" : "") + '" type="button" data-vault-folder="">All (' + vaultItems.length + ")</button>";
+    for (let i = 0; i < folders.length; i++) {
+      const f = folders[i];
+      html += '<button class="preset' + (vaultFolderFilter === f ? " active" : "") + '" type="button" data-vault-folder="' + esc(f) + '">' + esc(f) + " (" + counts[f] + ")</button>";
+    }
+    $("v-folders").innerHTML = html;
+  }
+
+  function currentTotpRem(item) {
+    if (!item.totp_code) return 0;
+    const elapsed = Math.floor((Date.now() - vaultFetchedAt) / 1000);
+    return Math.max(0, (item.totp_remaining || 0) - elapsed);
+  }
+
+  function renderVault() {
+    renderVaultFolders();
+    const q = ($("v-search").value || "").toLowerCase().trim();
+    const list = vaultItems.filter(function (x) {
+      if (vaultFolderFilter && (x.folder || "General") !== vaultFolderFilter) return false;
+      if (!q) return true;
+      return ((x.title || "") + " " + (x.username || "") + " " + (x.url || "") + " " + (x.folder || "")).toLowerCase().indexOf(q) !== -1;
+    });
+    $("v-count").textContent = list.length + (list.length === 1 ? " item" : " items");
+    $("cnt-vault").textContent = String(vaultItems.length);
+
+    if (vaultError) {
+      $("tbl-vault").innerHTML = errRow(5, vaultError);
+      return;
+    }
+    if (!list.length) {
+      $("tbl-vault").innerHTML = '<tr><td colspan="5" class="empty">No password items match.</td></tr>';
+      return;
+    }
+    $("tbl-vault").innerHTML = list.map(function (x) {
+      const rem = currentTotpRem(x);
+      const totpHtml = x.totp_code
+        ? '<button type="button" class="totp-pill' + (rem <= 5 ? " expiring" : "") + '" title="Click to copy 2FA code" data-action="copy-raw" data-copy="' + esc(x.totp_code) + '" data-label="2FA code">' +
+            esc(x.totp_code.slice(0, 3) + " " + x.totp_code.slice(3)) +
+            '<span class="totp-sec" data-totp-id="' + esc(x.id) + '">' + rem + "s</span></button>"
+        : '<span class="faint">—</span>';
+      const urlHtml = /^https?:\/\//i.test(x.url || "")
+        ? '<a href="' + esc(x.url) + '" target="_blank" rel="noopener noreferrer" class="mono">' + esc(x.url) + "</a>"
+        : '<span class="mono muted">' + esc(x.url || "") + "</span>";
+      return "<tr>" +
+        "<td><b>" + esc(x.title) + '</b> <span class="badge">' + esc(x.folder || "General") + "</span>" +
+          (x.corrupt ? ' <span class="badge bad" title="A field failed to decrypt; delete and re-create">corrupt</span>' : "") + "</td>" +
+        '<td class="mono">' + esc(x.username || "") + "</td>" +
+        "<td>" + urlHtml + "</td>" +
+        "<td>" + totpHtml + "</td>" +
+        '<td class="actions-cell">' +
+          '<button class="btn sm" type="button" data-action="vault-reveal" data-id="' + esc(x.id) + '">Reveal</button>' +
+          '<button class="btn sm primary" type="button" data-action="vault-copy" data-id="' + esc(x.id) + '">Copy</button>' +
+          '<button class="btn sm" type="button" data-action="vault-edit" data-id="' + esc(x.id) + '">Edit</button>' +
+          '<button class="btn sm danger" type="button" data-action="vault-del" data-id="' + esc(x.id) + '">Delete</button>' +
+        "</td></tr>";
+    }).join("");
+  }
+
+  function tickVaultTotp() {
+    if (!token || currentTab !== "vault" || !vaultItems.length) return;
+    let needsRefresh = false;
+    const spans = document.querySelectorAll("[data-totp-id]");
+    for (let i = 0; i < spans.length; i++) {
+      const id = spans[i].dataset.totpId;
+      const item = vaultItems.find(function (x) { return x.id === id; });
+      if (!item || !item.totp_code) continue;
+      const rem = currentTotpRem(item);
+      spans[i].textContent = rem + "s";
+      if (spans[i].parentElement) spans[i].parentElement.classList.toggle("expiring", rem <= 5);
+      if (rem === 0) needsRefresh = true;
+    }
+    if (needsRefresh) refreshVaultTotp();
+  }
+
+  async function refreshVaultTotp() {
+    if (!token) return;
+    try {
+      const v = await api("GET", "/v1/vault/items");
+      vaultItems = v.items || [];
+      vaultFetchedAt = Date.now();
+      vaultError = "";
+      renderVault();
+    } catch (e) {
+      vaultError = e.message;
+      renderVault();
+    }
+  }
+
+  /* --- Tab 2: KV Secrets --- */
+  function syncKvPills() {
+    const cur = $("kv-list-ns").value.trim();
+    const pills = document.querySelectorAll("[data-kv-ns]");
+    for (let i = 0; i < pills.length; i++) {
+      pills[i].classList.toggle("active", pills[i].dataset.kvNs === cur);
+    }
+  }
+
+  async function putKv() {
+    $("kv-form-err").textContent = "";
+    const ns = $("kv-ns").value.trim() || "default";
+    const path = $("kv-path").value.trim();
+    const value = $("kv-val").value;
+    const ttl = parseInt($("kv-ttl").value, 10) || 0;
+    if (!path) { $("kv-form-err").textContent = "Path is required."; return; }
+    try {
+      const r = await api("POST", "/v1/kv", { namespace: ns, path: path, value: value, ttl_secs: ttl });
+      $("kv-val").value = "";
+      $("kv-val").type = "password";
+      toast("Saved " + ns + "/" + path + " (v" + r.version + ")");
+      await refreshAll();
+    } catch (e) {
+      $("kv-form-err").textContent = e.message;
+    }
+  }
+
+  async function inspectKvValue(ns, path, version, copyOnly) {
+    try {
+      let url = "/v1/kv/get?ns=" + encodeURIComponent(ns) + "&path=" + encodeURIComponent(path);
+      if (version) url += "&version=" + encodeURIComponent(version);
+      const r = await api("GET", url);
+      if (copyOnly) {
+        copyText(r.value || "", ns + "/" + path + " (v" + r.version + ")");
+        return;
+      }
+      $("kv-inspector").classList.remove("hidden");
+      $("kv-insp-title").textContent = ns + "/" + path;
+      $("kv-insp-val-wrap").classList.remove("hidden");
+      $("kv-insp-meta").textContent = "v" + r.version + (r.expires_at ? " · expires " + fmtTime(r.expires_at) : " · permanent");
+      $("kv-insp-val").textContent = r.value || "";
+      $("kv-insp-copy").dataset.copy = r.value || "";
+      $("kv-insp-copy").dataset.label = ns + "/" + path + " v" + r.version;
+    } catch (e) {
+      toast("Read secret failed: " + e.message);
+    }
+  }
+
+  async function showKvVersions(ns, path) {
+    try {
+      const r = await api("GET", "/v1/kv/versions?ns=" + encodeURIComponent(ns) + "&path=" + encodeURIComponent(path));
+      const vers = r.versions || [];
+      $("kv-inspector").classList.remove("hidden");
+      $("kv-insp-title").textContent = "Version History: " + ns + "/" + path;
+      $("kv-insp-vers-wrap").classList.remove("hidden");
+      $("tbl-kv-vers").innerHTML = vers.length ? vers.map(function (v) {
+        return "<tr>" +
+          '<td class="mono"><b>v' + esc(v.version) + "</b></td>" +
+          '<td class="mono">' + esc(v.created_by || "") + "</td>" +
+          '<td class="mono">' + esc(fmtTime(v.created_at)) + "</td>" +
+          '<td class="actions-cell">' +
+            '<button class="btn sm primary" type="button" data-action="kv-inspect-ver" data-ns="' + esc(ns) + '" data-path="' + esc(path) + '" data-ver="' + esc(v.version) + '">Inspect v' + esc(v.version) + "</button>" +
+            '<button class="btn sm" type="button" data-action="kv-copy-ver" data-ns="' + esc(ns) + '" data-path="' + esc(path) + '" data-ver="' + esc(v.version) + '">Copy</button>' +
+          "</td></tr>";
+      }).join("") : '<tr><td colspan="4" class="empty">No version records found.</td></tr>';
+      await inspectKvValue(ns, path, 0, false);
+    } catch (e) {
+      toast("Failed to load versions: " + e.message);
+    }
+  }
+
+  async function rotateKv(ns, path) {
+    const generated = genPassword(24);
+    const nextVal = prompt("Rotate " + ns + "/" + path + " (accept generated value or type your own):", generated);
+    if (nextVal === null || !nextVal.length) return;
+    try {
+      const r = await api("POST", "/v1/kv", { namespace: ns, path: path, value: nextVal, ttl_secs: 0 });
+      toast("Rotated " + ns + "/" + path + " -> v" + r.version);
+      await refreshAll();
+    } catch (e) {
+      toast("Rotate failed: " + e.message);
+    }
+  }
+
+  async function deleteKv(ns, path) {
+    if (!confirm("Delete secret " + ns + "/" + path + " and all its versions?")) return;
+    try {
+      await api("POST", "/v1/kv/delete", { namespace: ns, path: path });
+      toast("Deleted " + ns + "/" + path);
+      await refreshAll();
+    } catch (e) {
+      toast("Delete failed: " + e.message);
+    }
+  }
+
+  /* --- Tab 3: Transit KMS --- */
+  async function createTransitKey() {
+    $("tk-err").textContent = "";
+    const name = $("tk-name").value.trim();
+    const key_type = $("tk-type").value;
+    if (!name) { $("tk-err").textContent = "Key name is required."; return; }
+    try {
+      await api("POST", "/v1/transit/keys/" + encodeURIComponent(name), { type: key_type });
+      $("tk-name").value = "";
+      toast("Created transit key '" + name + "' (" + key_type + ")");
+      await refreshAll();
+    } catch (e) {
+      $("tk-err").textContent = e.message;
+    }
+  }
+
+  async function rotateTransitKey(name) {
+    try {
+      const r = await api("POST", "/v1/transit/keys/" + encodeURIComponent(name) + "/rotate", {});
+      toast("Rotated '" + name + "' -> v" + r.latest_version);
+      await refreshAll();
+    } catch (e) {
+      toast("Rotate failed: " + e.message);
+    }
+  }
+
+  async function transitAeadOp(op) {
+    const name = $("tr-key").value.trim();
+    const raw = $("tr-in").value;
+    if (!name) { toast("Select or enter an AEAD transit key name"); return; }
+    try {
+      const body = op === "encrypt"
+        ? { plaintext: utf8ToB64(raw) }
+        : { ciphertext: raw.trim() };
+      const r = await api("POST", "/v1/transit/" + op + "/" + encodeURIComponent(name), body);
+      if (op === "decrypt" && r.data && r.data.plaintext !== undefined) {
+        $("tr-out").textContent = b64ToUtf8(r.data.plaintext);
+      } else if (r.data && r.data.ciphertext) {
+        $("tr-out").textContent = r.data.ciphertext;
+      } else {
+        $("tr-out").textContent = JSON.stringify(r, null, 2);
+      }
+    } catch (e) {
+      $("tr-out").textContent = "Error: " + e.message;
+    }
+  }
+
+  async function transitSignOp() {
+    const name = $("ts-key").value.trim();
+    const raw = $("ts-in").value;
+    if (!name) { toast("Select or enter an ed25519 signing key name"); return; }
+    $("ts-status").classList.add("hidden");
+    try {
+      const r = await api("POST", "/v1/transit/sign/" + encodeURIComponent(name), { input: utf8ToB64(raw) });
+      const sig = (r.data && r.data.signature) || "";
+      $("ts-sig").value = sig;
+      $("ts-out").textContent = JSON.stringify(r, null, 2);
+      toast("Signed message with '" + name + "'");
+    } catch (e) {
+      $("ts-out").textContent = "Error: " + e.message;
+    }
+  }
+
+  async function transitVerifyOp() {
+    const name = $("ts-key").value.trim();
+    const raw = $("ts-in").value;
+    const sig = $("ts-sig").value.trim();
+    if (!name) { toast("Select or enter an ed25519 signing key name"); return; }
+    if (!sig) { toast("Enter a signature to verify"); return; }
+    try {
+      const r = await api("POST", "/v1/transit/verify/" + encodeURIComponent(name), { input: utf8ToB64(raw), signature: sig });
+      const valid = !!(r.data && r.data.valid);
+      $("ts-status").classList.remove("hidden");
+      $("ts-status").className = valid ? "badge ok" : "badge bad";
+      $("ts-status").textContent = valid ? "VALID SIGNATURE" : "INVALID SIGNATURE";
+      $("ts-out").textContent = JSON.stringify(r, null, 2);
+    } catch (e) {
+      $("ts-status").classList.add("hidden");
+      $("ts-out").textContent = "Error: " + e.message;
+    }
+  }
+
+  /* --- Tab 4: Internal PKI CA --- */
+  async function initCa() {
+    $("ca-err").textContent = "";
+    const cn = $("ca-cn").value.trim() || "Dial Internal Root CA";
+    const ttl_days = parseInt($("ca-days").value, 10) || 3650;
+    const force = $("ca-force").checked;
+    if (force && !confirm("Force-replace the existing Root CA? Previously issued certificates will no longer chain.")) return;
+    try {
+      const r = await api("POST", "/v1/pki/init", { common_name: cn, ttl_days: ttl_days, force: force });
+      lastCaPem = r.cert_pem || "";
+      $("ca-pem").textContent = lastCaPem;
+      $("ca-force").checked = false;
+      toast("Internal Root CA initialized");
+      await refreshAll();
+    } catch (e) {
+      $("ca-err").textContent = e.message;
+    }
+  }
+
+  async function issueCert() {
+    $("cert-err").textContent = "";
+    const cn = $("cert-cn").value.trim();
+    const ttl = parseInt($("cert-ttl").value, 10) || 86400;
+    const sans = $("cert-sans").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+    if (!cn) { $("cert-err").textContent = "Common Name is required."; return; }
+    try {
+      const r = await api("POST", "/v1/pki/issue", { common_name: cn, sans: sans, ttl_secs: ttl });
+      lastIssuedCert = r;
+      $("cert-result").classList.remove("hidden");
+      $("cert-res-meta").textContent = "Serial #" + r.serial + " · expires " + fmtTime(r.not_after);
+      $("cert-out").textContent = (r.cert_pem || "") + "\n" + (r.key_pem || "");
+      toast("Issued cert #" + r.serial + " for " + cn);
+      await refreshAll();
+    } catch (e) {
+      $("cert-err").textContent = e.message;
+    }
+  }
+
+  async function issueAccessCert() {
+    $("ac-err").textContent = "";
+    const subject = $("ac-sub").value.trim();
+    const principal = $("ac-princ").value.trim();
+    const targets = $("ac-targets").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+    const ttl_secs = parseInt($("ac-ttl").value, 10) || 3600;
+    const body = { ttl_secs: ttl_secs };
+    if (subject) body.subject = subject;
+    if (principal) body.principal = principal;
+    if (targets.length) body.targets = targets;
+    try {
+      const r = await api("POST", "/v1/pki/access-cert", body);
+      let decoded = null;
+      try { decoded = JSON.parse(b64ToUtf8(r.payload_b64 || "")); } catch (_) {}
+      $("ac-result").classList.remove("hidden");
+      $("ac-meta").textContent = (decoded ? (decoded.subject + " -> " + decoded.principal + " · ") : "") + "expires " + fmtTime(r.expires_at);
+      $("ac-out").textContent = JSON.stringify(r, null, 2);
+      toast("Issued Door access certificate");
+      await refreshAll();
+    } catch (e) {
+      $("ac-err").textContent = e.message;
+    }
+  }
+
+  async function revokeCert(serial) {
+    if (!confirm("Revoke certificate #" + serial + "?")) return;
+    try {
+      await api("POST", "/v1/pki/revoke", { serial: Number(serial) });
+      toast("Revoked cert #" + serial);
+      await refreshAll();
+    } catch (e) {
+      toast("Revoke failed: " + e.message);
+    }
+  }
+
+  /* --- Tab 5: Tokens & Audit --- */
+  async function mintToken() {
+    $("tok-err").textContent = "";
+    const subject = $("tok-sub").value.trim();
+    const policies = $("tok-pol").value.trim() || "read";
+    const ttl_secs = parseInt($("tok-ttl").value, 10) || 0;
+    const shared_subject = $("tok-shared").checked;
+    try {
+      const r = await api("POST", "/v1/auth/token/create", {
+        subject: subject,
+        policies: policies,
+        ttl_secs: ttl_secs,
+        shared_subject: shared_subject,
+      });
+      $("tok-banner").classList.remove("hidden");
+      $("tok-banner-meta").textContent = "ID: " + r.id + " · Subject: " + r.subject + " · Policies: " + r.policies;
+      $("tok-banner-val").textContent = r.token || "";
+      toast("Minted token " + r.id);
+      await refreshAll();
+    } catch (e) {
+      $("tok-err").textContent = e.message;
+    }
+  }
+
+  async function revokeToken(id) {
+    if (!confirm("Revoke token " + id + "?")) return;
+    try {
+      await api("POST", "/v1/auth/token/revoke", { id: id });
+      toast("Revoked token " + id);
+      await refreshAll();
+    } catch (e) {
+      toast("Revoke failed: " + e.message);
+    }
+  }
+
+  async function verifyAudit() {
+    const wrap = $("audit-banner-wrap");
+    const b = $("audit-banner");
+    wrap.classList.remove("hidden");
+    try {
+      const r = await api("GET", "/v1/audit/verify");
+      b.className = "banner ok";
+      const extras = [];
+      if (r.mode) extras.push("mode=" + r.mode);
+      if (r.head_verified) extras.push("head verified");
+      if (r.legacy_entries) extras.push(r.legacy_entries + " legacy");
+      b.innerHTML =
+        '<div><div class="banner-title"><span class="badge ok">CHAIN INTACT</span> ' + esc(r.checked) + " entries verified</div>" +
+        '<div class="banner-sub mono">' + esc(extras.join(" · ")) +
+          (r.head_hash ? " · head " + esc(r.head_hash) : "") +
+          (r.note ? " — " + esc(r.note) : "") +
+        "</div></div>";
+    } catch (e) {
+      const d = e.data || {};
+      b.className = "banner bad";
+      b.innerHTML =
+        '<div><div class="banner-title"><span class="badge bad">TAMPER DETECTED</span> ' + esc(e.message) + "</div>" +
+        '<div class="banner-sub mono">' +
+          (d.broken_id ? "broken entry #" + esc(d.broken_id) + " · " : "") +
+          (d.checked !== undefined ? "checked " + esc(d.checked) + " · " : "") +
+          (d.mode ? "mode=" + esc(d.mode) : "") +
+        "</div></div>";
+    }
+  }
+
+  /* --- Master Refresh --- */
+  async function refreshAll() {
+    if (!token) return;
+    syncKvPills();
+    const kvNs = $("kv-list-ns").value.trim();
+    const kvPath = kvNs ? "/v1/kv/list?ns=" + encodeURIComponent(kvNs) : "/v1/kv/list";
+    const results = await Promise.all([
+      soft(api("GET", "/v1/auth/token/lookup-self")),
       soft(api("GET", "/v1/vault/items")),
       soft(api("GET", kvPath)),
       soft(api("GET", "/v1/transit/keys")),
@@ -601,68 +1669,327 @@ async function refreshAll() {
       soft(api("GET", "/v1/auth/tokens")),
       soft(api("GET", "/v1/audit")),
     ]);
+    const selfRes = results[0];
+    const v = results[1];
+    const kv = results[2];
+    const tr = results[3];
+    const ca = results[4];
+    const certs = results[5];
+    const toks = results[6];
+    const aud = results[7];
+
+    if (selfRes && selfRes.data) applySelfInfo(selfRes.data);
+
+    // 1. Vault
     vaultItems = v.items || [];
+    vaultFetchedAt = Date.now();
     vaultError = v.__err || "";
     renderVault();
 
-    document.getElementById("tbl-kv").innerHTML = (kv.secrets || []).map(s => `<tr>
-      <td class="mono"><b>${esc(s.namespace)}/${esc(s.path)}</b> <span class="sub" style="cursor:pointer;" title="Click to copy desk dial:// ref" onclick="copyText('dial://${esc(s.namespace)}/${esc(s.path)}','dial:// ref')">(dial://${esc(s.namespace)}/${esc(s.path)})</span></td>
-      <td class="mono">v${s.version}</td>
-      <td class="mono">${s.expires_at ? fmtTime(s.expires_at) : 'permanent'}</td>
-      <td class="mono">${esc(s.created_by)}</td>
-      <td class="row">
-        <button class="btn primary" onclick="revealKv('${esc(s.namespace)}','${esc(s.path)}')">Copy</button>
-        <button class="btn success" onclick="rotateKv('${esc(s.namespace)}','${esc(s.path)}')">Rotate</button>
-        <button class="btn danger" onclick="deleteKv('${esc(s.namespace)}','${esc(s.path)}')">Delete</button>
-      </td>
-    </tr>`).join("") || `<tr><td colspan="5" class="sub">No KV secrets stored yet.</td></tr>`;
-    if (kv.__err) document.getElementById("tbl-kv").innerHTML = errRow(5, kvNs ? kv.__err : `${kv.__err} (listing every namespace needs admin; enter a namespace above)`);
+    // 2. KV Secrets
+    kvSecrets = kv.secrets || [];
+    $("cnt-kv").textContent = kv.__err ? "!" : String(kvSecrets.length);
+    if (kv.__err) {
+      const hint = kvNs ? kv.__err : kv.__err + " (listing all namespaces requires admin; pick or type a namespace above)";
+      $("tbl-kv").innerHTML = errRow(5, hint);
+    } else if (!kvSecrets.length) {
+      $("tbl-kv").innerHTML = '<tr><td colspan="5" class="empty">No KV secrets stored in this scope.</td></tr>';
+    } else {
+      $("tbl-kv").innerHTML = kvSecrets.map(function (s) {
+        const ref = "dial://" + s.namespace + "/" + s.path;
+        return "<tr>" +
+          '<td class="mono"><b>' + esc(s.namespace) + "/" + esc(s.path) + '</b> ' +
+            '<button type="button" class="cmd-pill" title="Copy desk dial:// ref" data-action="copy-raw" data-copy="' + esc(ref) + '" data-label="dial:// ref">' + esc(ref) + "</button></td>" +
+          '<td class="mono"><span class="badge">v' + esc(s.version) + "</span></td>" +
+          '<td class="mono">' + (s.expires_at ? esc(fmtTime(s.expires_at)) : '<span class="faint">permanent</span>') + "</td>" +
+          '<td class="mono">' + esc(s.created_by || "") + "</td>" +
+          '<td class="actions-cell">' +
+            '<button class="btn sm" type="button" data-action="kv-reveal" data-ns="' + esc(s.namespace) + '" data-path="' + esc(s.path) + '">Reveal</button>' +
+            '<button class="btn sm primary" type="button" data-action="kv-copy" data-ns="' + esc(s.namespace) + '" data-path="' + esc(s.path) + '">Copy</button>' +
+            '<button class="btn sm" type="button" data-action="kv-versions" data-ns="' + esc(s.namespace) + '" data-path="' + esc(s.path) + '">Versions</button>' +
+            '<button class="btn sm success" type="button" data-action="kv-rotate" data-ns="' + esc(s.namespace) + '" data-path="' + esc(s.path) + '">Rotate</button>' +
+            '<button class="btn sm danger" type="button" data-action="kv-del" data-ns="' + esc(s.namespace) + '" data-path="' + esc(s.path) + '">Delete</button>' +
+          "</td></tr>";
+      }).join("");
+    }
 
-    document.getElementById("tbl-transit").innerHTML = (tr.keys || []).map(k => `<tr>
-      <td class="mono"><b>${esc(k.name)}</b></td>
-      <td><span class="badge">${esc(k.key_type)}</span></td>
-      <td class="mono">v${k.latest_version}</td>
-      <td><button class="btn" onclick="rotateTransitKey('${esc(k.name)}')">Rotate</button></td>
-    </tr>`).join("") || `<tr><td colspan="4" class="sub">No transit keys created yet.</td></tr>`;
-    if (tr.__err) document.getElementById("tbl-transit").innerHTML = errRow(4, tr.__err);
+    // 3. Transit KMS
+    transitKeys = tr.keys || [];
+    $("cnt-transit").textContent = tr.__err ? "!" : String(transitKeys.length);
+    const aeadKeys = transitKeys.filter(function (k) { return k.key_type !== "ed25519"; });
+    const signKeys = transitKeys.filter(function (k) { return k.key_type === "ed25519"; });
+    $("dl-aead-keys").innerHTML = aeadKeys.map(function (k) { return '<option value="' + esc(k.name) + '"></option>'; }).join("");
+    $("dl-sign-keys").innerHTML = signKeys.map(function (k) { return '<option value="' + esc(k.name) + '"></option>'; }).join("");
+    if (tr.__err) {
+      $("tbl-transit").innerHTML = errRow(5, tr.__err);
+    } else if (!transitKeys.length) {
+      $("tbl-transit").innerHTML = '<tr><td colspan="5" class="empty">No transit keys created yet.</td></tr>';
+    } else {
+      $("tbl-transit").innerHTML = transitKeys.map(function (k) {
+        const isSign = k.key_type === "ed25519";
+        return "<tr>" +
+          '<td class="mono"><b>' + esc(k.name) + "</b></td>" +
+          '<td><span class="badge ' + (isSign ? "info" : "accent") + '">' + esc(k.key_type) + "</span></td>" +
+          '<td class="mono">v' + esc(k.latest_version) + "</td>" +
+          '<td class="mono">' + esc(fmtTime(k.rotated_at)) + "</td>" +
+          '<td class="actions-cell">' +
+            '<button class="btn sm" type="button" data-action="transit-use" data-name="' + esc(k.name) + '" data-type="' + esc(k.key_type) + '">Use</button>' +
+            '<button class="btn sm" type="button" data-action="transit-rotate" data-name="' + esc(k.name) + '">Rotate</button>' +
+          "</td></tr>";
+      }).join("");
+    }
 
-    if (ca.cert_pem) document.getElementById("ca-pem").textContent = ca.cert_pem;
-    else if (ca.__err) document.getElementById("ca-pem").textContent = "(" + ca.__err + ")";
-    document.getElementById("tbl-certs").innerHTML = (certs.certs || []).map(c => `<tr>
-      <td class="mono">#${c.serial}</td>
-      <td class="mono"><b>${esc(c.common_name)}</b></td>
-      <td class="mono">${esc(c.sans)}</td>
-      <td class="mono">${esc((c.fingerprint || "").slice(0, 16))}…</td>
-      <td class="mono">${fmtTime(c.not_after)}</td>
-      <td><span class="badge ${c.revoked ? 'err' : 'ok'}">${c.revoked ? 'revoked' : 'active'}</span></td>
-      <td>${c.revoked ? '' : `<button class="btn danger" onclick="revokeCert(${c.serial})">Revoke</button>`}</td>
-    </tr>`).join("") || `<tr><td colspan="7" class="sub">No certificates issued yet.</td></tr>`;
-    if (certs.__err) document.getElementById("tbl-certs").innerHTML = errRow(7, certs.__err);
+    // 4. Internal PKI CA
+    if (ca && ca.cert_pem) {
+      lastCaPem = ca.cert_pem;
+      $("ca-status-badge").className = "badge ok";
+      $("ca-status-badge").textContent = "Initialized";
+      $("ca-meta-cn").textContent = ca.common_name || "—";
+      $("ca-meta-fp").textContent = ca.fingerprint || "—";
+      $("ca-meta-pub").textContent = ca.pub_key_b64 || "—";
+      $("ca-pem").textContent = ca.cert_pem;
+      $("btn-ca-copy").disabled = false;
+      $("btn-ca-dl").disabled = false;
+    } else {
+      lastCaPem = "";
+      $("ca-status-badge").className = "badge warn";
+      $("ca-status-badge").textContent = "Not Initialized";
+      $("ca-meta-cn").textContent = "—";
+      $("ca-meta-fp").textContent = "—";
+      $("ca-meta-pub").textContent = "—";
+      $("ca-pem").textContent = ca && ca.__err ? "(" + ca.__err + ")" : "(no CA initialized yet)";
+      $("btn-ca-copy").disabled = true;
+      $("btn-ca-dl").disabled = true;
+    }
 
-    document.getElementById("tbl-tokens").innerHTML = (toks.tokens || []).map(t => `<tr>
-      <td class="mono">${esc(t.id)}</td>
-      <td class="mono"><b>${esc(t.subject)}</b></td>
-      <td class="mono">${esc(t.policies)}</td>
-      <td class="mono">${fmtTime(t.expires_at)}</td>
-      <td><span class="badge ${t.revoked ? 'err' : 'ok'}">${t.revoked ? 'revoked' : 'active'}</span></td>
-      <td>${t.revoked || t.id === 'root' ? '' : `<button class="btn danger" onclick="revokeToken('${esc(t.id)}')">Revoke</button>`}</td>
-    </tr>`).join("");
-    if (toks.__err) document.getElementById("tbl-tokens").innerHTML = errRow(6, toks.__err);
+    const certList = certs.certs || [];
+    $("cnt-pki").textContent = certs.__err ? "!" : String(certList.length);
+    $("pki-cert-count").textContent = certList.length + (certList.length === 1 ? " cert" : " certs");
+    if (certs.__err) {
+      $("tbl-certs").innerHTML = errRow(7, certs.__err);
+    } else if (!certList.length) {
+      $("tbl-certs").innerHTML = '<tr><td colspan="7" class="empty">No certificates issued yet.</td></tr>';
+    } else {
+      $("tbl-certs").innerHTML = certList.map(function (c) {
+        return "<tr>" +
+          '<td class="mono">#' + esc(c.serial) + "</td>" +
+          '<td class="mono"><b>' + esc(c.common_name) + "</b></td>" +
+          '<td class="mono wrap">' + esc(c.sans || "") + "</td>" +
+          '<td class="mono" title="' + esc(c.fingerprint || "") + '">' + esc((c.fingerprint || "").slice(0, 16)) + "…</td>" +
+          '<td class="mono">' + esc(fmtTime(c.not_after)) + "</td>" +
+          '<td><span class="badge ' + (c.revoked ? "bad" : "ok") + '">' + (c.revoked ? "revoked" : "active") + "</span></td>" +
+          "<td>" + (c.revoked ? "" : '<button class="btn sm danger" type="button" data-action="pki-revoke" data-serial="' + esc(c.serial) + '">Revoke</button>') + "</td>" +
+        "</tr>";
+      }).join("");
+    }
 
-    document.getElementById("tbl-audit").innerHTML = (aud.audit || []).map(a => `<tr>
-      <td class="mono">#${a.id}</td>
-      <td class="mono">${esc(a.subject)}</td>
-      <td class="mono">${esc(a.action)}</td>
-      <td class="mono">${esc(a.path)}</td>
-      <td><span class="badge ${a.outcome === 'ok' ? 'ok' : 'err'}">${esc(a.outcome)}</span></td>
-      <td>${esc(a.detail)}</td>
-      <td class="mono" style="color:var(--purple)">${esc((a.entry_hash || "").slice(0, 14))}…</td>
-    </tr>`).join("");
-    if (aud.__err) document.getElementById("tbl-audit").innerHTML = errRow(7, aud.__err);
-  } catch (e) { toast("Refresh error: " + e.message); }
-}
+    // 5. Tokens & Audit
+    const tokList = toks.tokens || [];
+    $("cnt-tokens").textContent = toks.__err ? "!" : String(tokList.length);
+    $("tok-count").textContent = tokList.length + (tokList.length === 1 ? " token" : " tokens");
+    if (toks.__err) {
+      $("tbl-tokens").innerHTML = errRow(6, toks.__err);
+    } else if (!tokList.length) {
+      $("tbl-tokens").innerHTML = '<tr><td colspan="6" class="empty">No tokens found.</td></tr>';
+    } else {
+      $("tbl-tokens").innerHTML = tokList.map(function (t) {
+        return "<tr>" +
+          '<td class="mono">' + esc(t.id) + "</td>" +
+          '<td class="mono"><b>' + esc(t.subject) + "</b></td>" +
+          '<td class="mono wrap">' + esc(t.policies) + "</td>" +
+          '<td class="mono">' + esc(fmtTime(t.expires_at)) + "</td>" +
+          '<td><span class="badge ' + (t.revoked ? "bad" : "ok") + '">' + (t.revoked ? "revoked" : "active") + "</span></td>" +
+          "<td>" + (t.revoked || t.id === "root" ? "" : '<button class="btn sm danger" type="button" data-action="tok-revoke" data-id="' + esc(t.id) + '">Revoke</button>') + "</td>" +
+        "</tr>";
+      }).join("");
+    }
 
-checkHealth();
+    const audList = aud.audit || [];
+    if (aud.__err) {
+      $("tbl-audit").innerHTML = errRow(8, aud.__err);
+    } else if (!audList.length) {
+      $("tbl-audit").innerHTML = '<tr><td colspan="8" class="empty">No audit entries recorded yet.</td></tr>';
+    } else {
+      $("tbl-audit").innerHTML = audList.map(function (a) {
+        return "<tr>" +
+          '<td class="mono">#' + esc(a.id) + "</td>" +
+          '<td class="mono">' + esc(fmtTime(a.created_at)) + "</td>" +
+          '<td class="mono">' + esc(a.subject) + "</td>" +
+          '<td class="mono">' + esc(a.action) + "</td>" +
+          '<td class="mono wrap">' + esc(a.path) + "</td>" +
+          '<td><span class="badge ' + (a.outcome === "ok" ? "ok" : "bad") + '">' + esc(a.outcome) + "</span></td>" +
+          '<td class="wrap">' + esc(a.detail) + "</td>" +
+          '<td class="mono muted" title="' + esc(a.entry_hash || "") + '">' + esc((a.entry_hash || "").slice(0, 14)) + "…</td>" +
+        "</tr>";
+      }).join("");
+    }
+  }
+
+  /* --- Static Event Bindings --- */
+  $("btn-init-vault").addEventListener("click", initVault);
+  $("btn-init-copy-all").addEventListener("click", function () {
+    if (!lastInitData) return;
+    const text = "Dial Root Token:\n" + lastInitData.root_token + "\n\nShamir Recovery Shares (threshold " + lastInitData.threshold + "):\n" + (lastInitData.shares || []).join("\n");
+    copyText(text, "all recovery credentials");
+  });
+  $("btn-init-continue").addEventListener("click", function () {
+    if (!lastInitData || !lastInitData.root_token) return;
+    token = lastInitData.root_token;
+    sessionStorage.setItem("dial_token", token);
+    lastInitData = null;
+    checkHealth();
+  });
+
+  $("btn-submit-share").addEventListener("click", submitShare);
+  $("inp-share").addEventListener("keydown", function (e) { if (e.key === "Enter") submitShare(); });
+
+  $("btn-login").addEventListener("click", login);
+  $("inp-token").addEventListener("keydown", function (e) { if (e.key === "Enter") login(); });
+
+  $("sb-refresh").addEventListener("click", refreshAll);
+  $("top-refresh").addEventListener("click", refreshAll);
+  $("sb-seal-btn").addEventListener("click", sealVault);
+  $("top-seal").addEventListener("click", sealVault);
+  $("sb-logout").addEventListener("click", logout);
+  $("top-logout").addEventListener("click", logout);
+
+  $("v-save-btn").addEventListener("click", saveVaultItem);
+  $("v-cancel-edit").addEventListener("click", clearVaultForm);
+  $("vr-close").addEventListener("click", function () { $("vault-reveal-card").classList.add("hidden"); });
+  $("v-search").addEventListener("input", renderVault);
+
+  $("btn-kv-save").addEventListener("click", putKv);
+  $("btn-kv-list").addEventListener("click", refreshAll);
+  $("kv-list-ns").addEventListener("keydown", function (e) { if (e.key === "Enter") refreshAll(); });
+  $("kv-insp-close").addEventListener("click", function () {
+    $("kv-inspector").classList.add("hidden");
+    $("kv-insp-val-wrap").classList.add("hidden");
+    $("kv-insp-vers-wrap").classList.add("hidden");
+  });
+  $("kv-insp-copy").addEventListener("click", function () {
+    copyText($("kv-insp-copy").dataset.copy || "", $("kv-insp-copy").dataset.label || "secret");
+  });
+
+  $("btn-tk-create").addEventListener("click", createTransitKey);
+  $("btn-tr-swap").addEventListener("click", function () {
+    const out = $("tr-out").textContent;
+    if (out && out !== "(output appears here)" && !out.startsWith("Error:")) $("tr-in").value = out;
+  });
+  $("btn-ts-sign").addEventListener("click", transitSignOp);
+  $("btn-ts-verify").addEventListener("click", transitVerifyOp);
+  $("btn-ts-copy-sig").addEventListener("click", function () { copyText($("ts-sig").value, "signature"); });
+
+  $("btn-ca-init").addEventListener("click", initCa);
+  $("btn-ca-copy").addEventListener("click", function () { copyText(lastCaPem, "Root CA PEM"); });
+  $("btn-ca-dl").addEventListener("click", function () { if (lastCaPem) downloadText("dial-root-ca.pem", lastCaPem); });
+  $("btn-cert-issue").addEventListener("click", issueCert);
+  $("btn-copy-cert").addEventListener("click", function () { if (lastIssuedCert) copyText(lastIssuedCert.cert_pem, "certificate PEM"); });
+  $("btn-copy-key").addEventListener("click", function () { if (lastIssuedCert) copyText(lastIssuedCert.key_pem, "private key PEM"); });
+  $("btn-dl-cert").addEventListener("click", function () {
+    if (!lastIssuedCert) return;
+    downloadText((lastIssuedCert.common_name || "cert") + ".pem", (lastIssuedCert.cert_pem || "") + "\n" + (lastIssuedCert.key_pem || ""));
+  });
+  $("btn-ac-issue").addEventListener("click", issueAccessCert);
+
+  $("btn-tok-mint").addEventListener("click", mintToken);
+  $("btn-tok-dismiss").addEventListener("click", function () {
+    $("tok-banner").classList.add("hidden");
+    $("tok-banner-val").textContent = "";
+  });
+  $("btn-audit-verify").addEventListener("click", verifyAudit);
+
+  /* --- Delegated Event Handling (XSS-safe, no inline JS strings) --- */
+  document.addEventListener("click", function (e) {
+    const themeBtn = e.target.closest("[data-theme-btn]");
+    if (themeBtn) { applyTheme(themeBtn.dataset.themeBtn); return; }
+
+    const navBtn = e.target.closest(".nav-item[data-tab]");
+    if (navBtn) { switchTab(navBtn.dataset.tab); return; }
+
+    const folderBtn = e.target.closest("[data-vault-folder]");
+    if (folderBtn) {
+      vaultFolderFilter = folderBtn.dataset.vaultFolder;
+      renderVault();
+      return;
+    }
+
+    const kvNsBtn = e.target.closest("[data-kv-ns]");
+    if (kvNsBtn) {
+      $("kv-list-ns").value = kvNsBtn.dataset.kvNs;
+      if (kvNsBtn.dataset.kvNs) $("kv-ns").value = kvNsBtn.dataset.kvNs;
+      refreshAll();
+      return;
+    }
+
+    const trOpBtn = e.target.closest("[data-transit-op]");
+    if (trOpBtn) { transitAeadOp(trOpBtn.dataset.transitOp); return; }
+
+    const actBtn = e.target.closest("[data-action]");
+    if (!actBtn) return;
+    const act = actBtn.dataset.action;
+
+    if (act === "copy-raw") {
+      copyText(actBtn.dataset.copy || "", actBtn.dataset.label || "value");
+    } else if (act === "copy-el") {
+      const el = $(actBtn.dataset.target);
+      if (el) copyText(el.textContent || "", actBtn.dataset.label || "value");
+    } else if (act === "toggle-pw") {
+      const inp = $(actBtn.dataset.target);
+      if (inp) {
+        const show = inp.type === "password";
+        inp.type = show ? "text" : "password";
+        actBtn.textContent = show ? "Hide" : "Show";
+      }
+    } else if (act === "gen-pw") {
+      const inp = $(actBtn.dataset.target);
+      if (inp) {
+        const pw = genPassword(24);
+        inp.value = pw;
+        inp.type = "text";
+        copyText(pw, "generated 24-char password");
+      }
+    } else if (act === "vault-reveal") {
+      revealVaultItem(actBtn.dataset.id);
+    } else if (act === "vault-copy") {
+      copyVaultSecret(actBtn.dataset.id);
+    } else if (act === "vault-edit") {
+      editVaultItem(actBtn.dataset.id);
+    } else if (act === "vault-del") {
+      deleteVaultItem(actBtn.dataset.id);
+    } else if (act === "kv-reveal") {
+      $("kv-insp-vers-wrap").classList.add("hidden");
+      inspectKvValue(actBtn.dataset.ns, actBtn.dataset.path, 0, false);
+    } else if (act === "kv-copy") {
+      inspectKvValue(actBtn.dataset.ns, actBtn.dataset.path, 0, true);
+    } else if (act === "kv-versions") {
+      showKvVersions(actBtn.dataset.ns, actBtn.dataset.path);
+    } else if (act === "kv-inspect-ver") {
+      inspectKvValue(actBtn.dataset.ns, actBtn.dataset.path, actBtn.dataset.ver, false);
+    } else if (act === "kv-copy-ver") {
+      inspectKvValue(actBtn.dataset.ns, actBtn.dataset.path, actBtn.dataset.ver, true);
+    } else if (act === "kv-rotate") {
+      rotateKv(actBtn.dataset.ns, actBtn.dataset.path);
+    } else if (act === "kv-del") {
+      deleteKv(actBtn.dataset.ns, actBtn.dataset.path);
+    } else if (act === "transit-use") {
+      if (actBtn.dataset.type === "ed25519") {
+        $("ts-key").value = actBtn.dataset.name;
+        $("ts-in").focus();
+      } else {
+        $("tr-key").value = actBtn.dataset.name;
+        $("tr-in").focus();
+      }
+    } else if (act === "transit-rotate") {
+      rotateTransitKey(actBtn.dataset.name);
+    } else if (act === "pki-revoke") {
+      revokeCert(actBtn.dataset.serial);
+    } else if (act === "tok-revoke") {
+      revokeToken(actBtn.dataset.id);
+    }
+  });
+
+  checkHealth();
+})();
 </script>
 </body>
 </html>
