@@ -306,7 +306,6 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
       }
       deliver_init_secrets(arena, state_path, strings.format(arena, "dial auto-unseal ({}) initialized vault:", boot.mode), strings.bytes(&sb))
       console.println("  (Save recovery shares offline; subsequent reboots auto-unseal via {})", boot.mode)
-      if ui_on { console.println("  Web Console    : http://{}:{}/ui", bind_addr, port) }
     } else {
       console.println("dial: auto-unsealed via {} (barrier open, audit logged)", boot.mode)
     }
@@ -334,7 +333,6 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     }
     // Off a terminal (a service log) the key is shown only when no file holds it.
     if tty || !saved { console.println("  Unseal Key : {}", ir.shares[0]) }
-    if ui_on { console.println("  Web Console: http://{}:{}/ui", bind_addr, port) }
   } else if dev_mode && store.initialized && store.sealed {
     kp := core.dev_unseal_path(arena, state_path)
     empty_raw: []u8
@@ -346,6 +344,9 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
       ok := core.unseal_vault_with_shares(arena, &store, shares[..]) catch false
       if ok {
         console.println("dial dev mode: unsealed from '{}'", kp)
+        if bytes.equal(root_override, "dial-dev-root") {
+          console.println("  Dev Token  : dial-dev-root")
+        }
       } else if store.unseal_refusal.len > 0 {
         console.eprintln("error: {}; the vault stays sealed", store.unseal_refusal)
       } else {

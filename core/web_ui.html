@@ -25,6 +25,11 @@
   .reveal-grid dt { color: var(--k-fg-faint); font-weight: 600; }
   .reveal-grid dd { margin: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; overflow-wrap: anywhere; }
   .progress-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--k-fg-soft); margin-bottom: 4px; }
+  .page-sub { font-size: 12.5px; color: var(--k-fg-soft); }
+  .mode-hint { font-size: 11px; line-height: 1.35; color: var(--k-fg-faint); padding: 0 2px; }
+  .empty-box { display: flex; flex-direction: column; align-items: center; gap: 6px; max-width: 480px; margin: 4px auto; }
+  .empty-title { font-weight: 700; font-size: 13.5px; color: var(--k-fg); }
+  .empty-sub { font-size: 12.5px; color: var(--k-fg-soft); line-height: 1.45; }
 </style>
 </head>
 <body>
@@ -138,7 +143,7 @@
       </div>
     </div>
     <h2>Sign in to Dial</h2>
-    <p>Enter your Dial bearer token (<code>dlt1...</code> or root token). Stored in <code>sessionStorage</code> for this browser tab only.</p>
+    <p>Enter your Dial bearer token (<code>dlt1...</code>, root token, or <code>dial-dev-root</code> in <code>--dev</code> mode). Stored in <code>sessionStorage</code> for this browser tab only.</p>
     <div class="stack">
       <label class="field">
         Bearer Token
@@ -171,25 +176,25 @@
         <span id="sb-auto" class="badge info hidden"></span>
       </div>
       <div class="nav-group">
-        <div class="nav-label">Secrets &amp; Crypto</div>
+        <div class="nav-label">Everyday</div>
         <button class="nav-item active" type="button" data-tab="vault">
-          <span>Vault &amp; 2FA</span>
+          <span>Passwords &amp; 2FA</span>
           <span id="cnt-vault" class="nav-count">0</span>
         </button>
         <button class="nav-item" type="button" data-tab="kv">
-          <span>KV Secrets</span>
+          <span>App Secrets</span>
           <span id="cnt-kv" class="nav-count">0</span>
         </button>
-        <button class="nav-item" type="button" data-tab="transit">
+        <div class="nav-label" data-advanced-ui="1">Crypto &amp; Access</div>
+        <button class="nav-item" type="button" data-tab="transit" data-advanced-ui="1">
           <span>Transit KMS</span>
           <span id="cnt-transit" class="nav-count">0</span>
         </button>
-        <button class="nav-item" type="button" data-tab="pki">
+        <button class="nav-item" type="button" data-tab="pki" data-advanced-ui="1">
           <span>Internal PKI CA</span>
           <span id="cnt-pki" class="nav-count">0</span>
         </button>
-        <div class="nav-label">Access &amp; Audit</div>
-        <button class="nav-item" type="button" data-tab="audit">
+        <button class="nav-item" type="button" data-tab="audit" data-advanced-ui="1">
           <span>Tokens &amp; Audit</span>
           <span id="cnt-tokens" class="nav-count">0</span>
         </button>
@@ -204,14 +209,19 @@
         </div>
         <div id="sb-policies" class="sb-user-pol" title="">—</div>
       </div>
-      <div class="theme-row">
+      <div class="theme-row" role="group" aria-label="View mode">
+        <button type="button" data-ui-mode="simple">Simple</button>
+        <button type="button" data-ui-mode="full">Full</button>
+      </div>
+      <div id="sb-mode-hint" class="mode-hint">Switch to <b>Full</b> for KMS, PKI CA, RBAC Tokens &amp; Audit.</div>
+      <div class="theme-row" role="group" aria-label="Color theme">
         <button type="button" data-theme-btn="dark">Dark</button>
         <button type="button" data-theme-btn="light">Light</button>
         <button type="button" data-theme-btn="warm">Warm</button>
       </div>
       <div class="row" style="gap:5px;">
         <button id="sb-refresh" class="btn sm" style="flex:1;" type="button">Refresh</button>
-        <button id="sb-seal-btn" class="btn sm danger" type="button">Seal</button>
+        <button id="sb-seal-btn" class="btn sm danger" type="button" data-advanced-ui="1">Seal</button>
         <button id="sb-logout" class="btn sm" type="button">Sign out</button>
       </div>
     </div>
@@ -220,12 +230,12 @@
   <div class="content">
     <header class="topbar">
       <div class="topbar-title">
-        <h1 id="page-title">Vault &amp; 2FA</h1>
-        <span id="page-subtitle" class="badge">Personal encrypted passwords &amp; RFC 6238 TOTP</span>
+        <h1 id="page-title">Passwords &amp; 2FA</h1>
+        <span id="page-subtitle" class="page-sub">Personal logins and live 2FA codes, encrypted in your vault</span>
       </div>
       <div class="topbar-actions">
         <button id="top-refresh" class="btn" type="button">Refresh</button>
-        <button id="top-seal" class="btn danger" type="button">Seal Vault</button>
+        <button id="top-seal" class="btn danger" type="button" data-advanced-ui="1">Seal Vault</button>
         <button id="top-logout" class="btn" type="button">Sign out</button>
       </div>
     </header>
@@ -296,7 +306,7 @@
 
         <div class="card">
           <div class="card-hd">
-            <h3>Stored Credentials</h3>
+            <h3>Stored Logins &amp; 2FA</h3>
             <div class="row">
               <input id="v-search" type="text" placeholder="Search title, user, URL, folder..." style="min-width:240px;" />
               <span id="v-count" class="badge">0 items</span>
@@ -322,11 +332,11 @@
         </div>
       </section>
 
-      <!-- TAB 2: KV SECRETS -->
+      <!-- TAB 2: APP SECRETS (KV) -->
       <section id="tab-kv" class="stack hidden">
         <div class="card">
           <div class="card-hd">
-            <h3>Write Versioned KV Secret</h3>
+            <h3>Save App Secret</h3>
           </div>
           <div class="card-bd stack">
             <div class="form-grid">
@@ -389,7 +399,7 @@
 
         <div class="card">
           <div class="card-hd">
-            <h3>KV Secrets</h3>
+            <h3>App Secrets</h3>
             <div class="row">
               <input id="kv-list-ns" type="text" placeholder="Namespace (blank = all for admin)" style="min-width:250px;" />
               <button id="btn-kv-list" class="btn" type="button">List</button>
@@ -790,12 +800,14 @@
   "use strict";
 
   const TAB_META = {
-    vault:   { title: "Vault & 2FA",      sub: "Personal encrypted passwords & RFC 6238 TOTP" },
-    kv:      { title: "KV Secrets",       sub: "Versioned namespace secrets & history" },
-    transit: { title: "Transit KMS",      sub: "Vault-compatible AEAD & Ed25519 key engine" },
-    pki:     { title: "Internal PKI CA",  sub: "Ed25519 X.509 v3 CA, leaf TLS & Door access certs" },
-    audit:   { title: "Tokens & Audit",   sub: "Path-scoped RBAC tokens & HMAC-SHA256 audit log" },
+    vault:   { title: "Passwords & 2FA", sub: "Personal logins and live 2FA codes, encrypted in your vault" },
+    kv:      { title: "App Secrets",     sub: "Key-value secrets injected into apps and dam stacks via dial://namespace/name" },
+    transit: { title: "Transit KMS",     sub: "Encrypt, decrypt, sign, and rotate keys via Vault-compatible APIs without exposing raw keys" },
+    pki:     { title: "Internal PKI CA", sub: "Run an internal Ed25519 Root CA and issue short-lived TLS or Door access certificates" },
+    audit:   { title: "Tokens & Audit",  sub: "Mint path-scoped RBAC tokens and verify the tamper-evident HMAC-SHA256 audit chain" },
   };
+  const ADVANCED_TABS = { transit: true, pki: true, audit: true };
+  let uiMode = "simple";
 
   let token = sessionStorage.getItem("dial_token") || "";
   let selfInfo = null;
@@ -885,6 +897,14 @@
     return '<tr><td colspan="' + cols + '"><span class="badge bad">error</span> ' + esc(msg) + "</td></tr>";
   }
 
+  function emptyRow(cols, title, subHtml, btnHtml) {
+    return '<tr><td colspan="' + cols + '" class="empty"><div class="empty-box">' +
+      '<div class="empty-title">' + esc(title) + "</div>" +
+      '<div class="empty-sub">' + subHtml + "</div>" +
+      (btnHtml || "") +
+    "</div></td></tr>";
+  }
+
   function soft(p) {
     return p.then(
       function (v) { return v; },
@@ -940,6 +960,32 @@
     let saved = "";
     try { saved = localStorage.getItem("dial_theme") || ""; } catch (_) {}
     applyTheme(saved);
+  })();
+
+  /* --- Simple / Full UI Mode --- */
+  function applyUiMode(mode) {
+    uiMode = mode === "full" ? "full" : "simple";
+    try { localStorage.setItem("dial_ui_mode", uiMode); } catch (_) {}
+    const isSimple = uiMode === "simple";
+    const btns = document.querySelectorAll("[data-ui-mode]");
+    for (let i = 0; i < btns.length; i++) {
+      btns[i].classList.toggle("active", btns[i].dataset.uiMode === uiMode);
+    }
+    const advEls = document.querySelectorAll("[data-advanced-ui]");
+    for (let i = 0; i < advEls.length; i++) {
+      advEls[i].classList.toggle("hidden", isSimple);
+    }
+    const hint = $("sb-mode-hint");
+    if (hint) hint.classList.toggle("hidden", !isSimple);
+    if (isSimple && ADVANCED_TABS[currentTab]) {
+      switchTab("vault");
+    }
+  }
+
+  (function initUiMode() {
+    let saved = "simple";
+    try { saved = localStorage.getItem("dial_ui_mode") || "simple"; } catch (_) {}
+    applyUiMode(saved);
   })();
 
   /* --- View & Tab Switching --- */
@@ -1280,7 +1326,21 @@
       return;
     }
     if (!list.length) {
-      $("tbl-vault").innerHTML = '<tr><td colspan="5" class="empty">No password items match.</td></tr>';
+      if (!vaultItems.length) {
+        $("tbl-vault").innerHTML = emptyRow(
+          5,
+          "No logins saved yet",
+          "Store your passwords and 2FA authenticator secrets here—encrypted in your vault with live 6-digit TOTP codes.",
+          '<button class="btn sm primary" type="button" data-action="focus-el" data-target="v-title">Add your first login</button>'
+        );
+      } else {
+        $("tbl-vault").innerHTML = emptyRow(
+          5,
+          "No logins match your filter",
+          "Try a different search term or switch back to all folders.",
+          '<button class="btn sm" type="button" data-action="vault-clear-filter">Clear filter</button>'
+        );
+      }
       return;
     }
     $("tbl-vault").innerHTML = list.map(function (x) {
@@ -1693,7 +1753,13 @@
       const hint = kvNs ? kv.__err : kv.__err + " (listing all namespaces requires admin; pick or type a namespace above)";
       $("tbl-kv").innerHTML = errRow(5, hint);
     } else if (!kvSecrets.length) {
-      $("tbl-kv").innerHTML = '<tr><td colspan="5" class="empty">No KV secrets stored in this scope.</td></tr>';
+      const scopeTitle = kvNs ? ('No app secrets in "' + kvNs + '" yet') : "No app secrets saved yet";
+      $("tbl-kv").innerHTML = emptyRow(
+        5,
+        scopeTitle,
+        "Save a key-value secret above (for example <code>default/db_url</code>), then inject it into apps or dam stacks with <code>dial://namespace/name</code> or <code>dial run</code>.",
+        '<button class="btn sm primary" type="button" data-action="focus-el" data-target="kv-path">Add your first secret</button>'
+      );
     } else {
       $("tbl-kv").innerHTML = kvSecrets.map(function (s) {
         const ref = "dial://" + s.namespace + "/" + s.path;
@@ -1723,7 +1789,12 @@
     if (tr.__err) {
       $("tbl-transit").innerHTML = errRow(5, tr.__err);
     } else if (!transitKeys.length) {
-      $("tbl-transit").innerHTML = '<tr><td colspan="5" class="empty">No transit keys created yet.</td></tr>';
+      $("tbl-transit").innerHTML = emptyRow(
+        5,
+        "No Transit KMS keys yet",
+        "Create a <code>chacha20-poly1305</code> key for AEAD encryption or an <code>ed25519</code> key for signing—raw key material never leaves Dial.",
+        '<button class="btn sm primary" type="button" data-action="focus-el" data-target="tk-name">Create your first key</button>'
+      );
     } else {
       $("tbl-transit").innerHTML = transitKeys.map(function (k) {
         const isSign = k.key_type === "ed25519";
@@ -1768,7 +1839,21 @@
     if (certs.__err) {
       $("tbl-certs").innerHTML = errRow(7, certs.__err);
     } else if (!certList.length) {
-      $("tbl-certs").innerHTML = '<tr><td colspan="7" class="empty">No certificates issued yet.</td></tr>';
+      if (lastCaPem) {
+        $("tbl-certs").innerHTML = emptyRow(
+          7,
+          "No certificates issued yet",
+          "Your internal Root CA is active. Issue a short-lived TLS/mTLS certificate (e.g. <code>api.home.arpa</code>) or a Door access certificate above.",
+          '<button class="btn sm primary" type="button" data-action="focus-el" data-target="cert-cn">Issue your first certificate</button>'
+        );
+      } else {
+        $("tbl-certs").innerHTML = emptyRow(
+          7,
+          "No certificates issued yet",
+          "Initialize your internal Ed25519 Root CA above first, then issue short-lived TLS/mTLS or Door zero-trust access certificates.",
+          '<button class="btn sm primary" type="button" data-action="focus-el" data-target="ca-cn">Initialize Root CA</button>'
+        );
+      }
     } else {
       $("tbl-certs").innerHTML = certList.map(function (c) {
         return "<tr>" +
@@ -1790,7 +1875,12 @@
     if (toks.__err) {
       $("tbl-tokens").innerHTML = errRow(6, toks.__err);
     } else if (!tokList.length) {
-      $("tbl-tokens").innerHTML = '<tr><td colspan="6" class="empty">No tokens found.</td></tr>';
+      $("tbl-tokens").innerHTML = emptyRow(
+        6,
+        "No tokens found",
+        "Mint a path-scoped RBAC token above to grant apps or teammates least-privilege access.",
+        '<button class="btn sm primary" type="button" data-action="focus-el" data-target="tok-sub">Mint a token</button>'
+      );
     } else {
       $("tbl-tokens").innerHTML = tokList.map(function (t) {
         return "<tr>" +
@@ -1808,7 +1898,12 @@
     if (aud.__err) {
       $("tbl-audit").innerHTML = errRow(8, aud.__err);
     } else if (!audList.length) {
-      $("tbl-audit").innerHTML = '<tr><td colspan="8" class="empty">No audit entries recorded yet.</td></tr>';
+      $("tbl-audit").innerHTML = emptyRow(
+        8,
+        "No audit entries yet",
+        "Every secret read, write, rotation, and certificate issuance is chained here with HMAC-SHA256.",
+        ""
+      );
     } else {
       $("tbl-audit").innerHTML = audList.map(function (a) {
         return "<tr>" +
@@ -1903,6 +1998,9 @@
     const themeBtn = e.target.closest("[data-theme-btn]");
     if (themeBtn) { applyTheme(themeBtn.dataset.themeBtn); return; }
 
+    const modeBtn = e.target.closest("[data-ui-mode]");
+    if (modeBtn) { applyUiMode(modeBtn.dataset.uiMode); return; }
+
     const navBtn = e.target.closest(".nav-item[data-tab]");
     if (navBtn) { switchTab(navBtn.dataset.tab); return; }
 
@@ -1985,6 +2083,16 @@
       revokeCert(actBtn.dataset.serial);
     } else if (act === "tok-revoke") {
       revokeToken(actBtn.dataset.id);
+    } else if (act === "focus-el") {
+      const el = $(actBtn.dataset.target);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.focus();
+      }
+    } else if (act === "vault-clear-filter") {
+      vaultFolderFilter = "";
+      $("v-search").value = "";
+      renderVault();
     }
   });
 

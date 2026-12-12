@@ -1027,6 +1027,11 @@ pub fn serve_dial(store: *DialStore, cfg: *const DialServerConfig) !io.IoErr {
   srv_arena := mem.arena_alloc(evented.storage_size(ecfg, workers.len) + 4 * mem.MiB)
   defer mem.arena_release(srv_arena)
   console.println("dial server listening on http://{}:{} (sealed={}, ui={})", cfg.bind_addr, cfg.port, store.sealed, cfg.enable_ui)
+  if cfg.enable_ui {
+    ui_host := cfg.bind_addr
+    if bytes.equal(ui_host, "0.0.0.0") { ui_host = "127.0.0.1" }
+    console.println("  Web Console: http://{}:{}/ui", ui_host, cfg.port)
+  }
   if router.failed { fail router.failure }
   try evented.serve(srv_arena, workers[..], addr, ecfg, dial_dispatch, &router)
 }
