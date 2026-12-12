@@ -1,0 +1,50 @@
+/* dial accent theme overrides (composed onto kit/site base.css). */
+:root {
+  --accent: #16a34a;
+  --accent-hover: #15803d;
+  --accent-soft: #f0fdf4;
+  --accent-fg: #ffffff;
+  --link: #15803d;
+  --mark: #dcfce7;
+  --hl-l: #15803d;
+  --hl-b: #16a34a;
+}
+
+:root[data-theme="warm"] {
+  --accent: #15803d;
+  --accent-hover: #166534;
+  --accent-soft: #dcfce7;
+  --accent-fg: #ffffff;
+  --link: #15803d;
+  --mark: #bbf7d0;
+  --hl-l: #15803d;
+  --hl-b: #15803d;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-theme="warm"]) {
+    --accent: #4ade80;
+    --accent-hover: #86efac;
+    --accent-soft: #052e16;
+    --accent-fg: #031d0d;
+    --link: #4ade80;
+    --mark: #14532d;
+    --hl-l: #4ade80;
+    --hl-b: #4ade80;
+  }
+}
+
+:root[data-theme="dark"] {
+  --accent: #4ade80;
+  --accent-hover: #86efac;
+  --accent-soft: #052e16;
+  --accent-fg: #031d0d;
+  --link: #4ade80;
+  --mark: #14532d;
+  --hl-l: #4ade80;
+  --hl-b: #4ade80;
+}
+
+.band-why .band-title { border-bottom-color: #14b8a6; }
+.why-num { color: #4ade80; }
+.why-grid code { color: #86efac; }
