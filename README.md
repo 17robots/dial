@@ -2,7 +2,22 @@
 
 **Pure-Dyn Secrets Manager, Vault-Compatible Transit KMS, Internal PKI CA, SOPS-style Git Encryption, and Personal Password + 2FA TOTP Vault.**
 
-`dial` is the secrets & cryptography pillar of the `17robots` stack (`dcf` · `draw` · `dam` · `desk` · `dial` · `door`). It ships as a single native binary that needs only the system `libsqlite3` (no `curl` or other runtime).
+`dial` is the secrets & cryptography pillar of the [`17robots`](https://17robots.github.io/) stack (`dcf` · `draw` · `dam` · `desk` · `dial` · `door` · `deck`). It ships as a single native binary that needs only the system `libsqlite3` (no `curl` or other runtime). See [`starter-stack`](https://github.com/17robots/starter-stack) for a 7-stage progressive walkthrough.
+
+![Dial Web Console](https://17robots.github.io/screenshots/dial.png)
+
+## Install
+
+```bash
+# Homebrew (macOS Apple Silicon & Linux)
+brew tap 17robots/tap && brew install dial
+
+# Or mise (pinned & SLSA-attested)
+mise use -g github:17robots/dial@latest
+
+# Or verified one-shot installer (no brew or mise required)
+curl -fsSL https://17robots.github.io/install.sh | sh -s -- dial
+```
 
 ## Features
 
