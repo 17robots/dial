@@ -183,6 +183,9 @@ fn test_vault_seal_unseal_kv_transit_personal_and_audit() {
 
   // 7. Embedded Web UI integrity
   testing.expect(DialWebUiHtml.len > 6000 && bytes.contains(DialWebUiHtml, "/v1/vault/items") && bytes.contains(DialWebUiHtml, "/v1/transit/"), "embedded Web UI intact")
+  testing.expect(!bytes.contains(DialWebUiHtml, "homelab") && !bytes.contains(DialWebUiHtml, "cloudlab"), "no hardcoded personal presets in Web UI")
+  testing.expect(!bytes.contains(DialWebUiHtml, "confirm("), "no blocking window.confirm in Web UI")
+  testing.expect(bytes.contains(DialWebUiHtml, "KitUI.initShortcuts") && bytes.contains(DialWebUiHtml, "KitUI.confirmInline") && bytes.contains(DialWebUiHtml, "data-closable") && bytes.contains(DialWebUiHtml, "data-shortcut-search"), "KitUI v0.8.1 interactions wired")
 }
 
 fn test_auto_unseal_keyfile_init_and_reboot_recovery() {
