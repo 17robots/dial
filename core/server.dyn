@@ -39,10 +39,11 @@ struct DialServerState {
   lock: sync.Mutex,
 }
 
-dial_routes: [31]http.Route<DialServerState> = [
+dial_routes: [32]http.Route<DialServerState> = [
   http.get("/ui", h_web_ui),
   http.get("/ui/", h_web_ui),
   http.get("/ui/style.css", h_web_ui_css),
+  http.get("/ui/console.js", h_web_ui_js),
   http.get("/v1/sys/health", h_health),
   http.post("/v1/sys/init", h_init),
   http.post("/v1/sys/unseal", h_unseal),
@@ -195,6 +196,17 @@ fn h_web_ui_css(res: *http.Response, _req: *const http.Request, st: *DialServerS
   try http.respond(res, kit.console_css(), http.ResponseOptions{ status: 200, content_type: "text/css; charset=utf-8", headers: hdrs[..] })
 }
 
+fn h_web_ui_js(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
+  if !st.enable_ui {
+    try http.respond(res, "Dial Web UI disabled (pass --ui)\n", http.ResponseOptions{ status: 404, content_type: "text/plain" })
+    return
+  }
+  hdrs: [1]http.Header = [
+    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
+  ]
+  try http.respond(res, kit.console_js(), http.ResponseOptions{ status: 200, content_type: "application/javascript; charset=utf-8", headers: hdrs[..] })
+}
+
 fn h_health(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -216,18 +228,18 @@ fn h_health(res: *http.Response, _req: *const http.Request, st: *DialServerState
     res,
     200,
     strings.format(
-    arena,
-    "{{\"status\":\"ok\",\"version\":{},\"initialized\":{},\"sealed\":{},\"shares\":{},\"threshold\":{},\"unseal_progress\":{},\"auto_unseal\":{},\"auto_unseal_mode\":{},\"suite\":{}}}",
-    json.write_string(arena, dial_version()),
-    init_s,
-    seal_s,
-    shn,
-    thr,
-    prog,
-    auto_s,
-    json.write_string(arena, auto_mode),
-    suite_j,
-  ),
+      arena,
+      "{{\"status\":\"ok\",\"version\":{},\"initialized\":{},\"sealed\":{},\"shares\":{},\"threshold\":{},\"unseal_progress\":{},\"auto_unseal\":{},\"auto_unseal_mode\":{},\"suite\":{}}}",
+      json.write_string(arena, dial_version()),
+      init_s,
+      seal_s,
+      shn,
+      thr,
+      prog,
+      auto_s,
+      json.write_string(arena, auto_mode),
+      suite_j,
+    ),
   )
 }
 
@@ -447,16 +459,16 @@ fn h_kv_list(res: *http.Response, req: *const http.Request, st: *DialServerState
     strings.push(
       &b,
       strings.format(
-      arena,
-      "{{\"namespace\":{},\"path\":{},\"version\":{},\"ttl_secs\":{},\"expires_at\":{},\"created_by\":{},\"created_at\":{}}}",
-      json.write_string(arena, r.namespace),
-      json.write_string(arena, r.path),
-      r.version,
-      r.ttl_secs,
-      r.expires_at,
-      json.write_string(arena, r.created_by),
-      r.created_at,
-    ),
+        arena,
+        "{{\"namespace\":{},\"path\":{},\"version\":{},\"ttl_secs\":{},\"expires_at\":{},\"created_by\":{},\"created_at\":{}}}",
+        json.write_string(arena, r.namespace),
+        json.write_string(arena, r.path),
+        r.version,
+        r.ttl_secs,
+        r.expires_at,
+        json.write_string(arena, r.created_by),
+        r.created_at,
+      ),
     )
   }
   strings.push(&b, "]}")
@@ -495,14 +507,14 @@ fn h_kv_get(res: *http.Response, req: *const http.Request, st: *DialServerState)
     res,
     200,
     strings.format(
-    arena,
-    "{{\"namespace\":{},\"path\":{},\"version\":{},\"value\":{},\"expires_at\":{}}}",
-    json.write_string(arena, rec.namespace),
-    json.write_string(arena, rec.path),
-    rec.version,
-    json.write_string(arena, rec.value),
-    rec.expires_at,
-  ),
+      arena,
+      "{{\"namespace\":{},\"path\":{},\"version\":{},\"value\":{},\"expires_at\":{}}}",
+      json.write_string(arena, rec.namespace),
+      json.write_string(arena, rec.path),
+      rec.version,
+      json.write_string(arena, rec.value),
+      rec.expires_at,
+    ),
   )
 }
 
@@ -842,19 +854,19 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       strings.push(
         &b,
         strings.format(
-        arena,
-        "{{\"id\":{},\"owner\":{},\"title\":{},\"username\":{},\"url\":{},\"folder\":{},\"totp_code\":{},\"totp_remaining\":{},\"updated_at\":{}{}}}",
-        json.write_string(arena, it.id),
-        json.write_string(arena, it.owner),
-        json.write_string(arena, it.title),
-        json.write_string(arena, it.username),
-        json.write_string(arena, it.url),
-        json.write_string(arena, it.folder),
-        json.write_string(arena, tcode),
-        trem,
-        it.updated_at,
-        corrupt_s,
-      ),
+          arena,
+          "{{\"id\":{},\"owner\":{},\"title\":{},\"username\":{},\"url\":{},\"folder\":{},\"totp_code\":{},\"totp_remaining\":{},\"updated_at\":{}{}}}",
+          json.write_string(arena, it.id),
+          json.write_string(arena, it.owner),
+          json.write_string(arena, it.title),
+          json.write_string(arena, it.username),
+          json.write_string(arena, it.url),
+          json.write_string(arena, it.folder),
+          json.write_string(arena, tcode),
+          trem,
+          it.updated_at,
+          corrupt_s,
+        ),
       )
     }
     strings.push(&b, "]}")
@@ -976,7 +988,7 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
 // Paths a sealed vault still answers: health, init, unseal, seal and the static console
 // page (which only shows the unseal form until the vault opens).
 fn sealed_exempt(path: str) bool {
-  return bytes.equal(path, "/v1/sys/health") || bytes.equal(path, "/v1/sys/init") || bytes.equal(path, "/v1/sys/unseal") || bytes.equal(path, "/v1/sys/seal") || bytes.equal(path, "/ui") || bytes.equal(path, "/ui/") || bytes.equal(path, "/ui/style.css")
+  return bytes.equal(path, "/v1/sys/health") || bytes.equal(path, "/v1/sys/init") || bytes.equal(path, "/v1/sys/unseal") || bytes.equal(path, "/v1/sys/seal") || bytes.equal(path, "/ui") || bytes.equal(path, "/ui/") || bytes.equal(path, "/ui/style.css") || bytes.equal(path, "/ui/console.js")
 }
 
 // The one seal gate: while sealed, every route except sealed_exempt answers 503 before

@@ -85,9 +85,9 @@
       </div>
     </div>
     <div class="theme-row" style="margin-top:18px;">
-      <button type="button" data-theme-btn="dark">Dark</button>
-      <button type="button" data-theme-btn="light">Light</button>
-      <button type="button" data-theme-btn="warm">Warm</button>
+      <button type="button" data-theme-pick="dark">Dark</button>
+      <button type="button" data-theme-pick="light">Light</button>
+      <button type="button" data-theme-pick="warm">Warm</button>
     </div>
   </div>
 </div>
@@ -121,9 +121,9 @@
       <div id="unseal-err" class="inline-err"></div>
     </div>
     <div class="theme-row" style="margin-top:18px;">
-      <button type="button" data-theme-btn="dark">Dark</button>
-      <button type="button" data-theme-btn="light">Light</button>
-      <button type="button" data-theme-btn="warm">Warm</button>
+      <button type="button" data-theme-pick="dark">Dark</button>
+      <button type="button" data-theme-pick="light">Light</button>
+      <button type="button" data-theme-pick="warm">Warm</button>
     </div>
   </div>
 </div>
@@ -153,9 +153,9 @@
       <div id="login-err" class="inline-err"></div>
     </div>
     <div class="theme-row" style="margin-top:18px;">
-      <button type="button" data-theme-btn="dark">Dark</button>
-      <button type="button" data-theme-btn="light">Light</button>
-      <button type="button" data-theme-btn="warm">Warm</button>
+      <button type="button" data-theme-pick="dark">Dark</button>
+      <button type="button" data-theme-pick="light">Light</button>
+      <button type="button" data-theme-pick="warm">Warm</button>
     </div>
   </div>
 </div>
@@ -216,9 +216,9 @@
       </div>
       <div id="sb-mode-hint" class="mode-hint">Switch to <b>Full</b> for KMS, PKI CA, RBAC Tokens &amp; Audit.</div>
       <div class="theme-row" role="group" aria-label="Color theme">
-        <button type="button" data-theme-btn="dark">Dark</button>
-        <button type="button" data-theme-btn="light">Light</button>
-        <button type="button" data-theme-btn="warm">Warm</button>
+        <button type="button" data-theme-pick="dark">Dark</button>
+        <button type="button" data-theme-pick="light">Light</button>
+        <button type="button" data-theme-pick="warm">Warm</button>
       </div>
       <div class="row" style="gap:5px;">
         <button id="sb-refresh" class="btn sm" style="flex:1;" type="button">Refresh</button>
@@ -796,6 +796,7 @@
 
 <div id="toast" class="toast hidden"></div>
 
+<script src="/ui/console.js"></script>
 <script>
 (function () {
   "use strict";
@@ -830,14 +831,12 @@
   /* --- Helpers --- */
   function $(id) { return document.getElementById(id); }
 
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
-  }
+  const esc = KitUI.esc;
+  const toast = KitUI.toast;
+  const copyText = KitUI.copyText;
 
   function fmtTime(ts) {
-    return ts ? new Date(ts * 1000).toLocaleString() : "never";
+    return ts ? KitUI.fmtDateTime(ts) : "never";
   }
 
   function utf8ToB64(str) {
@@ -852,25 +851,6 @@
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     return new TextDecoder().decode(bytes);
-  }
-
-  function toast(msg) {
-    const el = $("toast");
-    el.textContent = msg;
-    el.classList.remove("hidden");
-    clearTimeout(el._t);
-    el._t = setTimeout(function () { el.classList.add("hidden"); }, 4200);
-  }
-
-  function copyText(txt, label) {
-    if (!navigator.clipboard) {
-      toast("Clipboard unavailable in this browser context");
-      return;
-    }
-    navigator.clipboard.writeText(String(txt || "")).then(
-      function () { toast("Copied " + label); },
-      function () { toast("Copy failed — browser blocked clipboard"); }
-    );
   }
 
   function downloadText(filename, content) {
@@ -943,25 +923,7 @@
   }
 
   /* --- Theme Switcher --- */
-  function applyTheme(t) {
-    if (t === "dark" || t === "light" || t === "warm") {
-      document.documentElement.dataset.theme = t;
-      try { localStorage.setItem("dial_theme", t); } catch (_) {}
-    } else {
-      delete document.documentElement.dataset.theme;
-    }
-    const active = document.documentElement.dataset.theme || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-    const btns = document.querySelectorAll("[data-theme-btn]");
-    for (let i = 0; i < btns.length; i++) {
-      btns[i].classList.toggle("active", btns[i].dataset.themeBtn === active);
-    }
-  }
-
-  (function initTheme() {
-    let saved = "";
-    try { saved = localStorage.getItem("dial_theme") || ""; } catch (_) {}
-    applyTheme(saved);
-  })();
+  KitUI.initTheme("dial_theme");
 
   /* --- Simple / Full UI Mode --- */
   function applyUiMode(mode) {
@@ -1003,36 +965,6 @@
     for (let i = 0; i < els.length; i++) els[i].textContent = text;
   }
 
-  function renderSuiteLinks(suite) {
-    const el = $("sb-suite");
-    if (!el) return;
-    const s = suite && typeof suite === "object" ? suite : {};
-    const safeUrl = function (u) {
-      return typeof u === "string" && /^https?:\/\/[^\s"'<>\\]+$/i.test(u) ? u : "";
-    };
-    const siblings = ["door", "desk", "deck"].filter(function (k) { return !!safeUrl(s[k]); });
-    if (!siblings.length) {
-      el.innerHTML = "";
-      el.classList.add("hidden");
-      return;
-    }
-    const order = ["dial", "door", "desk", "deck"];
-    let chips = "";
-    for (let i = 0; i < order.length; i++) {
-      const name = order[i];
-      if (name === "dial") {
-        chips += '<span class="suite-chip current"><span class="suite-dot dial"></span>dial</span>';
-      } else {
-        const href = safeUrl(s[name]);
-        if (href) {
-          chips += '<a class="suite-chip" href="' + esc(href) + '" rel="noopener noreferrer"><span class="suite-dot ' + name + '"></span>' + name + "</a>";
-        }
-      }
-    }
-    el.innerHTML = '<div class="nav-label">17robots suite</div><div class="suite-grid">' + chips + "</div>";
-    el.classList.remove("hidden");
-  }
-
   function switchTab(name) {
     if (!TAB_META[name]) return;
     currentTab = name;
@@ -1054,7 +986,7 @@
       const h = await api("GET", "/v1/sys/health");
       healthInfo = h;
       setVersionBadges(h.version || "");
-      renderSuiteLinks(h.suite);
+      KitUI.renderSuiteLinks("sb-suite", "dial", h.suite);
 
       if (!h.initialized) {
         stopTimers();
@@ -2027,9 +1959,6 @@
 
   /* --- Delegated Event Handling (XSS-safe, no inline JS strings) --- */
   document.addEventListener("click", function (e) {
-    const themeBtn = e.target.closest("[data-theme-btn]");
-    if (themeBtn) { applyTheme(themeBtn.dataset.themeBtn); return; }
-
     const modeBtn = e.target.closest("[data-ui-mode]");
     if (modeBtn) { applyUiMode(modeBtn.dataset.uiMode); return; }
 

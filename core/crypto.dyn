@@ -4,28 +4,19 @@
 //   - CSPRNG password generator
 //   - Pure-Dyn RFC 3174 SHA-1 + HMAC-SHA1 + RFC 6238 TOTP (2FA authenticator compatible!)
 
+use kit "../deps/kit"
 use "core/bytes"
 use aead "core/crypto/chacha20poly1305"
 use "core/crypto/hmac"
-use "core/crypto/sha256"
 use "core/io"
 use "heap/encoding/base64"
 use "heap/mem"
 use "heap/strings"
 use "std/crypto/random"
-use "std/time"
 
-pub fn now_unix_secs() i64 {
-  return time.realtime_now().seconds
-}
+pub fn now_unix_secs() i64 { return kit.now_unix_secs() }
 
-pub fn trim_ascii(s: []const u8) []const u8 {
-  a: usize = 0
-  b := s.len
-  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
-  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
-  return s[a..b]
-}
+pub fn trim_ascii(s: []const u8) []const u8 { return kit.trim_ascii(s) }
 
 pub fn find_byte(s: []const u8, needle: u8) usize {
   for i in 0..s.len {
@@ -34,51 +25,15 @@ pub fn find_byte(s: []const u8, needle: u8) usize {
   return s.len
 }
 
-pub fn hex_nibble(c: u8) u8 {
-  if c >= '0' && c <= '9' { return c - '0' }
-  if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
-  if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
-  return 255
-}
+pub fn hex_nibble(c: u8) u8 { return kit.hex_nibble(c) }
 
-pub fn hex_encode(arena: *mem.Arena, data: []const u8) str {
-  digits := "0123456789abcdef"
-  out := mem.push_bytes(arena, data.len * 2)
-  for i in 0..data.len {
-    b := data[i]
-    out[i * 2] = digits[b >> 4]
-    out[i * 2 + 1] = digits[b & 0x0F]
-  }
-  return out
-}
+pub fn hex_encode(arena: *mem.Arena, data: []const u8) str { return kit.hex_encode(arena, data) }
 
-pub fn hex_decode(arena: *mem.Arena, s: []const u8) []u8!io.IoErr {
-  if (s.len % 2) != 0 { fail .InvalidInput }
-  n := s.len / 2
-  out := mem.push_bytes(arena, n)
-  for i in 0..n {
-    hi := hex_nibble(s[i * 2])
-    lo := hex_nibble(s[i * 2 + 1])
-    if hi > 15 || lo > 15 { fail .InvalidInput }
-    out[i] = (hi << 4) | lo
-  }
-  return out
-}
+pub fn hex_decode(arena: *mem.Arena, s: []const u8) []u8!io.IoErr { return try kit.hex_decode(arena, s) }
 
-pub fn sha256_hex(arena: *mem.Arena, data: []const u8) str {
-  digest: [32]u8
-  _ = sha256.sum(digest[..], data)
-  return hex_encode(arena, digest[..])
-}
+pub fn sha256_hex(arena: *mem.Arena, data: []const u8) str { return kit.sha256_hex(arena, data) }
 
-pub fn constant_time_equal(a: []const u8, b: []const u8) bool {
-  if a.len != b.len { return false }
-  diff: u8 = 0
-  for i in 0..a.len {
-    diff |= a[i] ^ b[i]
-  }
-  return diff == 0
-}
+pub fn constant_time_equal(a: []const u8, b: []const u8) bool { return kit.constant_time_equal(a, b) }
 
 pub fn generate_key32() [32]u8!io.IoErr {
   key: [32]u8
@@ -88,11 +43,7 @@ pub fn generate_key32() [32]u8!io.IoErr {
 
 // Random bytes as hex. Fails when the operating system CSPRNG fails; it never
 // falls back to fixed bytes.
-pub fn random_hex(arena: *mem.Arena, nbytes: usize) str!io.IoErr {
-  buf := mem.push_bytes(arena, nbytes)
-  random.fill(buf) catch { fail .InvalidInput }
-  return hex_encode(arena, buf)
-}
+pub fn random_hex(arena: *mem.Arena, nbytes: usize) str!io.IoErr { return try kit.random_hex(arena, nbytes) }
 
 fn aead_seal_prefixed(arena: *mem.Arena, prefix: str, key: *const [32]u8, aad: []const u8, plain: []const u8) str!io.IoErr {
   nonce: [12]u8
