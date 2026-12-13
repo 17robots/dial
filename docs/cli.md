@@ -17,7 +17,7 @@
 ## Commands
 
 ```text
-dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--root-token TOK] [--audit-webhook URL] [--state PATH] [--ui] [--auto-unseal-keyfile P | --auto-unseal-tpm [--tpm-handle H]]
+dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--root-token TOK] [--audit-webhook URL] [--state PATH] [--ui | --no-ui] [--auto-unseal-keyfile P | --auto-unseal-tpm [--tpm-handle H]]
 dial init     [--shares 5] [--threshold min(3,shares)] [--server URL]
 dial unseal   <share | --value-env VAR | --value-file F|-> [--server URL]
 dial seal     [--server URL --token TOK]
@@ -34,8 +34,12 @@ dial totp     <base32-or-otpauth-uri | --value-env VAR | --value-file F|->
 dial gen      [length] [--no-symbols] [--hex]
 dial token    create [--subject S] [--shared-subject] [--policies P] [--ttl SECS] | list | revoke <id>
 dial audit    [--verify [--state PATH]]
+dial self-update [VERSION] [--check] [--force]
+dial completions <bash|zsh|fish>
+dial version  (or --version, -V)
 ```
 
+- `dial server --dev` starts an auto-unsealed local vault and enables the Web UI at `/ui` automatically (pass `--no-ui` to disable `/ui`).
 - `dial help` lists every command. `dial <command> --help` (or `-h`, or `dial help <command>`) prints that command's usage and exits 0 without doing anything else: `dial server --help` opens no database and listens on no port, and client commands contact no server.
 - Secret values can stay out of the process arguments, where `ps`, `/proc/<pid>/cmdline` and shell history would show them. Wherever a command takes a secret value (`kv set`, `transit encrypt|decrypt|rewrap`, `vault add`, `totp`, `unseal`), `--value-env VAR` reads it from the environment variable `VAR`, `--value-file F` reads it from the file `F`, and `--value-file -` reads it from stdin. `vault add` takes its TOTP secret the same way with `--totp-env` / `--totp-file`. One trailing newline (`\n` or `\r\n`) is dropped from file and stdin input; anything else is kept as is (unseal shares and TOTP secrets are also trimmed of surrounding whitespace). Giving a value both as an argument and with a flag, an unset or empty variable, and an empty or unreadable file are errors (exit 2), and nothing is sent. Input is limited to 1 MiB.
 

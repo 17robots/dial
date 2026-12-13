@@ -145,13 +145,16 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     print_usage()
     return 0
   }
-  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") {
+  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") || bytes.equal(cmd, "-V") {
     console.println("dial {}", core.dial_version())
     return 0
   }
   if bytes.equal(cmd, "self-update") {
     if !self_update_downgrade_ok(rest) { return 1 }
     return kit.run_self_update(arena, "17robots/dial", "dial", core.dial_version(), SelfUpdateMinSigned, rest, "Restart running dial servers to pick up the new binary.")
+  }
+  if bytes.equal(cmd, "completions") {
+    return cmd_completions(arena, rest)
   }
   // `dial CMD --help` must not start a server, open a store or touch the network.
   if wants_help(rest) {
@@ -183,8 +186,8 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 // One line per command, printed by `dial help` and, filtered to one command, by `dial CMD --help`.
-usage_lines: [18]str = [
-  "  dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--state PATH] [--ui] [--auto-unseal-keyfile P | --auto-unseal-tpm]",
+usage_lines: [19]str = [
+  "  dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--state PATH] [--ui | --no-ui] [--auto-unseal-keyfile P | --auto-unseal-tpm]",
   "  dial init     [--shares 5] [--threshold min(3,shares)] [--server URL]",
   "  dial unseal   <share | --value-env VAR | --value-file F|-> [--server URL]",
   "  dial seal     [--server URL --token TOK]",
@@ -202,6 +205,7 @@ usage_lines: [18]str = [
   "  dial token    create [--subject S] [--shared-subject] [--policies P] [--ttl SECS] | list | revoke <id>",
   "  dial audit    [--verify [--state PATH]]",
   "  dial self-update [VERSION] [--check] [--force]   Upgrade this dial binary to the latest release",
+  "  dial completions <bash|zsh|fish>                 Print shell tab-completion script",
 ]
 
 fn print_usage() {
@@ -210,6 +214,8 @@ fn print_usage() {
   console.println("Usage:")
   for line in usage_lines { console.println("{}", line) }
   console.println("")
+  console.println("Dev mode: `dial server --dev` starts an auto-unsealed vault and enables the Web UI at /ui (pass --no-ui to disable).")
+  console.println("Flags: -h, --help (show help), -V, --version (show version).")
   console.println("Secret values can stay out of the process arguments: --value-env VAR reads a variable,")
   console.println("--value-file F reads a file and --value-file - reads stdin (one trailing newline is dropped).")
 }
@@ -237,6 +243,10 @@ fn print_command_usage(cmd: str) bool {
       console.println("{}", line)
       found = true
     }
+  }
+  if found && bytes.equal(cmd, "server") {
+    console.println("")
+    console.println("--dev starts an auto-unsealed local vault and enables the Web UI at /ui (pass --no-ui to disable).")
   }
   if found && (bytes.equal(cmd, "kv") || bytes.equal(cmd, "transit") || bytes.equal(cmd, "vault") || bytes.equal(cmd, "unseal") || bytes.equal(cmd, "totp")) {
     console.println("")
@@ -280,7 +290,11 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
   // Secrets may come from the environment so they stay out of the process arguments.
   root_override := find_flag(args, "--root-token", env_or(arena, "DIAL_ROOT_TOKEN", ""))
   if root_override.len == 0 && dev_mode { root_override = "dial-dev-root" }
-  ui_on := has_flag(args, "--ui") || dev_mode
+  ui_on := dev_mode
+  for a in args {
+    if bytes.equal(a, "--ui") { ui_on = true }
+    if bytes.equal(a, "--no-ui") { ui_on = false }
+  }
   webhook := find_flag(args, "--audit-webhook", env_or(arena, "DIAL_AUDIT_WEBHOOK", ""))
   auto_keyfile := find_flag(args, "--auto-unseal-keyfile", env_or(arena, "DIAL_AUTO_UNSEAL_KEYFILE", ""))
   auto_tpm := has_flag(args, "--auto-unseal-tpm") || bytes.equal(env_or(arena, "DIAL_AUTO_UNSEAL_TPM", ""), "1")
@@ -1000,4 +1014,48 @@ fn cmd_audit(arena: *mem.Arena, args: [][]const u8) i32 {
   console.println("{}", resp.body)
   if !resp.ok { return 1 }
   return 0
+}
+
+fn cmd_completions(arena: *mem.Arena, args: [][]const u8) i32 {
+  cmds: [20]kit.CompletionCmd = [
+    kit.CompletionCmd{ name: "server", desc: "Start the dial secrets, KMS, PKI, and web UI server" },
+    kit.CompletionCmd{ name: "init", desc: "Initialize a new vault with Shamir key shares" },
+    kit.CompletionCmd{ name: "unseal", desc: "Submit a Shamir share to unseal the vault" },
+    kit.CompletionCmd{ name: "seal", desc: "Seal the vault and zero the master key" },
+    kit.CompletionCmd{ name: "status", desc: "Show vault health and seal status" },
+    kit.CompletionCmd{ name: "kv", desc: "Manage versioned KV v2 secrets (set, get, list, rm)" },
+    kit.CompletionCmd{ name: "run", desc: "Inject secrets into a child process environment" },
+    kit.CompletionCmd{ name: "encrypt", desc: "Encrypt values in a .dcf file in SOPS style" },
+    kit.CompletionCmd{ name: "decrypt", desc: "Decrypt values in an encrypted .dcf file" },
+    kit.CompletionCmd{ name: "transit", desc: "Vault-compatible Transit KMS operations" },
+    kit.CompletionCmd{ name: "pki", desc: "Manage internal Ed25519 PKI CA and certificates" },
+    kit.CompletionCmd{ name: "vault", desc: "Manage personal password and 2FA TOTP vault items" },
+    kit.CompletionCmd{ name: "totp", desc: "Compute a live 6-digit RFC 6238 TOTP code" },
+    kit.CompletionCmd{ name: "gen", desc: "Generate a CSPRNG password or hex key" },
+    kit.CompletionCmd{ name: "token", desc: "Create, list, and revoke path-scoped tokens" },
+    kit.CompletionCmd{ name: "audit", desc: "Inspect or verify the tamper-evident audit chain" },
+    kit.CompletionCmd{ name: "self-update", desc: "Upgrade this dial binary to the latest release" },
+    kit.CompletionCmd{ name: "completions", desc: "Print shell tab-completion script (bash, zsh, fish)" },
+    kit.CompletionCmd{ name: "version", desc: "Show dial version" },
+    kit.CompletionCmd{ name: "help", desc: "Show help for dial or a subcommand" },
+  ]
+  flags: [39]str = [
+    "--server", "--token", "--port", "--bind", "--dev", "--state", "--ui", "--no-ui",
+    "--root-token", "--audit-webhook", "--auto-unseal-keyfile", "--auto-unseal-tpm", "--tpm-handle",
+    "--shares", "--threshold", "--ns", "--ttl", "--json", "--file", "--key", "--key-file", "-i",
+    "--value-env", "--value-file", "--totp", "--totp-env", "--totp-file", "--type", "--cn", "--force",
+    "--user", "--url", "--no-symbols", "--hex", "--subject", "--shared-subject", "--policies",
+    "--verify", "--check",
+  ]
+  no_dyn: []const str
+  spec := kit.CompletionSpec{
+    tool: "dial",
+    commands: cmds[..],
+    flags: flags[..],
+    dynamic_bash: "",
+    dynamic_zsh: "",
+    dynamic_fish: "",
+    dynamic_subcmds: no_dyn,
+  }
+  return kit.run_completions_cmd(arena, &spec, args)
 }
