@@ -210,12 +210,14 @@ fn h_health(res: *http.Response, _req: *const http.Request, st: *DialServerState
   auto_s: str = "false"
   if auto_mode.len > 0 { auto_s = "true" }
   sync.unlock(&st.lock)
+  suite_links := kit.suite_links_from_env(arena)
+  suite_j := kit.suite_links_json(arena, &suite_links)
   try send_json(
     res,
     200,
     strings.format(
     arena,
-    "{{\"status\":\"ok\",\"version\":{},\"initialized\":{},\"sealed\":{},\"shares\":{},\"threshold\":{},\"unseal_progress\":{},\"auto_unseal\":{},\"auto_unseal_mode\":{}}}",
+    "{{\"status\":\"ok\",\"version\":{},\"initialized\":{},\"sealed\":{},\"shares\":{},\"threshold\":{},\"unseal_progress\":{},\"auto_unseal\":{},\"auto_unseal_mode\":{},\"suite\":{}}}",
     json.write_string(arena, dial_version()),
     init_s,
     seal_s,
@@ -224,6 +226,7 @@ fn h_health(res: *http.Response, _req: *const http.Request, st: *DialServerState
     prog,
     auto_s,
     json.write_string(arena, auto_mode),
+    suite_j,
   ),
   )
 }

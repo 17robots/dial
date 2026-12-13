@@ -209,6 +209,7 @@
         </div>
         <div id="sb-policies" class="sb-user-pol" title="">—</div>
       </div>
+      <div id="sb-suite" class="suite-links hidden"></div>
       <div class="theme-row" role="group" aria-label="View mode">
         <button type="button" data-ui-mode="simple">Simple</button>
         <button type="button" data-ui-mode="full">Full</button>
@@ -1002,6 +1003,36 @@
     for (let i = 0; i < els.length; i++) els[i].textContent = text;
   }
 
+  function renderSuiteLinks(suite) {
+    const el = $("sb-suite");
+    if (!el) return;
+    const s = suite && typeof suite === "object" ? suite : {};
+    const safeUrl = function (u) {
+      return typeof u === "string" && /^https?:\/\/[^\s"'<>\\]+$/i.test(u) ? u : "";
+    };
+    const siblings = ["door", "desk", "deck"].filter(function (k) { return !!safeUrl(s[k]); });
+    if (!siblings.length) {
+      el.innerHTML = "";
+      el.classList.add("hidden");
+      return;
+    }
+    const order = ["dial", "door", "desk", "deck"];
+    let chips = "";
+    for (let i = 0; i < order.length; i++) {
+      const name = order[i];
+      if (name === "dial") {
+        chips += '<span class="suite-chip current"><span class="suite-dot dial"></span>dial</span>';
+      } else {
+        const href = safeUrl(s[name]);
+        if (href) {
+          chips += '<a class="suite-chip" href="' + esc(href) + '" rel="noopener noreferrer"><span class="suite-dot ' + name + '"></span>' + name + "</a>";
+        }
+      }
+    }
+    el.innerHTML = '<div class="nav-label">17robots suite</div><div class="suite-grid">' + chips + "</div>";
+    el.classList.remove("hidden");
+  }
+
   function switchTab(name) {
     if (!TAB_META[name]) return;
     currentTab = name;
@@ -1023,6 +1054,7 @@
       const h = await api("GET", "/v1/sys/health");
       healthInfo = h;
       setVersionBadges(h.version || "");
+      renderSuiteLinks(h.suite);
 
       if (!h.initialized) {
         stopTimers();

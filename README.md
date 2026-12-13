@@ -15,16 +15,22 @@
 - **Personal Password & Live 2FA TOTP Vault:** Vaultwarden-style Web UI + CLI (`dial vault`, `dial totp`, `dial gen`) with pure-Dyn RFC 6238 TOTP (Google Authenticator / Bitwarden compatible) and CSPRNG password generator.
 - **Tamper-Evident Keyed Audit Chain + SIEM Webhooks:** Every read, write, KMS call, cert issuance, and token change is chained with HMAC-SHA256 under a key derived from the master key, with an authenticated head that catches truncation. Verify it with `dial audit --verify`. See [SECURITY.md](SECURITY.md) for access rules, on-disk permissions and versioned formats.
 
-## Quickstart
+## Bare-Minimum Quickstart (0 lines of config)
+
+`dial` needs **zero config files** to run — one command starts an auto-unsealed local vault and embedded Web Console:
 
 ```bash
-# Start in homelab / dev mode with Web Console at http://127.0.0.1:8200/ui
-dial server --dev --ui
+# 1 command, 0 config files — Web Console at http://127.0.0.1:8200/ui (token: dial-dev-root)
+dial server --dev
 
 # Store & inject app secrets without .env files
 export DIAL_TOKEN=dial-dev-root
 dial kv set prod/api/db_url "postgres://..."
 dial run --ns prod -- env
+
+# Or encrypt a 1-line SOPS-style .dcf file in Git (no server required)
+#   db_pass = "super-secret"
+dial encrypt secrets.dcf --key "$(openssl rand -hex 32)" -i
 
 # Generate a live 2FA code or 24-char password
 dial totp "otpauth://totp/GitHub:me?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
@@ -33,6 +39,14 @@ dial gen 24
 # Upgrade later to the newest release (signature and SHA-256 verified; mise installs use `mise upgrade`)
 dial self-update            # or: dial self-update --check, dial self-update 1.2.3
 ```
+
+### Embedded Web Console (`Simple | Full`)
+
+Open `http://127.0.0.1:8200/ui` (`dial server --dev` enables it automatically; pass `--ui` in production):
+
+- **Simple mode (default):** focuses on everyday **Passwords & 2FA** (live TOTP codes) and **App Secrets** (KV v2).
+- **Full mode:** one click in the sidebar reveals **Transit KMS**, **Internal PKI CA**, **Tokens & Audit**, and **Seal Vault**.
+- **Themes & Suite Switcher:** supports **Dark / Light / Warm** themes and renders a **17robots suite** sidebar switcher whenever sibling portal URLs (`DOOR_UI_URL`, `DESK_UI_URL`, `DECK_UI_URL`) are configured in the server environment.
 
 ## Verifying a release
 

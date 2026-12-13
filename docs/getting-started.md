@@ -21,16 +21,16 @@ cd dial
 deck run release
 ```
 
-## Quick Dev Server
+## Bare-Minimum Quickstart (0 lines of config)
 
-Start an auto-unsealed local development server with the embedded Web Console enabled:
+Start an auto-unsealed local development server with the embedded Web Console enabled — **no config file required**:
 
 ```bash
 dial server --dev
 ```
 
 - **HTTP API**: `http://127.0.0.1:8200`
-- **Web Console**: `http://127.0.0.1:8200/ui`
+- **Web Console**: `http://127.0.0.1:8200/ui` — starts in **Simple** mode (**Passwords & 2FA** + **App Secrets**); toggle **Full** in the sidebar for **Transit KMS**, **Internal PKI CA**, **Tokens & Audit**, and **Seal**. Set `DOOR_UI_URL`, `DESK_UI_URL`, or `DECK_UI_URL` to show the **17robots suite** switcher in the sidebar footer.
 - **Dev Root Token**: `dial-dev-root`
 - **Restarts**: the dev unseal key is saved beside the database (`.dial/vault.db.dev-unseal`, mode 0600), so a restarted dev server unseals itself. Dev mode is for local and homelab use only.
 
