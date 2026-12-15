@@ -4,7 +4,6 @@
 
 use "core/bytes"
 use "core/io"
-use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/crypto/random"
@@ -60,20 +59,19 @@ fn poly_eval(coeffs: []const u8, x: u8) u8 {
 // Format: `dial-share-v1:<x_u8>:<64-char-hex-y>`
 pub fn shamir_split(arena: *mem.Arena, secret: *const [32]u8, shares_n: u8, threshold_k: u8) []str!io.IoErr {
   if shares_n < 1 || threshold_k < 1 || threshold_k > shares_n { fail .InvalidInput }
-  out := array.make_in<str>(arena)
+  n_len: usize = shares_n
+  out := mem.push_array<str>(arena, n_len)
   // For k == 1 (homelab single-key split), every share carries the raw key at x=1..n
   if threshold_k == 1 {
     hex_k := hex_encode(arena, secret.*[..])
     // Count in usize: with a u8 counter, `shares_n + 1` wraps to 0 at 255 shares.
-    last: usize = shares_n
-    for idx in 1..(last + 1) {
-      array.push(&out, strings.format(arena, "dial-share-v1:{}:{}", idx, hex_k))
+    for s in 0..n_len {
+      out[s] = strings.format(arena, "dial-share-v1:{}:{}", s + 1, hex_k)
     }
-    return out.items
+    return out
   }
 
   k_len: usize = threshold_k
-  n_len: usize = shares_n
   // Build one random degree-(k-1) polynomial per secret byte
   polys := mem.push_bytes(arena, 32 * k_len)
   rand_coeffs := mem.push_bytes(arena, 32 * (k_len - 1))
@@ -92,9 +90,9 @@ pub fn shamir_split(arena: *mem.Arena, secret: *const [32]u8, shares_n: u8, thre
       coeffs := polys[byte_i * k_len..(byte_i + 1) * k_len]
       y_buf[byte_i] = poly_eval(coeffs, x)
     }
-    array.push(&out, strings.format(arena, "dial-share-v1:{}:{}", x, hex_encode(arena, y_buf[..])))
+    out[s] = strings.format(arena, "dial-share-v1:{}:{}", x, hex_encode(arena, y_buf[..]))
   }
-  return out.items
+  return out
 }
 
 pub struct ParsedShare {

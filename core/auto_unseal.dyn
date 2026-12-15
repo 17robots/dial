@@ -13,7 +13,6 @@
 use "core/bytes"
 use "core/crypto/sha256"
 use "core/io"
-use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
@@ -67,11 +66,15 @@ pub fn load_tpm2_unseal_key(arena: *mem.Arena, handle: str) [32]u8!io.IoErr {
   h := handle
   if h.len == 0 { h = "0x81000001" }
   argv: [3]str = ["tpm2_unseal", "-c", h]
-  env := array.make_in<[]const u8>(arena)
+  env_buf: [1][]const u8
+  en: usize = 0
   empty_e: []u8
   path_v := process.environment(arena, "PATH") catch empty_e
-  if path_v.len > 0 { array.push(&env, strings.format(arena, "PATH={}", path_v)) }
-  cap := process.capture(arena, "tpm2_unseal", argv[..], process.Options{ environment: env.items }, process.CaptureOptions{}) catch { fail .NotFound }
+  if path_v.len > 0 {
+    env_buf[0] = strings.format(arena, "PATH={}", path_v)
+    en = 1
+  }
+  cap := process.capture(arena, "tpm2_unseal", argv[..], process.Options{ environment: env_buf[..en] }, process.CaptureOptions{}) catch { fail .NotFound }
   if !cap.exit.finished || cap.exit.code != 0 || cap.output.len == 0 { fail .PermissionDenied }
   out: [32]u8
   _ = sha256.sum(out[..], cap.output)

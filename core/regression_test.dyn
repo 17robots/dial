@@ -243,8 +243,8 @@ fn test_audit_chain_detects_truncation_shift_and_rekeying() {
   {
     store := fresh_store(arena)
     defer close_store(&store)
-    record_audit(&store, "alice", "kv_read", "prod/a", "ok", "v1") catch {}
-    record_audit(&store, "alice", "kv_read", "prod/b", "ok", "v1") catch {}
+    record_audit(arena, &store, "alice", "kv_read", "prod/a", "ok", "v1") catch {}
+    record_audit(arena, &store, "alice", "kv_read", "prod/b", "ok", "v1") catch {}
     vr := verify_audit_chain(arena, &store)
     testing.expect(vr.ok && vr.head_verified && bytes.equal(vr.mode, "full"), vr.error)
     exec_sql(arena, &store, "DELETE FROM audit_log WHERE id = (SELECT MAX(id) FROM audit_log);")
@@ -255,7 +255,7 @@ fn test_audit_chain_detects_truncation_shift_and_rekeying() {
   {
     store := fresh_store(arena)
     defer close_store(&store)
-    record_audit(&store, "a", "b|c", "p", "ok", "d") catch {}
+    record_audit(arena, &store, "a", "b|c", "p", "ok", "d") catch {}
     exec_sql(arena, &store, "UPDATE audit_log SET subject = 'a|b', action = 'c' WHERE subject = 'a';")
     vs := verify_audit_chain(arena, &store)
     testing.expect(!vs.ok, "moving a | between fields is detected")
@@ -264,7 +264,7 @@ fn test_audit_chain_detects_truncation_shift_and_rekeying() {
   {
     store := fresh_store(arena)
     defer close_store(&store)
-    record_audit(&store, "alice", "kv_read", "prod/a", "ok", "v1") catch {}
+    record_audit(arena, &store, "alice", "kv_read", "prod/a", "ok", "v1") catch {}
     last := list_audit(arena, &store, 1) catch []
     testing.expect(last.len == 1, "read last entry")
     if last.len == 1 {
@@ -291,7 +291,7 @@ fn test_audit_chain_detects_truncation_shift_and_rekeying() {
     vh := verify_audit_chain(arena, &store)
     testing.expect(!vh.ok, "a missing head is detected")
     refused := false
-    record_audit(&store, "x", "y", "z", "ok", "") catch { refused = true }
+    record_audit(arena, &store, "x", "y", "z", "ok", "") catch { refused = true }
     testing.expect(refused, "appending to a chain whose head was deleted is refused")
   }
   // Sealed: structure only, and the result says so.
@@ -419,14 +419,14 @@ fn test_audit_chain_downgrade_to_unkeyed_is_detected() {
       break InitVaultResult{}
     }
     mk = st.master_key
-    record_audit(&st, "alice", "kv_read", "prod/a", "ok", "v1") catch {}
+    record_audit(arena, &st, "alice", "kv_read", "prod/a", "ok", "v1") catch {}
     // Rewrite every entry as if an earlier release wrote it and drop the head.
     downgrade_audit_rows(arena, &st)
     exec_sql(arena, &st, "DELETE FROM audit_head;")
     vr := verify_audit_chain(arena, &st)
     testing.expect(!vr.ok, "an all-legacy rewrite of a keyed chain is detected")
     refused := false
-    record_audit(&st, "x", "y", "z", "ok", "") catch { refused = true }
+    record_audit(arena, &st, "x", "y", "z", "ok", "") catch { refused = true }
     testing.expect(refused, "the rewritten rows are not adopted")
     close_store(&st)
   }
@@ -759,7 +759,7 @@ fn test_rolled_back_canary_is_refused() {
     ok := unseal_vault_with_key(arena, &st, &mk) catch false
     testing.expect(ok && st.audit_pinned, "the legacy vault unseals and is upgraded")
     _ = kv_put(arena, &st, "prod", "db", "s3cret", 0, "root") catch 0
-    record_audit(&st, "root", "kv_write", "prod/db", "ok", "v1") catch {}
+    record_audit(arena, &st, "root", "kv_write", "prod/db", "ok", "v1") catch {}
     close_store(&st)
   }
   // The rollback, by someone who can write the file but holds no key.

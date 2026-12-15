@@ -1,16 +1,20 @@
 // Tamper-evident audit log for dial: the keyed (v2) hash chain with its MACed head, the
 // legacy unkeyed rows it still verifies, the async SIEM webhook, and the chain verifier.
 
+use kit "../deps/kit"
 use "core/bytes"
 use "core/crypto/hmac"
 use "core/io"
+use "core/slice"
 use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/net/http"
+use "std/sync"
 use "std/thread"
 use "std/thread/posix"
+use "std/time"
 use sq "vendor/sqlite"
 
 pub struct AuditRecord {
@@ -42,24 +46,153 @@ pub struct AuditVerifyResult {
 
 // --- Tamper-Evident Keyed Hash-Chained Audit Log + Async SIEM Webhook ---
 
-struct WebhookTask {
+const WebhookQueueCap: usize = 64
+const WebhookMaxUrl: usize = 512
+const WebhookMaxBody: usize = 4096
+
+struct WebhookSlot {
+  url: [512]u8,
+  url_len: usize,
+  body: [4096]u8,
+  body_len: usize,
+}
+
+struct WebhookWorker {
   arena: *mem.Arena,
-  url: str,
-  body: str,
+  thread: *posix.Thread,
+  lock: sync.Mutex,
+  cond: sync.Condition,
+  slots: []WebhookSlot,
+  head: usize,
+  tail: usize,
+  count: usize,
+  stopping: bool,
 }
 
-fn webhook_send_thread(t: *WebhookTask) {
-  arena := t.arena
-  mem.arena_transfer(arena)
-  defer mem.arena_release(arena)
+fn webhook_post(arena: *mem.Arena, pool: *http.ClientPool, url: str, body: str) {
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
-  empty_r := NativeHttpResp{}
-  _ = native_http_do(arena, "POST", t.url, hdrs[..], t.body, true, 5) catch empty_r
+  cur_url: str = url
+  cur_method: str = "POST"
+  cur_body: []const u8 = body
+  hop: u32 = 0
+  for {
+    resp := http.client_fetch(arena, pool, cur_url, cur_method, hdrs[..], cur_body, 0) catch { return }
+    is_redir := resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308
+    loc := http.client_header(&resp, "Location") catch ""
+    if !is_redir || loc.len == 0 || hop >= 5 { return }
+    next := kit.resolve_location(arena, cur_url, loc)
+    if kit.is_tls_downgrade(cur_url, next) { return }
+    if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && bytes.equal(cur_method, "POST")) {
+      cur_method = "GET"
+      cur_body = ""
+    }
+    cur_url = next
+    hop += 1
+  }
 }
 
-fn emit_audit_webhook(url: str, subject: str, action: str, path: str, outcome: str, detail: str, entry_hash: str, ts: i64) {
-  if url.len == 0 { return }
+fn webhook_worker_main(w: *WebhookWorker) {
+  work_arena := mem.arena_alloc(0)
+  defer mem.arena_release(work_arena)
+  roots_arena: *mem.Arena = nil
+  defer mem.arena_release(roots_arena)
+  roots_loaded := false
+  pool := http.ClientPool{
+    tls_insecure_skip_verify: false,
+    timeout_ns: 5 * time.Second,
+  }
+  defer http.pool_close(&pool)
+
+  url_buf: [512]u8
+  body_buf: [4096]u8
+  for {
+    sync.lock(&w.lock)
+    for w.count == 0 && !w.stopping {
+      sync.condition_wait(&w.cond, &w.lock)
+    }
+    if w.count == 0 && w.stopping {
+      sync.unlock(&w.lock)
+      break
+    }
+    slot := &w.slots[w.head]
+    ulen := slot.url_len
+    blen := slot.body_len
+    _ = slice.copy(url_buf[..ulen], slot.url[..ulen])
+    _ = slice.copy(body_buf[..blen], slot.body[..blen])
+    w.head = (w.head + 1) % WebhookQueueCap
+    w.count -= 1
+    sync.unlock(&w.lock)
+
+    mem.arena_reset(work_arena)
+    url := strings.clone(work_arena, url_buf[..ulen])
+    body := strings.clone(work_arena, body_buf[..blen])
+    if !roots_loaded && bytes.starts_with(url, "https://") {
+      roots_arena = mem.arena_alloc(0)
+      http.pool_load_system_roots(roots_arena, &pool) catch {}
+      roots_loaded = true
+    }
+    webhook_post(work_arena, &pool, url, body)
+  }
+}
+
+pub fn audit_webhook_start(store: *DialStore) {
+  if store.webhook_worker != nil || store.audit_webhook_url.len == 0 { return }
   a := mem.arena_alloc(0)
+  w := mem.push<WebhookWorker>(a)
+  w.arena = a
+  w.lock = sync.mutex()
+  w.cond = sync.condition()
+  w.slots = mem.push_array<WebhookSlot>(a, WebhookQueueCap)
+  no_t: *posix.Thread = nil
+  th := posix.spawn<WebhookWorker>(a, webhook_worker_main, w, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
+  if th == nil {
+    mem.arena_release(a)
+    return
+  }
+  w.thread = th
+  store.webhook_worker = w
+}
+
+pub fn audit_webhook_shutdown(store: *DialStore) {
+  w := store.webhook_worker
+  if w == nil { return }
+  store.webhook_worker = nil
+  sync.lock(&w.lock)
+  w.stopping = true
+  sync.condition_signal(&w.cond)
+  sync.unlock(&w.lock)
+  posix.join(w.thread) catch {}
+  a := w.arena
+  mem.arena_transfer(a)
+  mem.arena_release(a)
+}
+
+fn emit_audit_webhook(arena: *mem.Arena, store: *DialStore, subject: str, action: str, path: str, outcome: str, detail: str, entry_hash: str, ts: i64) {
+  url := store.audit_webhook_url
+  if url.len == 0 || url.len > WebhookMaxUrl { return }
+  if store.webhook_worker == nil {
+    audit_webhook_start(store)
+  }
+  w := store.webhook_worker
+  if w == nil { return }
+
+  a := arena
+  owned := false
+  mark: usize = 0
+  if a == nil {
+    a = mem.arena_alloc(0)
+    owned = true
+  } else {
+    mark = mem.arena_mark(a)
+  }
+  defer {
+    if owned {
+      mem.arena_release(a)
+    } else {
+      mem.arena_rewind(a, mark)
+    }
+  }
+
   body := strings.format(
     a,
     "{{\"source\":\"dial\",\"subject\":{},\"action\":{},\"path\":{},\"outcome\":{},\"detail\":{},\"entry_hash\":{},\"timestamp\":{}}}",
@@ -71,15 +204,20 @@ fn emit_audit_webhook(url: str, subject: str, action: str, path: str, outcome: s
     json.write_string(a, entry_hash),
     ts,
   )
-  task := mem.push<WebhookTask>(a)
-  task.arena = a
-  task.url = strings.clone(a, url)
-  task.body = body
-  no_t: *posix.Thread = nil
-  th := posix.spawn<WebhookTask>(a, webhook_send_thread, task, thread.SpawnOptions{ stack_size: 256 * mem.KiB }) catch no_t
-  if th == nil {
-    mem.arena_release(a)
+  if body.len > WebhookMaxBody { return }
+
+  sync.lock(&w.lock)
+  if !w.stopping && w.count < WebhookQueueCap {
+    slot := &w.slots[w.tail]
+    _ = slice.copy(slot.url[..url.len], url)
+    slot.url_len = url.len
+    _ = slice.copy(slot.body[..body.len], body)
+    slot.body_len = body.len
+    w.tail = (w.tail + 1) % WebhookQueueCap
+    w.count += 1
+    sync.condition_signal(&w.cond)
   }
+  sync.unlock(&w.lock)
 }
 
 // Audit chain v2. Each entry_hash is "v2:" + hex(HMAC-SHA256(audit_key, preimage)), where
@@ -92,6 +230,7 @@ fn emit_audit_webhook(url: str, subject: str, action: str, path: str, outcome: s
 const AuditV2Prefix: str = "v2:"
 
 fn audit_key(store: *const DialStore) [32]u8 {
+  if store.audit_key_ready { return store.audit_key_cached }
   return audit_key_of(&store.master_key)
 }
 
@@ -150,7 +289,9 @@ fn table_exists(store: *const DialStore, name: str) bool!io.IoErr {
 
 fn load_audit_head(arena: *mem.Arena, store: *const DialStore) AuditHead!io.IoErr {
   // A database an earlier release wrote, opened read-only, has no audit_head table yet.
-  if !(try table_exists(store, "audit_head")) { return AuditHead{} }
+  if !(store.audit_head_table_known && store.audit_head_table_exists) {
+    if !(try table_exists(store, "audit_head")) { return AuditHead{} }
+  }
   q := try sq.prepare(store.db, "SELECT last_id, last_hash, entry_count, mac FROM audit_head WHERE id = 1")
   defer sq.finalize(&q.statement)
   if !(try sq.next(&q.statement)) { return AuditHead{} }
@@ -169,8 +310,28 @@ fn audit_has_v2_rows(store: *const DialStore) bool!io.IoErr {
   return try sq.next(&q.statement)
 }
 
-fn audit_append(a: *mem.Arena, store: *const DialStore, key: *const [32]u8, subject: str, action: str, path: str, outcome: str, detail: str, ts: i64) str!io.IoErr {
-  head := try load_audit_head(a, store)
+fn audit_append(a: *mem.Arena, store: *DialStore, key: *const [32]u8, subject: str, action: str, path: str, outcome: str, detail: str, ts: i64) str!io.IoErr {
+  head := AuditHead{}
+  max_id: i64 = 0
+  have_max := false
+  if store.audit_head_table_known && store.audit_head_table_exists {
+    hq := try sq.cached(store.stmts, "SELECT last_id, last_hash, entry_count, mac, (SELECT COALESCE(MAX(id), 0) FROM audit_log) FROM audit_head WHERE id = 1")
+    sq.done(hq)
+    if try sq.next(hq) {
+      head = AuditHead{
+        found: true,
+        last_id: sq.integer(hq, 0),
+        last_hash: sq.text(a, hq, 1),
+        count: sq.integer(hq, 2),
+        mac: sq.text(a, hq, 3),
+      }
+      max_id = sq.integer(hq, 4)
+      have_max = true
+    }
+    sq.done(hq)
+  } else {
+    head = try load_audit_head(a, store)
+  }
   prev_hash: str = "genesis"
   next_id: i64 = 1
   count: i64 = 0
@@ -199,57 +360,76 @@ fn audit_append(a: *mem.Arena, store: *const DialStore, key: *const [32]u8, subj
     defer sq.finalize(&cq.statement)
     if try sq.next(&cq.statement) { count = sq.integer(&cq.statement, 0) }
   }
-  mq := try sq.prepare(store.db, "SELECT COALESCE(MAX(id), 0) FROM audit_log")
-  defer sq.finalize(&mq.statement)
-  if try sq.next(&mq.statement) {
-    max_id := sq.integer(&mq.statement, 0)
-    if next_id <= max_id { next_id = max_id + 1 }
+  if !have_max {
+    mq := try sq.cached(store.stmts, "SELECT COALESCE(MAX(id), 0) FROM audit_log")
+    sq.done(mq)
+    if try sq.next(mq) {
+      max_id = sq.integer(mq, 0)
+    }
+    sq.done(mq)
   }
+  if next_id <= max_id { next_id = max_id + 1 }
 
   eh := audit_v2_hash(a, key, next_id, prev_hash, ts, subject, action, path, outcome, detail)
-  ins := try sq.prepare(
-    store.db,
+  ins := try sq.cached(
+    store.stmts,
     "INSERT INTO audit_log (id, subject, action, path, outcome, detail, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
   )
-  defer sq.finalize(&ins.statement)
-  try sq.bind_i64(&ins.statement, 1, next_id)
-  try sq.bind_text(&ins.statement, 2, subject)
-  try sq.bind_text(&ins.statement, 3, action)
-  try sq.bind_text(&ins.statement, 4, path)
-  try sq.bind_text(&ins.statement, 5, outcome)
-  try sq.bind_text(&ins.statement, 6, detail)
-  try sq.bind_i64(&ins.statement, 7, ts)
-  try sq.bind_text(&ins.statement, 8, prev_hash)
-  try sq.bind_text(&ins.statement, 9, eh)
-  _ = try sq.step(&ins.statement)
+  sq.done(ins)
+  defer sq.done(ins)
+  try sq.bind_i64(ins, 1, next_id)
+  try sq.bind_text(ins, 2, subject)
+  try sq.bind_text(ins, 3, action)
+  try sq.bind_text(ins, 4, path)
+  try sq.bind_text(ins, 5, outcome)
+  try sq.bind_text(ins, 6, detail)
+  try sq.bind_i64(ins, 7, ts)
+  try sq.bind_text(ins, 8, prev_hash)
+  try sq.bind_text(ins, 9, eh)
+  _ = try sq.step(ins)
 
   new_count := count + 1
   hm := audit_head_mac(a, key, next_id, eh, new_count)
-  up := try sq.prepare(
-    store.db,
+  up := try sq.cached(
+    store.stmts,
     "INSERT INTO audit_head (id, last_id, last_hash, entry_count, mac) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET last_id=excluded.last_id, last_hash=excluded.last_hash, entry_count=excluded.entry_count, mac=excluded.mac",
   )
-  defer sq.finalize(&up.statement)
-  try sq.bind_i64(&up.statement, 1, next_id)
-  try sq.bind_text(&up.statement, 2, eh)
-  try sq.bind_i64(&up.statement, 3, new_count)
-  try sq.bind_text(&up.statement, 4, hm)
-  _ = try sq.step(&up.statement)
+  sq.done(up)
+  defer sq.done(up)
+  try sq.bind_i64(up, 1, next_id)
+  try sq.bind_text(up, 2, eh)
+  try sq.bind_i64(up, 3, new_count)
+  try sq.bind_text(up, 4, hm)
+  _ = try sq.step(up)
   return eh
 }
 
 // Appends an entry to the keyed audit chain. While sealed there is no key to MAC with, so
 // the event goes only to the SIEM webhook (when one is configured), without an entry hash.
-pub fn record_audit(store: *const DialStore, subject: str, action: str, path: str, outcome: str, detail: str) !io.IoErr {
+pub fn record_audit(arena: *mem.Arena, store: *DialStore, subject: str, action: str, path: str, outcome: str, detail: str) !io.IoErr {
   ts := now_unix_secs()
   if store.sealed {
     if store.audit_webhook_url.len > 0 {
-      emit_audit_webhook(store.audit_webhook_url, subject, action, path, outcome, detail, "", ts)
+      emit_audit_webhook(arena, store, subject, action, path, outcome, detail, "", ts)
     }
     return
   }
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
+  a := arena
+  owned := false
+  mark: usize = 0
+  if a == nil {
+    a = mem.arena_alloc(0)
+    owned = true
+  } else {
+    mark = mem.arena_mark(a)
+  }
+  defer {
+    if owned {
+      mem.arena_release(a)
+    } else {
+      mem.arena_rewind(a, mark)
+    }
+  }
   key := audit_key(store)
   own_tx := !sq.in_transaction(store.db)
   if own_tx { try sq.begin(store.db, .Immediate) }
@@ -261,13 +441,13 @@ pub fn record_audit(store: *const DialStore, subject: str, action: str, path: st
     }
     // The chain refused the entry (its head is missing or forged); the SIEM still hears of it.
     if store.audit_webhook_url.len > 0 {
-      emit_audit_webhook(store.audit_webhook_url, subject, action, path, outcome, detail, "", ts)
+      emit_audit_webhook(a, store, subject, action, path, outcome, detail, "", ts)
     }
     fail .PermissionDenied
   }
   if own_tx { try sq.commit(store.db) }
   if store.audit_webhook_url.len > 0 {
-    emit_audit_webhook(store.audit_webhook_url, subject, action, path, outcome, detail, eh, ts)
+    emit_audit_webhook(a, store, subject, action, path, outcome, detail, eh, ts)
   }
 }
 
@@ -280,6 +460,7 @@ pub fn list_audit(arena: *mem.Arena, store: *const DialStore, limit: i64) []Audi
   defer sq.finalize(&prep.statement)
   try sq.bind_i64(&prep.statement, 1, limit)
   rows := array.make_borrowing<AuditRecord>(arena)
+  defer array.release(&rows)
   for try sq.next(&prep.statement) {
     array.push(&rows, AuditRecord{
       id: sq.integer(&prep.statement, 0),
@@ -293,7 +474,10 @@ pub fn list_audit(arena: *mem.Arena, store: *const DialStore, limit: i64) []Audi
       entry_hash: sq.text(arena, &prep.statement, 8),
     })
   }
-  return rows.items
+  if rows.items.len == 0 { return [] }
+  out := mem.push_array<AuditRecord>(arena, rows.items.len)
+  for i in 0..rows.items.len { out[i] = rows.items[i] }
+  return out
 }
 
 fn audit_broken(arena: *mem.Arena, mode: str, checked: usize, id: i64, msg: str) AuditVerifyResult {
@@ -317,6 +501,7 @@ pub fn verify_audit_chain(arena: *mem.Arena, store: *const DialStore) AuditVerif
     return audit_broken(arena, mode, 0, 0, "failed to query audit_log")
   }
   defer sq.finalize(&prep.statement)
+  prev_buf: [128]u8
   expected_prev: str = "genesis"
   checked: usize = 0
   legacy: usize = 0
@@ -327,43 +512,56 @@ pub fn verify_audit_chain(arena: *mem.Arena, store: *const DialStore) AuditVerif
       return audit_broken(arena, mode, checked, last_id, strings.format(arena, "failed to read audit_log after id {}", last_id))
     }
     if !has { break }
+    row_mark := mem.arena_mark(arena)
     id := sq.integer(&prep.statement, 0)
-    subj := sq.text(arena, &prep.statement, 1)
-    act := sq.text(arena, &prep.statement, 2)
-    path := sq.text(arena, &prep.statement, 3)
-    outc := sq.text(arena, &prep.statement, 4)
-    det := sq.text(arena, &prep.statement, 5)
+    subj := sq.bytes(&prep.statement, 1)
+    act := sq.bytes(&prep.statement, 2)
+    path := sq.bytes(&prep.statement, 3)
+    outc := sq.bytes(&prep.statement, 4)
+    det := sq.bytes(&prep.statement, 5)
     ts := sq.integer(&prep.statement, 6)
-    ph := sq.text(arena, &prep.statement, 7)
-    eh := sq.text(arena, &prep.statement, 8)
+    ph := sq.bytes(&prep.statement, 7)
+    eh := sq.bytes(&prep.statement, 8)
     if !bytes.equal(ph, expected_prev) {
+      mem.arena_rewind(arena, row_mark)
       return audit_broken(arena, mode, checked, id, strings.format(arena, "audit chain broken at id {}: prev_hash mismatch", id))
     }
     if bytes.starts_with(eh, AuditV2Prefix) {
       seen_v2 = true
       if eh.len != AuditV2Prefix.len + 64 {
+        mem.arena_rewind(arena, row_mark)
         return audit_broken(arena, mode, checked, id, strings.format(arena, "audit entry malformed at id {}", id))
       }
       if keyed {
         calc := audit_v2_hash(arena, &key, id, ph, ts, subj, act, path, outc, det)
         if !constant_time_equal(calc, eh) {
+          mem.arena_rewind(arena, row_mark)
           return audit_broken(arena, mode, checked, id, strings.format(arena, "audit entry tampered at id {}: entry MAC mismatch", id))
         }
       }
     } else {
       if seen_v2 {
+        mem.arena_rewind(arena, row_mark)
         return audit_broken(arena, mode, checked, id, strings.format(arena, "audit entry tampered at id {}: unkeyed entry after keyed entries", id))
       }
       calc := audit_legacy_hash(arena, ph, ts, subj, act, path, outc, det)
       if !bytes.equal(calc, eh) {
+        mem.arena_rewind(arena, row_mark)
         return audit_broken(arena, mode, checked, id, strings.format(arena, "audit entry tampered at id {}: entry_hash mismatch", id))
       }
       legacy += 1
     }
-    expected_prev = eh
+    if eh.len <= prev_buf.len {
+      _ = slice.copy(prev_buf[..eh.len], eh)
+      expected_prev = prev_buf[..eh.len]
+      mem.arena_rewind(arena, row_mark)
+    } else {
+      expected_prev = strings.clone(arena, eh)
+    }
     last_id = id
     checked += 1
   }
+  head_hash := strings.clone(arena, expected_prev)
 
   head := load_audit_head(arena, store) catch {
     return audit_broken(arena, mode, checked, last_id, "failed to read audit head")
@@ -379,7 +577,7 @@ pub fn verify_audit_chain(arena: *mem.Arena, store: *const DialStore) AuditVerif
       head_ok = true
     }
     n: i64 = #cast(i64, checked)
-    if head.last_id != last_id || !bytes.equal(head.last_hash, expected_prev) || head.count != n {
+    if head.last_id != last_id || !bytes.equal(head.last_hash, head_hash) || head.count != n {
       return audit_broken(
         arena,
         mode,
@@ -404,7 +602,7 @@ pub fn verify_audit_chain(arena: *mem.Arena, store: *const DialStore) AuditVerif
   return AuditVerifyResult{
     ok: true,
     checked: checked,
-    head_hash: expected_prev,
+    head_hash: head_hash,
     mode: mode,
     legacy_entries: legacy,
     head_verified: head_ok,

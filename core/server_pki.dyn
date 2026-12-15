@@ -6,7 +6,6 @@ use "core/bytes"
 use "core/io"
 use "heap/container/array"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/net/http"
 use "std/sync"
@@ -16,8 +15,9 @@ use "std/sync"
 // Creating or replacing the root CA needs admin. An existing CA is replaced only when the
 // request says "force": true, since every certificate it issued stops chaining.
 fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := req_arena_acquire(res)
+  defer req_arena_release(&ra)
+  arena := ra.arena
   tok := require_auth(arena, req, st, "admin", "pki/init") catch {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
@@ -67,14 +67,15 @@ fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerStat
   }
   act: str = "pki_init"
   if exists { act = "pki_init_replace" }
-  record_audit(st.store, tok.subject, act, "default", "ok", ca.fingerprint) catch {}
+  record_audit(arena, st.store, tok.subject, act, "default", "ok", ca.fingerprint) catch {}
   sync.unlock(&st.lock)
   try send_json(res, 200, strings.format(arena, "{{\"name\":\"default\",\"common_name\":{},\"fingerprint\":{},\"cert_pem\":{}}}", json.write_string(arena, ca.common_name), json.write_string(arena, ca.fingerprint), json.write_string(arena, ca.cert_pem)))
 }
 
 fn h_pki_ca(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := req_arena_acquire(res)
+  defer req_arena_release(&ra)
+  arena := ra.arena
   sync.lock(&st.lock)
   ca := pki_load_ca(arena, st.store, "default") catch {
     sync.unlock(&st.lock)
@@ -86,8 +87,9 @@ fn h_pki_ca(res: *http.Response, _req: *const http.Request, st: *DialServerState
 }
 
 fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := req_arena_acquire(res)
+  defer req_arena_release(&ra)
+  arena := ra.arena
   tok := require_auth(arena, req, st, "pki", "pki/issue") catch {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
@@ -106,7 +108,8 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
     try send_json(res, 400, json_err(arena, "missing common_name"))
     return
   }
-  sans := array.make_in<str>(arena)
+  sans := array.make_borrowing<str>(arena)
+  defer array.release(&sans)
   sa := json.object_get(parsed, "sans")
   if json.is_array(sa) {
     si := sa.first
@@ -161,22 +164,22 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
     try send_json(res, status, json_err(arena, store_err_msg(status, "failed to record issued certificate")))
     return
   }
-  record_audit(st.store, tok.subject, "pki_issue", cn, "ok", strings.format(arena, "serial={}", issued.serial)) catch {}
+  record_audit(arena, st.store, tok.subject, "pki_issue", cn, "ok", strings.format(arena, "serial={}", issued.serial)) catch {}
   sync.unlock(&st.lock)
   try send_json(
     res,
     200,
     strings.format(
-    arena,
-    "{{\"serial\":{},\"common_name\":{},\"fingerprint\":{},\"not_after\":{},\"cert_pem\":{},\"key_pem\":{},\"ca_pem\":{}}}",
-    issued.serial,
-    json.write_string(arena, issued.common_name),
-    json.write_string(arena, issued.fingerprint),
-    issued.not_after,
-    json.write_string(arena, issued.cert_pem),
-    json.write_string(arena, issued.key_pem),
-    json.write_string(arena, issued.ca_pem),
-  ),
+      arena,
+      "{{\"serial\":{},\"common_name\":{},\"fingerprint\":{},\"not_after\":{},\"cert_pem\":{},\"key_pem\":{},\"ca_pem\":{}}}",
+      issued.serial,
+      json.write_string(arena, issued.common_name),
+      json.write_string(arena, issued.fingerprint),
+      issued.not_after,
+      json.write_string(arena, issued.cert_pem),
+      json.write_string(arena, issued.key_pem),
+      json.write_string(arena, issued.ca_pem),
+    ),
   )
 }
 
@@ -203,8 +206,9 @@ pub fn access_cert_identity(tok_subject: str, is_admin: bool, body_subject: str,
 }
 
 fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := req_arena_acquire(res)
+  defer req_arena_release(&ra)
+  arena := ra.arena
   tok := require_auth(arena, req, st, "pki", "pki/access-cert") catch {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
@@ -230,7 +234,8 @@ fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialSer
     try send_json(res, 400, json_err(arena, strings.format(arena, "'ttl_secs' must be an integer from 1 to {}", MaxTtlSecs)))
     return
   }
-  targets := array.make_in<str>(arena)
+  targets := array.make_borrowing<str>(arena)
+  defer array.release(&targets)
   ta := json.object_get(parsed, "targets")
   if json.is_array(ta) {
     ti := ta.first
@@ -256,19 +261,21 @@ fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialSer
     try send_json(res, 500, json_err(arena, "access certificate signing failed"))
     return
   }
-  record_audit(st.store, tok.subject, "pki_access_cert", subj, "ok", strings.format(arena, "ttl={}s", ttl)) catch {}
+  record_audit(arena, st.store, tok.subject, "pki_access_cert", subj, "ok", strings.format(arena, "ttl={}s", ttl)) catch {}
   sync.unlock(&st.lock)
   try send_json(res, 200, cert_json)
 }
 
 fn h_pki_certs(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  _ = require_auth(arena, req, st, "pki", "pki/certs") catch {
+  ra := req_arena_acquire(res)
+  defer req_arena_release(&ra)
+  arena := ra.arena
+  sync.lock(&st.lock)
+  _ = require_auth_locked(arena, req, st.store, "pki", "pki/certs") catch {
+    sync.unlock(&st.lock)
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  sync.lock(&st.lock)
   certs := pki_list_certs(arena, st.store) catch err {
     status := store_err_status(st.store, err)
     sync.unlock(&st.lock)
@@ -276,22 +283,23 @@ fn h_pki_certs(res: *http.Response, req: *const http.Request, st: *DialServerSta
     return
   }
   sync.unlock(&st.lock)
-  b := strings.Builder{ arena: arena }
+  b := strings.make_builder(arena, certs.len * 192 + 32)
   strings.push(&b, "{\"certs\":[")
   for i in 0..certs.len {
     if i > 0 { strings.push(&b, ",") }
     c := &certs[i]
     rs: str = "false"
     if c.revoked { rs = "true" }
-    strings.push(&b, strings.format(arena, "{{\"serial\":{},\"common_name\":{},\"sans\":{},\"fingerprint\":{},\"not_after\":{},\"revoked\":{}}}", c.serial, json.write_string(arena, c.common_name), json.write_string(arena, c.sans), json.write_string(arena, c.fingerprint), c.not_after, rs))
+    strings.push_format(&b, "{{\"serial\":{},\"common_name\":{},\"sans\":{},\"fingerprint\":{},\"not_after\":{},\"revoked\":{}}}", c.serial, json.write_string(arena, c.common_name), json.write_string(arena, c.sans), json.write_string(arena, c.fingerprint), c.not_after, rs)
   }
   strings.push(&b, "]}")
   try send_json(res, 200, strings.bytes(&b))
 }
 
 fn h_pki_revoke(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := req_arena_acquire(res)
+  defer req_arena_release(&ra)
+  arena := ra.arena
   tok := require_auth(arena, req, st, "pki", "pki/revoke") catch {
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
@@ -308,7 +316,7 @@ fn h_pki_revoke(res: *http.Response, req: *const http.Request, st: *DialServerSt
     try send_json(res, status, json_err(arena, store_err_msg(status, "failed to revoke certificate")))
     return
   }
-  record_audit(st.store, tok.subject, "pki_revoke", strings.format(arena, "#{}", ser), "ok", "revoked") catch {}
+  record_audit(arena, st.store, tok.subject, "pki_revoke", strings.format(arena, "#{}", ser), "ok", "revoked") catch {}
   sync.unlock(&st.lock)
   try send_json(res, 200, "{\"ok\":true}")
 }

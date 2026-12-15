@@ -70,9 +70,9 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     }
     if boot.freshly_initialized {
       sb := strings.Builder{ arena: arena }
-      strings.push(&sb, strings.format(arena, "  Root Token     : {}\n", boot.root_token))
+      strings.push_format(&sb, "  Root Token     : {}\n", boot.root_token)
       for i in 0..boot.recovery_shares.len {
-        strings.push(&sb, strings.format(arena, "  Recovery Share {}: {}\n", i + 1, boot.recovery_shares[i]))
+        strings.push_format(&sb, "  Recovery Share {}: {}\n", i + 1, boot.recovery_shares[i])
       }
       deliver_init_secrets(arena, state_path, strings.format(arena, "dial auto-unseal ({}) initialized vault:", boot.mode), strings.bytes(&sb))
       console.println("  (Save recovery shares offline; subsequent reboots auto-unseal via {})", boot.mode)

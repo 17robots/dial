@@ -4,7 +4,6 @@
 
 use "core/io"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/net/http"
 use "std/sync"
@@ -19,13 +18,15 @@ fn transit_err_text(err: io.IoErr, fallback: str) str {
 }
 
 fn h_transit_list(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  _ = require_auth(arena, req, st, "transit", "transit/") catch {
+  ra := req_arena_acquire(res)
+  defer req_arena_release(&ra)
+  arena := ra.arena
+  sync.lock(&st.lock)
+  _ = require_auth_locked(arena, req, st.store, "transit", "transit/") catch {
+    sync.unlock(&st.lock)
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  sync.lock(&st.lock)
   keys := transit_list_keys(arena, st.store) catch err {
     status := store_err_status(st.store, err)
     sync.unlock(&st.lock)
@@ -33,20 +34,21 @@ fn h_transit_list(res: *http.Response, req: *const http.Request, st: *DialServer
     return
   }
   sync.unlock(&st.lock)
-  b := strings.Builder{ arena: arena }
+  b := strings.make_builder(arena, keys.len * 112 + 32)
   strings.push(&b, "{\"keys\":[")
   for i in 0..keys.len {
     if i > 0 { strings.push(&b, ",") }
     k := &keys[i]
-    strings.push(&b, strings.format(arena, "{{\"name\":{},\"key_type\":{},\"latest_version\":{},\"rotated_at\":{}}}", json.write_string(arena, k.name), json.write_string(arena, k.key_type), k.latest_version, k.rotated_at))
+    strings.push_format(&b, "{{\"name\":{},\"key_type\":{},\"latest_version\":{},\"rotated_at\":{}}}", json.write_string(arena, k.name), json.write_string(arena, k.key_type), k.latest_version, k.rotated_at)
   }
   strings.push(&b, "]}")
   try send_json(res, 200, strings.bytes(&b))
 }
 
 fn h_transit_create(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := req_arena_acquire(res)
+  defer req_arena_release(&ra)
+  arena := ra.arena
   name := transit_name(arena, req) catch {
     try send_json(res, 400, json_err(arena, BadTransitName))
     return
@@ -73,37 +75,41 @@ fn h_transit_create(res: *http.Response, req: *const http.Request, st: *DialServ
     try send_json(res, status, json_err(arena, store_err_msg(status, msg)))
     return
   }
-  record_audit(st.store, tok.subject, "transit_create", name, "ok", rec.key_type) catch {}
+  record_audit(arena, st.store, tok.subject, "transit_create", name, "ok", rec.key_type) catch {}
   sync.unlock(&st.lock)
   try send_json(res, 200, strings.format(arena, "{{\"name\":{},\"key_type\":{},\"latest_version\":{}}}", json.write_string(arena, rec.name), json.write_string(arena, rec.key_type), rec.latest_version))
 }
 
 fn h_transit_rotate(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := req_arena_acquire(res)
+  defer req_arena_release(&ra)
+  arena := ra.arena
   name := transit_name(arena, req) catch {
     try send_json(res, 400, json_err(arena, BadTransitName))
     return
   }
-  tok := require_auth(arena, req, st, "transit", transit_path(arena, name)) catch {
+  tp := transit_path(arena, name)
+  sync.lock(&st.lock)
+  tok := require_auth_locked(arena, req, st.store, "transit", tp) catch {
+    sync.unlock(&st.lock)
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  sync.lock(&st.lock)
   rec := transit_rotate_key(arena, st.store, name) catch err {
     status := store_err_status(st.store, err)
     sync.unlock(&st.lock)
     try send_json(res, status, json_err(arena, store_err_msg(status, "transit key not found")))
     return
   }
-  record_audit(st.store, tok.subject, "transit_rotate", name, "ok", strings.format(arena, "v{}", rec.latest_version)) catch {}
+  record_audit(arena, st.store, tok.subject, "transit_rotate", name, "ok", strings.format(arena, "v{}", rec.latest_version)) catch {}
   sync.unlock(&st.lock)
   try send_json(res, 200, strings.format(arena, "{{\"name\":{},\"latest_version\":{}}}", json.write_string(arena, rec.name), rec.latest_version))
 }
 
 fn h_transit_encrypt(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := req_arena_acquire(res)
+  defer req_arena_release(&ra)
+  arena := ra.arena
   name := transit_name(arena, req) catch {
     try send_json(res, 400, json_err(arena, BadTransitName))
     return
@@ -133,14 +139,15 @@ fn h_transit_encrypt(res: *http.Response, req: *const http.Request, st: *DialSer
     try send_json(res, status, json_err(arena, store_err_msg(status, transit_err_text(err, "transit encrypt failed"))))
     return
   }
-  record_audit(st.store, tok.subject, "transit_encrypt", name, "ok", strings.format(arena, "v{}", er.key_version)) catch {}
+  record_audit(arena, st.store, tok.subject, "transit_encrypt", name, "ok", strings.format(arena, "v{}", er.key_version)) catch {}
   sync.unlock(&st.lock)
   try send_json(res, 200, strings.format(arena, "{{\"data\":{{\"ciphertext\":{},\"key_version\":{}}}}}", json.write_string(arena, er.ciphertext), er.key_version))
 }
 
 fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := req_arena_acquire(res)
+  defer req_arena_release(&ra)
+  arena := ra.arena
   name := transit_name(arena, req) catch {
     try send_json(res, 400, json_err(arena, BadTransitName))
     return
@@ -167,14 +174,15 @@ fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialSer
     try send_json(res, status, json_err(arena, store_err_msg(status, transit_err_text(err, "transit decrypt failed"))))
     return
   }
-  record_audit(st.store, tok.subject, "transit_decrypt", name, "ok", "ok") catch {}
+  record_audit(arena, st.store, tok.subject, "transit_decrypt", name, "ok", "ok") catch {}
   sync.unlock(&st.lock)
   try send_json(res, 200, strings.format(arena, "{{\"data\":{{\"plaintext\":{}}}}}", json.write_string(arena, pt_b64)))
 }
 
 fn h_transit_rewrap(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := req_arena_acquire(res)
+  defer req_arena_release(&ra)
+  arena := ra.arena
   name := transit_name(arena, req) catch {
     try send_json(res, 400, json_err(arena, BadTransitName))
     return
@@ -196,14 +204,15 @@ fn h_transit_rewrap(res: *http.Response, req: *const http.Request, st: *DialServ
     try send_json(res, status, json_err(arena, store_err_msg(status, transit_err_text(err, "transit rewrap failed"))))
     return
   }
-  record_audit(st.store, tok.subject, "transit_rewrap", name, "ok", strings.format(arena, "v{}", er.key_version)) catch {}
+  record_audit(arena, st.store, tok.subject, "transit_rewrap", name, "ok", strings.format(arena, "v{}", er.key_version)) catch {}
   sync.unlock(&st.lock)
   try send_json(res, 200, strings.format(arena, "{{\"data\":{{\"ciphertext\":{},\"key_version\":{}}}}}", json.write_string(arena, er.ciphertext), er.key_version))
 }
 
 fn h_transit_sign(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := req_arena_acquire(res)
+  defer req_arena_release(&ra)
+  arena := ra.arena
   name := transit_name(arena, req) catch {
     try send_json(res, 400, json_err(arena, BadTransitName))
     return
@@ -229,8 +238,9 @@ fn h_transit_sign(res: *http.Response, req: *const http.Request, st: *DialServer
 }
 
 fn h_transit_verify(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := req_arena_acquire(res)
+  defer req_arena_release(&ra)
+  arena := ra.arena
   name := transit_name(arena, req) catch {
     try send_json(res, 400, json_err(arena, BadTransitName))
     return

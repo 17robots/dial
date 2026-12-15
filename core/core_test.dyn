@@ -8,11 +8,18 @@
 //   - Personal Password + TOTP Vault & Tamper-Evident Keyed Audit Chain
 
 use "core/bytes"
-use "std/fs"
-use "std/testing"
+use "core/io"
+use atomic "core/sync/atomic"
 use "heap/encoding/base64"
 use "heap/mem"
 use "heap/strings"
+use "std/fs"
+use "std/net"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/net/socket"
+use "std/testing"
+use "std/thread/posix"
 use sq "vendor/sqlite"
 
 fn test_shamir_secret_sharing_5_of_3() {
@@ -172,7 +179,7 @@ fn test_vault_seal_unseal_kv_transit_personal_and_audit() {
   testing.expect(bytes.equal(dcf_dec, dcf_src), "SOPS decrypt restores exact original DCF")
 
   // 6. Tamper-evident keyed audit chain + tamper detection
-  record_audit(&store, "alice", "kv_read", "prod/api/db_url", "ok", "v2") catch {}
+  record_audit(arena, &store, "alice", "kv_read", "prod/api/db_url", "ok", "v2") catch {}
   vr_ok := verify_audit_chain(arena, &store)
   testing.expect(vr_ok.ok && vr_ok.checked >= 3, vr_ok.error)
   tsql := "UPDATE audit_log SET detail = 'tampered' WHERE id = 2;"
@@ -303,4 +310,172 @@ fn test_deleted_and_expired_kv_secrets_are_not_found() {
   exec_sql(arena, &store, "UPDATE kv_secrets SET expires_at = 1 WHERE namespace = 'prod' AND path = 'short';")
   expired := kv_get(arena, &store, "prod", "short", 0) catch empty_kv
   testing.expect(expired.version == 0, "an expired secret is not found")
+}
+
+fn test_transit_cache_rotation_seal_and_ed25519() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := open_store(arena, ":memory:") catch {
+    testing.expect(false, "open_store")
+    return
+  }
+  defer close_store(&store)
+  ir := init_vault(arena, &store, 3, 2, "") catch {
+    testing.expect(false, "init_vault")
+    return
+  }
+  testing.expect(store.audit_key_ready && !store_is_sealed(&store), "audit key cached and atomic unsealed on init")
+
+  empty_tk := TransitKeyRecord{}
+  empty_tr := TransitEncryptResult{}
+  _ = transit_create_key(arena, &store, "app-aead", TransitTypeAead) catch empty_tk
+  _ = transit_create_key(arena, &store, "app-ed", TransitTypeEd25519) catch empty_tk
+  testing.expect(store.transit_cache != nil && store.transit_cache.count == 2, "transit keys populated in cache")
+
+  pt_b64 := base64.encode(arena, "secret-payload-for-cache-test")
+  c1 := transit_encrypt(arena, &store, "app-aead", pt_b64) catch empty_tr
+  testing.expect(c1.key_version == 1 && bytes.starts_with(c1.ciphertext, "vault:v1:"), "aead encrypt v1 via cache")
+  r1 := transit_rotate_key(arena, &store, "app-aead") catch empty_tk
+  testing.expect(r1.latest_version == 2, "aead rotated to v2")
+  c2 := transit_encrypt(arena, &store, "app-aead", pt_b64) catch empty_tr
+  testing.expect(c2.key_version == 2 && bytes.starts_with(c2.ciphertext, "vault:v2:"), "aead encrypt v2 via updated cache")
+  d1 := transit_decrypt(arena, &store, "app-aead", c1.ciphertext) catch ""
+  d2 := transit_decrypt(arena, &store, "app-aead", c2.ciphertext) catch ""
+  testing.expect(bytes.equal(d1, pt_b64) && bytes.equal(d2, pt_b64), "aead decrypts both v1 and v2 from cache")
+
+  msg_b64 := base64.encode(arena, "signed-message")
+  s1 := transit_sign(arena, &store, "app-ed", msg_b64) catch ""
+  _ = transit_rotate_key(arena, &store, "app-ed") catch empty_tk
+  s2 := transit_sign(arena, &store, "app-ed", msg_b64) catch ""
+  testing.expect(bytes.starts_with(s1, "vault:v1:") && bytes.starts_with(s2, "vault:v2:"), "ed25519 signed v1 and v2")
+  v1_ok := transit_verify(arena, &store, "app-ed", msg_b64, s1) catch false
+  v2_ok := transit_verify(arena, &store, "app-ed", msg_b64, s2) catch false
+  testing.expect(v1_ok && v2_ok, "ed25519 verifies v1 and v2 using cached public keys")
+
+  // Sealing must zero & clear transit cache, audit key cache, and atomic sealed flag.
+  seal_vault(&store)
+  ak_zero := true
+  for b in store.audit_key_cached {
+    if b != 0 { ak_zero = false }
+  }
+  testing.expect(store_is_sealed(&store) && store.transit_cache == nil && !store.audit_key_ready && ak_zero, "seal zeroes audit key and clears transit cache")
+
+  // Unsealing repopulates caches cleanly from SQLite.
+  sub: [2]str = [ir.shares[0], ir.shares[1]]
+  ok := unseal_vault_with_shares(arena, &store, sub[..]) catch false
+  testing.expect(ok && !store_is_sealed(&store) && store.audit_key_ready, "unseal restores audit key and atomic flag")
+  d1_after := transit_decrypt(arena, &store, "app-aead", c1.ciphertext) catch ""
+  v2_after := transit_verify(arena, &store, "app-ed", msg_b64, s2) catch false
+  testing.expect(bytes.equal(d1_after, pt_b64) && v2_after, "decrypt and verify succeed after seal/unseal cache reload")
+}
+
+fn test_audit_verify_bounded_arena_and_metrics_counts() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  store := fresh_store(arena)
+  defer close_store(&store)
+
+  // Verify record_audit rewinds caller arena and verify_audit_chain runs in O(1) arena memory.
+  used_before := mem.arena_used(arena)
+  for i in 0..120 {
+    record_audit(arena, &store, "bench", "kv_read", "prod/secret", "ok", "v1") catch {
+      testing.expect(false, "record_audit failed")
+      return
+    }
+  }
+  used_after := mem.arena_used(arena)
+  testing.expect(used_after == used_before, "record_audit rewinds caller arena without growth")
+
+  // A 16 KiB fixed buffer is plenty to verify 120+ audit rows with per-row arena rewind.
+  fixed_buf: [16384]u8
+  small := mem.arena_from_buffer(fixed_buf[..])
+  vr := verify_audit_chain(small, &store)
+  testing.expect(vr.ok && vr.checked >= 121 && vr.head_verified, vr.error)
+
+  // Verify SQL COUNT(*) metric queries match list counts (including deleted & expired KV secrets).
+  _ = kv_put(arena, &store, "prod", "a", "1", 0, "root") catch 0
+  _ = kv_put(arena, &store, "prod", "b", "2", 0, "root") catch 0
+  _ = kv_put(arena, &store, "prod", "c", "3", 60, "root") catch 0
+  kv_delete(&store, "prod", "b") catch {}
+  exec_sql(arena, &store, "UPDATE kv_secrets SET expires_at = 1 WHERE namespace = 'prod' AND path = 'c';")
+  _ = transit_create_key(arena, &store, "k1", "") catch { break TransitKeyRecord{} }
+  _ = transit_create_key(arena, &store, "k2", "ed25519") catch { break TransitKeyRecord{} }
+  rec := PkiCertRecord{
+    serial: 2,
+    ca_name: "default",
+    common_name: "svc.local",
+    sans: "svc.local",
+    fingerprint: "fp",
+    not_before: 1,
+    not_after: 9999999999,
+    revoked: false,
+    created_at: 1,
+  }
+  pki_record_cert(&store, &rec) catch {}
+  testing.expect((kv_count(&store) catch -1) == 1, "kv_count excludes deleted and expired secrets")
+  testing.expect((transit_count_keys(&store) catch -1) == 2, "transit_count_keys matches created keys")
+  testing.expect((pki_count_certs(&store) catch -1) == 1, "pki_count_certs matches recorded certs")
+}
+
+struct WebhookSinkState {
+  received: atomic.AtomicU32,
+}
+
+fn h_webhook_sink(res: *http.Response, req: *const http.Request, st: *WebhookSinkState) !io.IoErr {
+  if bytes.contains(req.body, "\"source\":\"dial\"") {
+    _ = atomic.fetch_add_u32(&st.received, 1, atomic.SeqCst)
+  }
+  try http.respond(res, "{\"ok\":true}", http.ResponseOptions{ status: 200, content_type: "application/json" })
+}
+
+fn sink_dispatch(res: *http.Response, req: *const http.Request, table: *http.Router<WebhookSinkState>) !io.IoErr {
+  try http.dispatch(table, res, req)
+}
+
+fn test_audit_webhook_worker_delivery_and_shutdown() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  sink := WebhookSinkState{ received: atomic.atomic_u32(0) }
+  routes: [1]http.Route<WebhookSinkState> = [http.post("/hook", h_webhook_sink)]
+  router := http.router(routes[..], &sink)
+  spawner := posix.spawner()
+  ecfg := evented.default_config()
+  ecfg.spawner = &spawner
+  ecfg.connections_per_worker = 16
+  ecfg.request_arena_size = 64 * mem.KiB
+  ecfg.inbox_bytes = 16 * mem.KiB
+  workers: [1]evented.Worker
+  srv_arena := mem.arena_alloc(evented.storage_size(ecfg, workers.len) + 512 * mem.KiB)
+  defer mem.arena_release(srv_arena)
+  addr := socket.ipv4(127, 0, 0, 1, 0)
+  listener := net.listen_tcp_ipv4(&addr, 16) catch {
+    testing.expect(false, "listen_tcp_ipv4")
+    return
+  }
+  evented.start(srv_arena, workers[..], &listener, ecfg, sink_dispatch, &router) catch {
+    net.listener_close(&listener)
+    testing.expect(false, "evented.start")
+    return
+  }
+  defer {
+    evented.stop(workers[..])
+    evented.join(workers[..]) catch {}
+    net.listener_close(&listener)
+  }
+
+  port := evented.local_port(workers[..])
+  store := fresh_store(arena)
+  store.audit_webhook_url = strings.format(arena, "http://127.0.0.1:{}/hook", port)
+  audit_webhook_start(&store)
+  testing.expect(store.webhook_worker != nil, "webhook worker started")
+
+  for i in 0..5 {
+    record_audit(arena, &store, "alice", "kv_read", "prod/key", "ok", "v1") catch {}
+  }
+  // close_store drains all queued webhook events, joins the worker thread, and frees arenas cleanly.
+  close_store(&store)
+  testing.expect(store.webhook_worker == nil, "webhook worker shut down cleanly")
+  got := atomic.load_u32(&sink.received, atomic.SeqCst)
+  testing.expect(got == 5, "all 5 audit webhooks delivered via persistent background worker")
 }

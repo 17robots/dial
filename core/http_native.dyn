@@ -2,7 +2,6 @@
 
 use kit "../deps/kit"
 use "core/io"
-use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/net/http"
@@ -43,13 +42,17 @@ pub fn dial_api_request(
   base := trim_ascii(server_url)
   for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
   url := strings.format(arena, "{}{}", base, path)
-  hdrs := array.make_borrowing<http.Header>(arena)
+  hdrs: [3]http.Header
+  hn: usize = 0
   if token.len > 0 {
-    array.push(&hdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) })
-    array.push(&hdrs, http.Header{ name: "X-Vault-Token", value: token })
+    hdrs[hn] = http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) }
+    hn += 1
+    hdrs[hn] = http.Header{ name: "X-Vault-Token", value: token }
+    hn += 1
   }
   if body.len > 0 {
-    array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
+    hdrs[hn] = http.Header{ name: "Content-Type", value: "application/json" }
+    hn += 1
   }
-  return try native_http_do(arena, method, url, hdrs.items, body, true, 30)
+  return try native_http_do(arena, method, url, hdrs[..hn], body, true, 30)
 }

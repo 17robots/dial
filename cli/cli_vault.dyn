@@ -173,7 +173,8 @@ fn cmd_run(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   cmd_args := args[sep_idx + 1..]
 
-  env := array.make_in<[]const u8>(arena)
+  env := array.make_borrowing<[]const u8>(arena)
+  defer array.release(&env)
   inherit_keys: [15]str = [
     "PATH", "HOME", "USER", "TERM", "LANG", "SHELL", "TMPDIR",
     "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",

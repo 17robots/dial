@@ -28,6 +28,240 @@ pub struct TransitKeyRecord {
 pub const TransitTypeAead: str = "chacha20-poly1305"
 pub const TransitTypeEd25519: str = "ed25519"
 
+const TransitCacheCap: usize = 64
+const TransitCacheArenaLimit: usize = 512 * mem.KiB
+
+struct TransitCachedVersion {
+  version: i64,
+  key: [32]u8,
+  pub_key: [32]u8,
+  has_pub_key: bool,
+}
+
+struct TransitCachedKey {
+  used: bool,
+  name: str,
+  key_type: str,
+  is_signing: bool,
+  latest_version: i64,
+  min_decryption_version: i64,
+  created_at: i64,
+  rotated_at: i64,
+  versions: []TransitCachedVersion,
+}
+
+struct TransitKeyCache {
+  arena: *mem.Arena,
+  entries: [TransitCacheCap]TransitCachedKey,
+  count: usize,
+  next_evict: usize,
+}
+
+fn transit_zero_entry(e: *TransitCachedKey) {
+  for i in 0..e.versions.len {
+    v := &e.versions[i]
+    for j in 0..32 {
+      v.key[j] = 0
+      v.pub_key[j] = 0
+    }
+    v.has_pub_key = false
+  }
+  empty_v: []TransitCachedVersion
+  e.used = false
+  e.name = ""
+  e.key_type = ""
+  e.is_signing = false
+  e.latest_version = 0
+  e.min_decryption_version = 0
+  e.created_at = 0
+  e.rotated_at = 0
+  e.versions = empty_v
+}
+
+// Zeroes and clears all cached transit key versions and releases the cache arena.
+// Called on seal_vault, close_store, and before activating a new master key.
+pub fn transit_cache_clear(store: *DialStore) {
+  tc := store.transit_cache
+  if tc == nil { return }
+  store.transit_cache = nil
+  for i in 0..tc.count {
+    if tc.entries[i].used {
+      transit_zero_entry(&tc.entries[i])
+    }
+  }
+  tc.count = 0
+  tc.next_evict = 0
+  a := tc.arena
+  if a != nil {
+    mem.arena_transfer(a)
+    mem.arena_release(a)
+  }
+}
+
+fn transit_cache_invalidate(store: *DialStore, name: str) {
+  tc := store.transit_cache
+  if tc == nil { return }
+  for i in 0..tc.count {
+    if tc.entries[i].used && bytes.equal(tc.entries[i].name, name) {
+      transit_zero_entry(&tc.entries[i])
+      return
+    }
+  }
+}
+
+fn transit_cache_find(store: *DialStore, name: str) *TransitCachedKey {
+  tc := store.transit_cache
+  if tc == nil { return nil }
+  for i in 0..tc.count {
+    if tc.entries[i].used && bytes.equal(tc.entries[i].name, name) { return &tc.entries[i] }
+  }
+  return nil
+}
+
+fn transit_cache_find_version(entry: *const TransitCachedKey, ver: i64) *const TransitCachedVersion {
+  for i in 0..entry.versions.len {
+    if entry.versions[i].version == ver { return &entry.versions[i] }
+  }
+  return nil
+}
+
+fn transit_cache_store_entry(
+  store: *DialStore,
+  name: str,
+  key_type: str,
+  latest_version: i64,
+  min_dec_ver: i64,
+  created_at: i64,
+  rotated_at: i64,
+  versions: []const TransitCachedVersion,
+) *TransitCachedKey {
+  transit_cache_invalidate(store, name)
+  if store.transit_cache != nil && mem.arena_used(store.transit_cache.arena) > TransitCacheArenaLimit {
+    transit_cache_clear(store)
+  }
+  tc := store.transit_cache
+  if tc == nil {
+    ca := mem.arena_alloc(0)
+    tc = mem.push<TransitKeyCache>(ca)
+    tc.arena = ca
+    store.transit_cache = tc
+  } else {
+    mem.arena_transfer(tc.arena)
+  }
+  ca := tc.arena
+  slot: usize = TransitCacheCap
+  for i in 0..tc.count {
+    if !tc.entries[i].used {
+      slot = i
+      break
+    }
+  }
+  if slot == TransitCacheCap {
+    if tc.count < TransitCacheCap {
+      slot = tc.count
+      tc.count += 1
+    } else {
+      slot = tc.next_evict
+      tc.next_evict = (tc.next_evict + 1) % TransitCacheCap
+      transit_zero_entry(&tc.entries[slot])
+    }
+  }
+  vers := mem.push_array<TransitCachedVersion>(ca, versions.len)
+  for i in 0..versions.len { vers[i] = versions[i] }
+  tc.entries[slot] = TransitCachedKey{
+    used: true,
+    name: strings.clone(ca, name),
+    key_type: strings.clone(ca, key_type),
+    is_signing: bytes.equal(key_type, TransitTypeEd25519),
+    latest_version: latest_version,
+    min_decryption_version: min_dec_ver,
+    created_at: created_at,
+    rotated_at: rotated_at,
+    versions: vers,
+  }
+  return &tc.entries[slot]
+}
+
+fn transit_record_from_cached(arena: *mem.Arena, e: *const TransitCachedKey) TransitKeyRecord {
+  return TransitKeyRecord{
+    name: strings.clone(arena, e.name),
+    key_type: strings.clone(arena, e.key_type),
+    latest_version: e.latest_version,
+    min_decryption_version: e.min_decryption_version,
+    created_at: e.created_at,
+    rotated_at: e.rotated_at,
+  }
+}
+
+fn transit_get_cached(arena: *mem.Arena, store: *DialStore, name: str) *TransitCachedKey!io.IoErr {
+  try require_unsealed(store)
+  hit := transit_cache_find(store, name)
+  if hit != nil { return hit }
+
+  mark := mem.arena_mark(arena)
+  defer mem.arena_rewind(arena, mark)
+
+  stmt := try sq.cached(
+    store.stmts,
+    "SELECT name, key_type, latest_version, min_decryption_version, versions_enc, created_at, rotated_at FROM transit_keys WHERE name = ?",
+  )
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_text(stmt, 1, name)
+  if !(try sq.next(stmt)) { fail .NotFound }
+
+  rec_name := sq.text(arena, stmt, 0)
+  key_type := sq.text(arena, stmt, 1)
+  latest_ver := sq.integer(stmt, 2)
+  min_dec_ver := sq.integer(stmt, 3)
+  enc := sq.bytes(stmt, 4)
+  created_at := sq.integer(stmt, 5)
+  rotated_at := sq.integer(stmt, 6)
+  is_signing := bytes.equal(key_type, TransitTypeEd25519)
+
+  parts: [1][]const u8 = [rec_name]
+  plain := try aead_open_bound(arena, &store.master_key, transit_key_aad_legacy(arena, rec_name), "transit-key", parts[..], enc)
+  defer {
+    for i in 0..plain.len { plain[i] = 0 }
+  }
+  vobj := json.parse(arena, plain) catch { fail .InvalidInput }
+
+  n: usize = 0
+  it := vobj.first
+  for it != nil {
+    if json.is_string(it) && it.key.len > 0 { n += 1 }
+    it = it.next
+  }
+  tmp_vers := mem.push_array<TransitCachedVersion>(arena, n)
+  defer {
+    for i in 0..tmp_vers.len {
+      for j in 0..32 {
+        tmp_vers[i].key[j] = 0
+        tmp_vers[i].pub_key[j] = 0
+      }
+    }
+  }
+  idx: usize = 0
+  it = vobj.first
+  for it != nil {
+    if json.is_string(it) && it.key.len > 0 {
+      ver := parse_canonical_version(it.key) catch { fail .InvalidInput }
+      raw := base64.decode(arena, it.text) catch { fail .InvalidInput }
+      if raw.len != 32 { fail .InvalidInput }
+      v := TransitCachedVersion{ version: ver }
+      for j in 0..32 { v.key[j] = raw[j] }
+      if is_signing {
+        ed25519.public_key(v.pub_key[..], v.key[..]) catch { fail .InvalidInput }
+        v.has_pub_key = true
+      }
+      tmp_vers[idx] = v
+      idx += 1
+    }
+    it = it.next
+  }
+  return transit_cache_store_entry(store, rec_name, key_type, latest_ver, min_dec_ver, created_at, rotated_at, tmp_vers[..idx])
+}
+
 // The canonical type for a create request: "" means chacha20-poly1305; anything other than
 // the two supported types fails with InvalidInput.
 pub fn transit_validate_type(key_type: str) str!io.IoErr {
@@ -61,15 +295,19 @@ fn load_transit_versions_json(arena: *mem.Arena, store: *const DialStore, name: 
 
 // Creates a transit key of `key_type` (see transit_validate_type). Creating a key that
 // exists returns it unchanged, unless a different type was asked for (AlreadyExists).
-pub fn transit_create_key(arena: *mem.Arena, store: *const DialStore, name: str, key_type: str) TransitKeyRecord!io.IoErr {
+pub fn transit_create_key(arena: *mem.Arena, store: *DialStore, name: str, key_type: str) TransitKeyRecord!io.IoErr {
   try require_unsealed(store)
   try validate_path_name(name, false)
   kt := try transit_validate_type(key_type)
-  empty_tk := TransitKeyRecord{}
-  existing := transit_get_key_meta(arena, store, name) catch empty_tk
-  if existing.name.len > 0 {
-    if key_type.len > 0 && transit_is_signing(&existing) != bytes.equal(kt, TransitTypeEd25519) { fail .AlreadyExists }
-    return existing
+  existing := transit_get_cached(arena, store, name) catch err {
+    case err {
+      .NotFound => { break nil }
+      _ => { fail err }
+    }
+  }
+  if existing != nil {
+    if key_type.len > 0 && existing.is_signing != bytes.equal(kt, TransitTypeEd25519) { fail .AlreadyExists }
+    return transit_record_from_cached(arena, existing)
   }
   k := try generate_key32()
   kb64 := base64.encode(arena, k[..])
@@ -77,18 +315,31 @@ pub fn transit_create_key(arena: *mem.Arena, store: *const DialStore, name: str,
   parts: [1][]const u8 = [name]
   enc := try aead_seal_bound(arena, &store.master_key, "transit-key", parts[..], vjson)
   now := now_unix_secs()
-  prep := try sq.prepare(
-    store.db,
+  stmt := try sq.cached(
+    store.stmts,
     "INSERT INTO transit_keys (name, key_type, latest_version, min_decryption_version, versions_enc, created_at, rotated_at) VALUES (?, ?, 1, 1, ?, ?, ?) ON CONFLICT(name) DO NOTHING",
   )
-  defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, name)
-  try sq.bind_text(&prep.statement, 2, kt)
-  try sq.bind_text(&prep.statement, 3, enc)
-  try sq.bind_i64(&prep.statement, 4, now)
-  try sq.bind_i64(&prep.statement, 5, now)
-  _ = try sq.step(&prep.statement)
-  return try transit_get_key_meta(arena, store, name)
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_text(stmt, 1, name)
+  try sq.bind_text(stmt, 2, kt)
+  try sq.bind_text(stmt, 3, enc)
+  try sq.bind_i64(stmt, 4, now)
+  try sq.bind_i64(stmt, 5, now)
+  _ = try sq.step(stmt)
+  if sq.changes(store.db) == 0 {
+    transit_cache_invalidate(store, name)
+    reloaded := try transit_get_cached(arena, store, name)
+    return transit_record_from_cached(arena, reloaded)
+  }
+  v1 := TransitCachedVersion{ version: 1, key: k }
+  if bytes.equal(kt, TransitTypeEd25519) {
+    ed25519.public_key(v1.pub_key[..], v1.key[..]) catch { fail .InvalidInput }
+    v1.has_pub_key = true
+  }
+  one: [1]TransitCachedVersion = [v1]
+  cached := transit_cache_store_entry(store, name, kt, 1, 1, now, now, one[..])
+  return transit_record_from_cached(arena, cached)
 }
 
 pub fn transit_get_key_meta(arena: *mem.Arena, store: *const DialStore, name: str) TransitKeyRecord!io.IoErr {
@@ -108,11 +359,21 @@ pub fn transit_get_key_meta(arena: *mem.Arena, store: *const DialStore, name: st
   }
 }
 
+pub fn transit_count_keys(store: *DialStore) i64!io.IoErr {
+  try require_unsealed(store)
+  stmt := try sq.cached(store.stmts, "SELECT COUNT(*) FROM transit_keys")
+  sq.done(stmt)
+  defer sq.done(stmt)
+  if try sq.next(stmt) { return sq.integer(stmt, 0) }
+  return 0
+}
+
 pub fn transit_list_keys(arena: *mem.Arena, store: *const DialStore) []TransitKeyRecord!io.IoErr {
   try require_unsealed(store)
   q := try sq.prepare(store.db, "SELECT name, key_type, latest_version, min_decryption_version, created_at, rotated_at FROM transit_keys ORDER BY name")
   defer sq.finalize(&q.statement)
   rows := array.make_borrowing<TransitKeyRecord>(arena)
+  defer array.release(&rows)
   for try sq.next(&q.statement) {
     array.push(&rows, TransitKeyRecord{
       name: sq.text(arena, &q.statement, 0),
@@ -123,46 +384,63 @@ pub fn transit_list_keys(arena: *mem.Arena, store: *const DialStore) []TransitKe
       rotated_at: sq.integer(&q.statement, 5),
     })
   }
-  return rows.items
+  if rows.items.len == 0 { return [] }
+  out := mem.push_array<TransitKeyRecord>(arena, rows.items.len)
+  for i in 0..rows.items.len { out[i] = rows.items[i] }
+  return out
 }
 
-pub fn transit_rotate_key(arena: *mem.Arena, store: *const DialStore, name: str) TransitKeyRecord!io.IoErr {
+pub fn transit_rotate_key(arena: *mem.Arena, store: *DialStore, name: str) TransitKeyRecord!io.IoErr {
   try require_unsealed(store)
-  meta := try transit_get_key_meta(arena, store, name)
-  vobj := try load_transit_versions_json(arena, store, name)
-  next_ver := meta.latest_version + 1
+  entry := try transit_get_cached(arena, store, name)
+  next_ver := entry.latest_version + 1
   nk := try generate_key32()
   nk_b64 := base64.encode(arena, nk[..])
 
-  b := strings.Builder{ arena: arena }
+  b := strings.make_builder(arena, (entry.versions.len + 1) * 64 + 16)
   strings.push(&b, "{")
-  first := true
-  it := vobj.first
-  for it != nil {
-    if json.is_string(it) && it.key.len > 0 {
-      if !first { strings.push(&b, ",") }
-      first = false
-      strings.push(&b, json.write_string(arena, it.key))
-      strings.push(&b, ":")
-      strings.push(&b, json.write_string(arena, it.text))
-    }
-    it = it.next
+  for i in 0..entry.versions.len {
+    if i > 0 { strings.push(&b, ",") }
+    v := &entry.versions[i]
+    strings.push_format(&b, "\"{}\":{}", v.version, json.write_string(arena, base64.encode(arena, v.key[..])))
   }
-  if !first { strings.push(&b, ",") }
-  strings.push(&b, strings.format(arena, "\"{}\":{}", next_ver, json.write_string(arena, nk_b64)))
+  if entry.versions.len > 0 { strings.push(&b, ",") }
+  strings.push_format(&b, "\"{}\":{}", next_ver, json.write_string(arena, nk_b64))
   strings.push(&b, "}")
 
   kparts: [1][]const u8 = [name]
   enc := try aead_seal_bound(arena, &store.master_key, "transit-key", kparts[..], strings.bytes(&b))
   now := now_unix_secs()
-  upd := try sq.prepare(store.db, "UPDATE transit_keys SET latest_version = ?, versions_enc = ?, rotated_at = ? WHERE name = ?")
-  defer sq.finalize(&upd.statement)
-  try sq.bind_i64(&upd.statement, 1, next_ver)
-  try sq.bind_text(&upd.statement, 2, enc)
-  try sq.bind_i64(&upd.statement, 3, now)
-  try sq.bind_text(&upd.statement, 4, name)
-  _ = try sq.step(&upd.statement)
-  return try transit_get_key_meta(arena, store, name)
+  upd := try sq.cached(store.stmts, "UPDATE transit_keys SET latest_version = ?, versions_enc = ?, rotated_at = ? WHERE name = ?")
+  sq.done(upd)
+  defer sq.done(upd)
+  try sq.bind_i64(upd, 1, next_ver)
+  try sq.bind_text(upd, 2, enc)
+  try sq.bind_i64(upd, 3, now)
+  try sq.bind_text(upd, 4, name)
+  _ = try sq.step(upd)
+
+  // Rebuild cached entry with the new version (preserving key_type, created_at, min_decryption_version).
+  key_type_copy := strings.clone(arena, entry.key_type)
+  min_dec := entry.min_decryption_version
+  created_at := entry.created_at
+  is_signing := entry.is_signing
+  new_vers := mem.push_array<TransitCachedVersion>(arena, entry.versions.len + 1)
+  for i in 0..entry.versions.len { new_vers[i] = entry.versions[i] }
+  nv := TransitCachedVersion{ version: next_ver, key: nk }
+  if is_signing {
+    ed25519.public_key(nv.pub_key[..], nv.key[..]) catch { fail .InvalidInput }
+    nv.has_pub_key = true
+  }
+  new_vers[entry.versions.len] = nv
+  cached := transit_cache_store_entry(store, name, key_type_copy, next_ver, min_dec, created_at, now, new_vers)
+  for i in 0..new_vers.len {
+    for j in 0..32 {
+      new_vers[i].key[j] = 0
+      new_vers[i].pub_key[j] = 0
+    }
+  }
+  return transit_record_from_cached(arena, cached)
 }
 
 fn transit_extract_version_key(arena: *mem.Arena, vobj: *const json.Value, ver: i64) [32]u8!io.IoErr {
@@ -201,73 +479,81 @@ pub struct TransitEncryptResult {
 
 // Vault Transit wire-compatible encryption: returns `vault:v<N>:<base64(aead_envelope)>`.
 // Automatically creates the transit key if it does not yet exist (optional auto-create for seamless KMS).
-pub fn transit_encrypt(arena: *mem.Arena, store: *const DialStore, name: str, plaintext_b64: str) TransitEncryptResult!io.IoErr {
+pub fn transit_encrypt(arena: *mem.Arena, store: *DialStore, name: str, plaintext_b64: str) TransitEncryptResult!io.IoErr {
   try require_unsealed(store)
-  empty_tk := TransitKeyRecord{}
-  meta := transit_get_key_meta(arena, store, name) catch empty_tk
-  if meta.name.len == 0 {
-    meta = try transit_create_key(arena, store, name, TransitTypeAead)
+  entry := transit_get_cached(arena, store, name) catch err {
+    case err {
+      .NotFound => {
+        _ = try transit_create_key(arena, store, name, TransitTypeAead)
+        break try transit_get_cached(arena, store, name)
+      }
+      _ => { fail err }
+    }
   }
-  if transit_is_signing(&meta) { fail .Unsupported }
-  vobj := try load_transit_versions_json(arena, store, name)
-  key := try transit_extract_version_key(arena, vobj, meta.latest_version)
+  if entry.is_signing { fail .Unsupported }
+  vk := transit_cache_find_version(entry, entry.latest_version)
+  if vk == nil { fail .NotFound }
   plain := base64.decode(arena, plaintext_b64) catch { fail .InvalidInput }
-  dparts: [2][]const u8 = [name, strings.format(arena, "{}", meta.latest_version)]
-  env := try aead_seal_bound(arena, &key, "transit-data", dparts[..], plain)
-  ct := strings.format(arena, "vault:v{}:{}", meta.latest_version, base64.encode(arena, env))
-  return TransitEncryptResult{ ciphertext: ct, key_version: meta.latest_version }
+  dparts: [2][]const u8 = [name, strings.format(arena, "{}", entry.latest_version)]
+  env := try aead_seal_bound(arena, &vk.key, "transit-data", dparts[..], plain)
+  ct := strings.format(arena, "vault:v{}:{}", entry.latest_version, base64.encode(arena, env))
+  return TransitEncryptResult{ ciphertext: ct, key_version: entry.latest_version }
 }
 
 // Vault Transit wire-compatible decryption: accepts `vault:v<N>:<b64>` and returns base64 plaintext.
 // A signing key decrypts only `dial-v1:` envelopes an earlier release let it produce; it
 // never encrypts anything new.
-pub fn transit_decrypt(arena: *mem.Arena, store: *const DialStore, name: str, ciphertext: str) str!io.IoErr {
+pub fn transit_decrypt(arena: *mem.Arena, store: *DialStore, name: str, ciphertext: str) str!io.IoErr {
   try require_unsealed(store)
   wire := try parse_vault_wire(ciphertext)
   ver := wire.version
   env := base64.decode(arena, wire.payload) catch { fail .InvalidInput }
 
-  meta := try transit_get_key_meta(arena, store, name)
-  if transit_is_signing(&meta) && !bytes.starts_with(env, "dial-v1:") { fail .Unsupported }
-  if ver < meta.min_decryption_version { fail .PermissionDenied }
-  vobj := try load_transit_versions_json(arena, store, name)
-  key := try transit_extract_version_key(arena, vobj, ver)
+  entry := try transit_get_cached(arena, store, name)
+  if entry.is_signing && !bytes.starts_with(env, "dial-v1:") { fail .Unsupported }
+  if ver < entry.min_decryption_version { fail .PermissionDenied }
+  vk := transit_cache_find_version(entry, ver)
+  if vk == nil { fail .NotFound }
   dparts: [2][]const u8 = [name, strings.format(arena, "{}", ver)]
-  plain := try aead_open_bound(arena, &key, transit_data_aad_legacy(arena, name, ver), "transit-data", dparts[..], env)
+  plain := try aead_open_bound(arena, &vk.key, transit_data_aad_legacy(arena, name, ver), "transit-data", dparts[..], env)
   return base64.encode(arena, plain)
 }
 
 // Re-encrypts ciphertext under the latest key version without returning plaintext.
-pub fn transit_rewrap(arena: *mem.Arena, store: *const DialStore, name: str, ciphertext: str) TransitEncryptResult!io.IoErr {
+pub fn transit_rewrap(arena: *mem.Arena, store: *DialStore, name: str, ciphertext: str) TransitEncryptResult!io.IoErr {
   pt_b64 := try transit_decrypt(arena, store, name, ciphertext)
   return try transit_encrypt(arena, store, name, pt_b64)
 }
 
 // Ed25519 sign & verify via Transit KMS.
-pub fn transit_sign(arena: *mem.Arena, store: *const DialStore, name: str, input_b64: str) str!io.IoErr {
+pub fn transit_sign(arena: *mem.Arena, store: *DialStore, name: str, input_b64: str) str!io.IoErr {
   try require_unsealed(store)
-  meta := try transit_get_key_meta(arena, store, name)
-  if !transit_is_signing(&meta) { fail .Unsupported }
-  vobj := try load_transit_versions_json(arena, store, name)
-  seed := try transit_extract_version_key(arena, vobj, meta.latest_version)
+  entry := try transit_get_cached(arena, store, name)
+  if !entry.is_signing { fail .Unsupported }
+  vk := transit_cache_find_version(entry, entry.latest_version)
+  if vk == nil { fail .NotFound }
   msg := base64.decode(arena, input_b64) catch { fail .InvalidInput }
   sig: [64]u8
-  ed25519.sign(sig[..], msg, seed[..]) catch { fail .InvalidInput }
-  return strings.format(arena, "vault:v{}:{}", meta.latest_version, base64.encode(arena, sig[..]))
+  ed25519.sign(sig[..], msg, vk.key[..]) catch { fail .InvalidInput }
+  return strings.format(arena, "vault:v{}:{}", entry.latest_version, base64.encode(arena, sig[..]))
 }
 
-pub fn transit_verify(arena: *mem.Arena, store: *const DialStore, name: str, input_b64: str, signature: str) bool!io.IoErr {
+pub fn transit_verify(arena: *mem.Arena, store: *DialStore, name: str, input_b64: str, signature: str) bool!io.IoErr {
   try require_unsealed(store)
-  meta := try transit_get_key_meta(arena, store, name)
-  if !transit_is_signing(&meta) { fail .Unsupported }
+  entry := try transit_get_cached(arena, store, name)
+  if !entry.is_signing { fail .Unsupported }
   wire := try parse_vault_wire(signature)
   ver := wire.version
   sig := base64.decode(arena, wire.payload) catch { fail .InvalidInput }
   if sig.len != 64 { return false }
-  vobj := try load_transit_versions_json(arena, store, name)
-  seed := try transit_extract_version_key(arena, vobj, ver)
+  vk := transit_cache_find_version(entry, ver)
+  if vk == nil { fail .NotFound }
   pub_k: [32]u8
-  ed25519.public_key(pub_k[..], seed[..]) catch { fail .InvalidInput }
+  if vk.has_pub_key {
+    pub_k = vk.pub_key
+  } else {
+    ed25519.public_key(pub_k[..], vk.key[..]) catch { fail .InvalidInput }
+  }
   msg := base64.decode(arena, input_b64) catch { fail .InvalidInput }
   return ed25519.verify(sig, msg, pub_k[..])
 }
