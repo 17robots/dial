@@ -500,6 +500,11 @@ pub fn seal_vault(store: *DialStore) {
     record_audit(nil, store, "system", "vault_seal", "sys/seal", "ok", "sealed") catch {}
   }
   store_clear_secrets(store)
+  // Flush WAL into the main database file so offline backups/forensic copies taken while sealed are complete.
+  if store.open && store.db != nil {
+    ckpt_buf: [64]u8
+    sq.execute(store.db, "PRAGMA wal_checkpoint(TRUNCATE);", ckpt_buf[..]) catch {}
+  }
 }
 
 // Every operation that reads or changes vault data refuses while sealed.
