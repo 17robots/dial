@@ -3,10 +3,9 @@
 // with ChaCha20-Poly1305 AEAD using the unsealed 32-byte master key (reconstructed via Shamir's Secret Sharing).
 // All state mutations are recorded in the tamper-evident audit chain (audit.dyn).
 
-use "core/bytes"
 use "core/io"
 use atomic "core/sync/atomic"
-use cstr "heap/c"
+use cffi "heap/c"
 use "heap/container/array"
 use "heap/encoding/base64"
 use "heap/mem"
@@ -16,20 +15,18 @@ use sq "vendor/sqlite"
 
 const DialSchemaSql: str = "CREATE TABLE IF NOT EXISTS seal_meta (id INTEGER PRIMARY KEY CHECK (id = 1), canary_enc TEXT NOT NULL, shares_n INTEGER NOT NULL, threshold_k INTEGER NOT NULL, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS seal_auto (id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT NOT NULL, wrapped_mk TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS kv_secrets (namespace TEXT NOT NULL, path TEXT NOT NULL, version INTEGER NOT NULL, value_enc TEXT NOT NULL, ttl_secs INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (namespace, path, version)); CREATE INDEX IF NOT EXISTS idx_kv_secrets_deleted ON kv_secrets(deleted); CREATE TABLE IF NOT EXISTS transit_keys (name TEXT PRIMARY KEY, key_type TEXT NOT NULL, latest_version INTEGER NOT NULL, min_decryption_version INTEGER NOT NULL DEFAULT 1, versions_enc TEXT NOT NULL, created_at INTEGER NOT NULL, rotated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS pki_ca (name TEXT PRIMARY KEY, common_name TEXT NOT NULL, cert_pem TEXT NOT NULL, cert_der_b64 TEXT NOT NULL, key_seed_enc TEXT NOT NULL, pub_key_b64 TEXT NOT NULL, fingerprint TEXT NOT NULL, serial_seq INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS pki_certs (serial INTEGER PRIMARY KEY, ca_name TEXT NOT NULL, common_name TEXT NOT NULL, sans TEXT NOT NULL, fingerprint TEXT NOT NULL, not_before INTEGER NOT NULL, not_after INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, subject TEXT NOT NULL, policies TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_tokens_subject ON tokens(subject); CREATE TABLE IF NOT EXISTS personal_items (id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, username TEXT NOT NULL, url TEXT NOT NULL, folder TEXT NOT NULL, secret_enc TEXT NOT NULL, totp_enc TEXT NOT NULL, notes_enc TEXT NOT NULL, favorite INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_personal_items_owner ON personal_items(owner); CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT NOT NULL, action TEXT NOT NULL, path TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS audit_head (id INTEGER PRIMARY KEY CHECK (id = 1), last_id INTEGER NOT NULL, last_hash TEXT NOT NULL, entry_count INTEGER NOT NULL, mac TEXT NOT NULL);"
 
-const CanaryPlaintext: str = "dial-master-key-verified-v1"
+const CanaryPlaintext: []const u8 = "dial-master-key-verified-v1"
 const CanaryLegacyAad: str = "seal_meta:canary"
 
 // The canary is re-sealed as a dial-v2 envelope bound to "audit-chain-v2" once a vault runs
 // the keyed audit chain. Nobody without the master key can turn it back into a v1 canary,
 // and the vault does not unseal without it, so it records that the upgrade happened.
 fn seal_canary_v2(arena: *mem.Arena, mk: *const [32]u8) str!io.IoErr {
-  parts: [1][]const u8 = ["audit-chain-v2"]
-  return try aead_seal_bound(arena, mk, "seal-canary", parts[..], CanaryPlaintext)
+  return try aead_seal_bound(arena, mk, "seal-canary", ["audit-chain-v2"], CanaryPlaintext)
 }
 
 fn open_canary(arena: *mem.Arena, key: *const [32]u8, canary_enc: str) []u8!io.IoErr {
-  parts: [1][]const u8 = ["audit-chain-v2"]
-  return try aead_open_bound(arena, key, CanaryLegacyAad, "seal-canary", parts[..], canary_enc)
+  return try aead_open_bound(arena, key, CanaryLegacyAad, "seal-canary", ["audit-chain-v2"], canary_enc)
 }
 
 pub struct DialStore {
@@ -70,8 +67,7 @@ pub fn store_is_sealed(store: *const DialStore) bool {
 
 fn store_set_sealed(store: *DialStore, sealed: bool) {
   store.sealed = sealed
-  v: u32 = 0
-  if sealed { v = 1 }
+  v: u32 = if sealed { 1 } else { 0 }
   atomic.store_u32(&store.sealed_flag, v, atomic.Release)
 }
 
@@ -156,7 +152,7 @@ pub struct PersonalItemRecord {
 }
 
 fn parent_dir_of(path: str) str {
-  if bytes.equal(path, ":memory:") { return ":memory:" }
+  if path == ":memory:" { return ":memory:" }
   i := path.len
   for i > 0 {
     i -= 1
@@ -172,7 +168,7 @@ fn parent_dir_of(path: str) str {
 // before SQLite opens it; one left world-readable by an earlier release is tightened.
 // SQLite creates -journal, -wal and -shm files with the database's own permissions.
 fn make_store_files_private(arena: *mem.Arena, db_path: str) {
-  if bytes.equal(db_path, ":memory:") || db_path.len == 0 { return }
+  if db_path == ":memory:" || db_path.len == 0 { return }
   if !fs.exists(db_path) {
     f := fs.create_private(db_path) catch { return }
     fs.close(&f)
@@ -191,42 +187,38 @@ fn make_store_files_private(arena: *mem.Arena, db_path: str) {
 
 pub fn open_store(arena: *mem.Arena, db_path: str) DialStore!io.IoErr {
   dir := parent_dir_of(db_path)
-  if !bytes.equal(dir, ":memory:") && !bytes.equal(dir, ".") {
+  if dir != ":memory:" && dir != "." {
     try fs.make_directory_all(dir)
   }
   make_store_files_private(arena, db_path)
-  pbuf := mem.push_bytes(arena, db_path.len + 1)
-  db := try sq.open(db_path, pbuf)
+  db := try sq.open_str(db_path)
   sq.busy_timeout(db, 5000) catch {}
-  prag := "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;"
-  p_buf := mem.push_bytes(arena, prag.len + 1)
-  sq.execute(db, prag, p_buf) catch {}
-  s_buf := mem.push_bytes(arena, DialSchemaSql.len + 1)
-  try sq.execute(db, DialSchemaSql, s_buf)
+  sq.execute_str(db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;") catch {}
+  try sq.execute_str(db, DialSchemaSql)
 
   initd := false
   sn: u8 = 0
   tk: u8 = 0
   pinned := false
-  q := try sq.prepare(db, "SELECT shares_n, threshold_k, canary_enc FROM seal_meta WHERE id = 1")
+  q := try sq.prepare_str(db, "SELECT shares_n, threshold_k, canary_enc FROM seal_meta WHERE id = 1")
   defer sq.finalize(&q.statement)
   if try sq.next(&q.statement) {
     initd = true
     sn = #cast(u8, sq.integer(&q.statement, 0))
     tk = #cast(u8, sq.integer(&q.statement, 1))
-    pinned = bytes.starts_with(sq.bytes(&q.statement, 2), "dial-v2:")
+    pinned = strings.starts_with(sq.borrowed_str(&q.statement, 2), "dial-v2:")
   }
 
   auto_mode: str = ""
-  qa := try sq.prepare(db, "SELECT mode FROM seal_auto WHERE id = 1")
+  qa := try sq.prepare_str(db, "SELECT mode FROM seal_auto WHERE id = 1")
   defer sq.finalize(&qa.statement)
   if try sq.next(&qa.statement) {
-    auto_mode = sq.text(arena, &qa.statement, 0)
+    auto_mode = sq.text_str(arena, &qa.statement, 0)
   }
 
   stmts := mem.push<sq.Cache>(arena)
   stmts.* = sq.cache(db)
-  return DialStore{
+  return .{
     db: db,
     db_path: strings.clone(arena, db_path),
     sealed: true,
@@ -243,7 +235,7 @@ pub fn open_store(arena: *mem.Arena, db_path: str) DialStore!io.IoErr {
   }
 }
 
-extern fn dial_sqlite_open_v2 "sqlite3_open_v2"(name: cstr.string, database: *rawptr, flags: i32, vfs: cstr.string) i32
+extern fn dial_sqlite_open_v2 "sqlite3_open_v2"(name: cffi.string, database: *rawptr, flags: i32, vfs: cffi.string) i32
 
 // SQLITE_OPEN_READONLY: no write, no create, no journal or schema change.
 const SqliteOpenReadOnly: i32 = 0x1
@@ -264,7 +256,7 @@ fn sqlite_immutable_uri(arena: *mem.Arena, db_path: str) str {
     }
   }
   strings.push(&b, "?immutable=1")
-  return strings.bytes(&b)
+  return strings.text(&b)
 }
 
 // Opens an existing database read-only and sealed, for offline inspection (`dial audit
@@ -273,7 +265,7 @@ fn sqlite_immutable_uri(arena: *mem.Arena, db_path: str) str {
 pub fn open_store_read_only(arena: *mem.Arena, db_path: str) DialStore!io.IoErr {
   if !fs.exists(db_path) { fail .NotFound }
   pbuf := mem.push_bytes(arena, db_path.len + 1)
-  path := cstr.string_into(pbuf, db_path) catch { fail .InvalidInput }
+  path := cffi.string_into(pbuf, db_path) catch { fail .InvalidInput }
   raw: rawptr = nil
   code := dial_sqlite_open_v2(path, &raw, SqliteOpenReadOnly, nil)
   if code != 0 {
@@ -282,14 +274,12 @@ pub fn open_store_read_only(arena: *mem.Arena, db_path: str) DialStore!io.IoErr 
   }
   db: sq.Database = raw
   sq.busy_timeout(db, 5000) catch {}
-  prag := "PRAGMA query_only = ON;"
-  p_buf := mem.push_bytes(arena, prag.len + 1)
-  sq.execute(db, prag, p_buf) catch {}
+  sq.execute_str(db, "PRAGMA query_only = ON;") catch {}
   initd := false
   sn: u8 = 0
   tk: u8 = 0
   pinned := false
-  q := sq.prepare(db, "SELECT shares_n, threshold_k, canary_enc FROM seal_meta WHERE id = 1") catch err {
+  q := sq.prepare_str(db, "SELECT shares_n, threshold_k, canary_enc FROM seal_meta WHERE id = 1") catch err {
     wal_path := strings.format(arena, "{}-wal", db_path)
     if fs.exists(wal_path) {
       sq.close(db)
@@ -300,7 +290,7 @@ pub fn open_store_read_only(arena: *mem.Arena, db_path: str) DialStore!io.IoErr 
     // with no -wal present, opening immutable reads the checkpointed database untouched.
     uri := sqlite_immutable_uri(arena, db_path)
     ubuf := mem.push_bytes(arena, uri.len + 1)
-    ucstr := cstr.string_into(ubuf, uri) catch { fail .InvalidInput }
+    ucstr := cffi.string_into(ubuf, uri) catch { fail .InvalidInput }
     raw2: rawptr = nil
     code2 := dial_sqlite_open_v2(ucstr, &raw2, SqliteOpenReadOnly | SqliteOpenUri, nil)
     if code2 != 0 {
@@ -309,8 +299,8 @@ pub fn open_store_read_only(arena: *mem.Arena, db_path: str) DialStore!io.IoErr 
     }
     db = raw2
     sq.busy_timeout(db, 5000) catch {}
-    sq.execute(db, prag, p_buf) catch {}
-    q2 := sq.prepare(db, "SELECT shares_n, threshold_k, canary_enc FROM seal_meta WHERE id = 1") catch err2 {
+    sq.execute_str(db, "PRAGMA query_only = ON;") catch {}
+    q2 := sq.prepare_str(db, "SELECT shares_n, threshold_k, canary_enc FROM seal_meta WHERE id = 1") catch err2 {
       sq.close(db)
       fail err2
     }
@@ -321,11 +311,11 @@ pub fn open_store_read_only(arena: *mem.Arena, db_path: str) DialStore!io.IoErr 
     initd = true
     sn = #cast(u8, sq.integer(&q.statement, 0))
     tk = #cast(u8, sq.integer(&q.statement, 1))
-    pinned = bytes.starts_with(sq.bytes(&q.statement, 2), "dial-v2:")
+    pinned = strings.starts_with(sq.borrowed_str(&q.statement, 2), "dial-v2:")
   }
   stmts := mem.push<sq.Cache>(arena)
   stmts.* = sq.cache(db)
-  return DialStore{
+  return .{
     db: db,
     db_path: strings.clone(arena, db_path),
     sealed: true,
@@ -367,12 +357,12 @@ pub fn init_vault(arena: *mem.Arena, store: *DialStore, shares_n: u8, threshold_
   if shares.len != want { fail .InvalidInput }
   canary := try seal_canary_v2(arena, &mk)
 
-  prep := try sq.prepare(
+  prep := try sq.prepare_str(
     store.db,
     "INSERT INTO seal_meta (id, canary_enc, shares_n, threshold_k, created_at) VALUES (1, ?, ?, ?, ?)",
   )
   defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, canary)
+  try sq.bind_str(&prep.statement, 1, canary)
   try sq.bind_i64(&prep.statement, 2, shares_n)
   try sq.bind_i64(&prep.statement, 3, threshold_k)
   try sq.bind_i64(&prep.statement, 4, now_unix_secs())
@@ -383,14 +373,11 @@ pub fn init_vault(arena: *mem.Arena, store: *DialStore, shares_n: u8, threshold_
   store.shares_n = shares_n
   store.threshold_k = threshold_k
 
-  root_tok := override_root
-  if root_tok.len == 0 {
-    root_tok = try mint_bearer_token(arena, &mk, "root", "root")
-  }
+  root_tok := if override_root.len > 0 { override_root } else { try mint_bearer_token(arena, &mk, "root", "root") }
   _ = try create_token_raw(arena, store, "root", "root", "admin", root_tok, 0)
   record_audit(arena, store, "system", "vault_init", "sys/init", "ok", strings.format(arena, "shares={} threshold={}", shares_n, threshold_k)) catch {}
   store.audit_pinned = true
-  return InitVaultResult{ shares: shares, root_token: root_tok }
+  return .{ shares: shares, root_token: root_tok }
 }
 
 // Unseals an initialized vault by reconstructing the master key from K Shamir shares
@@ -405,7 +392,7 @@ pub const UnsealRollbackRefusal: str = "the seal canary predates data written by
 
 // Whether any stored secret is a dial-v2 envelope, which only dial 0.3.0 or later writes.
 fn store_has_v2_data(store: *const DialStore) bool!io.IoErr {
-  q := try sq.prepare(
+  q := try sq.prepare_str(
     store.db,
     "SELECT 1 FROM kv_secrets WHERE value_enc LIKE 'dial-v2:%' UNION ALL SELECT 1 FROM transit_keys WHERE versions_enc LIKE 'dial-v2:%' UNION ALL SELECT 1 FROM pki_ca WHERE key_seed_enc LIKE 'dial-v2:%' UNION ALL SELECT 1 FROM personal_items WHERE secret_enc LIKE 'dial-v2:%' OR totp_enc LIKE 'dial-v2:%' OR notes_enc LIKE 'dial-v2:%' LIMIT 1",
   )
@@ -426,9 +413,9 @@ fn legacy_canary_rolled_back(arena: *mem.Arena, store: *const DialStore) bool!io
 }
 
 fn set_canary(store: *const DialStore, canary: str) !io.IoErr {
-  up := try sq.prepare(store.db, "UPDATE seal_meta SET canary_enc = ? WHERE id = 1")
+  up := try sq.prepare_str(store.db, "UPDATE seal_meta SET canary_enc = ? WHERE id = 1")
   defer sq.finalize(&up.statement)
-  try sq.bind_text(&up.statement, 1, canary)
+  try sq.bind_str(&up.statement, 1, canary)
   _ = try sq.step(&up.statement)
 }
 
@@ -439,15 +426,15 @@ fn set_canary(store: *const DialStore, canary: str) !io.IoErr {
 pub fn unseal_vault_with_key(arena: *mem.Arena, store: *DialStore, key: *const [32]u8) bool!io.IoErr {
   if !store.initialized { fail .NotFound }
   store.unseal_refusal = ""
-  q := try sq.prepare(store.db, "SELECT canary_enc FROM seal_meta WHERE id = 1")
+  q := try sq.prepare_str(store.db, "SELECT canary_enc FROM seal_meta WHERE id = 1")
   defer sq.finalize(&q.statement)
   if !(try sq.next(&q.statement)) { fail .NotFound }
-  canary_enc := sq.text(arena, &q.statement, 0)
+  canary_enc := sq.text_str(arena, &q.statement, 0)
   plain := open_canary(arena, key, canary_enc) catch {
     return false
   }
   if !constant_time_equal(plain, CanaryPlaintext) { return false }
-  if bytes.starts_with(canary_enc, "dial-v2:") {
+  if strings.starts_with(canary_enc, "dial-v2:") {
     store_activate_key(store, key)
     record_audit(arena, store, "system", "vault_unseal", "sys/unseal", "ok", "unsealed") catch {}
     return true
@@ -468,8 +455,7 @@ pub fn unseal_vault_with_key(arena: *mem.Arena, store: *DialStore, key: *const [
     fail err
   }
   // This first keyed entry adopts the legacy rows as the chain's prefix.
-  empty_h: []u8
-  eh := audit_append(arena, store, &ak, "system", "vault_unseal", "sys/unseal", "ok", "unsealed", ts) catch empty_h
+  eh := audit_append(arena, store, &ak, "system", "vault_unseal", "sys/unseal", "ok", "unsealed", ts) catch ""
   if eh.len == 0 {
     // The chain refused the entry; upgrade the canary anyway, without a partial entry.
     sq.rollback(store.db) catch {}
@@ -502,8 +488,7 @@ pub fn seal_vault(store: *DialStore) {
   store_clear_secrets(store)
   // Flush WAL into the main database file so offline backups/forensic copies taken while sealed are complete.
   if store.open && store.db != nil {
-    ckpt_buf: [64]u8
-    sq.execute(store.db, "PRAGMA wal_checkpoint(TRUNCATE);", ckpt_buf[..]) catch {}
+    sq.execute_str(store.db, "PRAGMA wal_checkpoint(TRUNCATE);") catch {}
   }
 }
 
@@ -517,13 +502,13 @@ pub fn enable_auto_unseal_key(arena: *mem.Arena, store: *DialStore, mode: str, w
   if !store.initialized || store.sealed { fail .PermissionDenied }
   mk_b64 := base64.encode(arena, store.master_key[..])
   wrapped := try aead_seal_str(arena, wrap_key, "dial:auto-unseal:v1", mk_b64)
-  prep := try sq.prepare(
+  prep := try sq.prepare_str(
     store.db,
     "INSERT INTO seal_auto (id, mode, wrapped_mk, updated_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET mode=excluded.mode, wrapped_mk=excluded.wrapped_mk, updated_at=excluded.updated_at",
   )
   defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, mode)
-  try sq.bind_text(&prep.statement, 2, wrapped)
+  try sq.bind_str(&prep.statement, 1, mode)
+  try sq.bind_str(&prep.statement, 2, wrapped)
   try sq.bind_i64(&prep.statement, 3, now_unix_secs())
   _ = try sq.step(&prep.statement)
   store.auto_unseal_mode = strings.clone(arena, mode)
@@ -533,10 +518,10 @@ pub fn enable_auto_unseal_key(arena: *mem.Arena, store: *DialStore, mode: str, w
 // Unwraps the master key from `seal_auto` using `wrap_key` and unseals the barrier automatically on boot.
 pub fn auto_unseal_with_key(arena: *mem.Arena, store: *DialStore, mode: str, wrap_key: *const [32]u8) bool!io.IoErr {
   if !store.initialized { fail .NotFound }
-  q := try sq.prepare(store.db, "SELECT wrapped_mk FROM seal_auto WHERE id = 1")
+  q := try sq.prepare_str(store.db, "SELECT wrapped_mk FROM seal_auto WHERE id = 1")
   defer sq.finalize(&q.statement)
   if !(try sq.next(&q.statement)) { fail .NotFound }
-  wrapped := sq.text(arena, &q.statement, 0)
+  wrapped := sq.text_str(arena, &q.statement, 0)
   mk_b64 := aead_open_str(arena, wrap_key, "dial:auto-unseal:v1", wrapped) catch {
     record_audit(arena, store, "system", "auto_unseal", "sys/auto-unseal", "denied", "unwrap failed") catch {}
     return false
@@ -568,29 +553,29 @@ pub fn create_token_raw(
   now := now_unix_secs()
   exp := try expiry_from_ttl(now, ttl_secs)
   th := token_hash(arena, raw_token)
-  stmt := try sq.cached(
+  stmt := try sq.cached_str(
     store.stmts,
     "INSERT INTO tokens (id, subject, policies, token_hash, expires_at, revoked, created_at) VALUES (?, ?, ?, ?, ?, 0, ?) ON CONFLICT(id) DO UPDATE SET subject=excluded.subject, policies=excluded.policies, token_hash=excluded.token_hash, expires_at=excluded.expires_at, revoked=0",
   )
   sq.done(stmt)
   defer sq.done(stmt)
-  try sq.bind_text(stmt, 1, id)
-  try sq.bind_text(stmt, 2, subject)
-  try sq.bind_text(stmt, 3, policies)
-  try sq.bind_text(stmt, 4, th)
+  try sq.bind_str(stmt, 1, id)
+  try sq.bind_str(stmt, 2, subject)
+  try sq.bind_str(stmt, 3, policies)
+  try sq.bind_str(stmt, 4, th)
   try sq.bind_i64(stmt, 5, exp)
   try sq.bind_i64(stmt, 6, now)
   _ = try sq.step(stmt)
-  return TokenRecord{ id: id, subject: subject, policies: policies, token_hash: th, expires_at: exp, revoked: false, created_at: now }
+  return .{ id: id, subject: subject, policies: policies, token_hash: th, expires_at: exp, revoked: false, created_at: now }
 }
 
 // Whether an active (unrevoked, unexpired) token already carries `subject`.
 pub fn subject_in_use(store: *DialStore, subject: str) bool!io.IoErr {
   try require_unsealed(store)
-  stmt := try sq.cached(store.stmts, "SELECT 1 FROM tokens WHERE subject = ? AND revoked = 0 AND (expires_at = 0 OR expires_at >= ?) LIMIT 1")
+  stmt := try sq.cached_str(store.stmts, "SELECT 1 FROM tokens WHERE subject = ? AND revoked = 0 AND (expires_at = 0 OR expires_at >= ?) LIMIT 1")
   sq.done(stmt)
   defer sq.done(stmt)
-  try sq.bind_text(stmt, 1, subject)
+  try sq.bind_str(stmt, 1, subject)
   try sq.bind_i64(stmt, 2, now_unix_secs())
   return try sq.next(stmt)
 }
@@ -599,19 +584,19 @@ pub fn lookup_token(arena: *mem.Arena, store: *DialStore, raw_token: str) TokenR
   try require_unsealed(store)
   if raw_token.len == 0 { fail .PermissionDenied }
   th := token_hash(arena, raw_token)
-  stmt := try sq.cached(
+  stmt := try sq.cached_str(
     store.stmts,
     "SELECT id, subject, policies, token_hash, expires_at, revoked, created_at FROM tokens WHERE token_hash = ?",
   )
   sq.done(stmt)
   defer sq.done(stmt)
-  try sq.bind_text(stmt, 1, th)
+  try sq.bind_str(stmt, 1, th)
   if !(try sq.next(stmt)) { fail .PermissionDenied }
   rec := TokenRecord{
-    id: sq.text(arena, stmt, 0),
-    subject: sq.text(arena, stmt, 1),
-    policies: sq.text(arena, stmt, 2),
-    token_hash: sq.text(arena, stmt, 3),
+    id: sq.text_str(arena, stmt, 0),
+    subject: sq.text_str(arena, stmt, 1),
+    policies: sq.text_str(arena, stmt, 2),
+    token_hash: sq.text_str(arena, stmt, 3),
     expires_at: sq.integer(stmt, 4),
     revoked: sq.integer(stmt, 5) != 0,
     created_at: sq.integer(stmt, 6),
@@ -623,16 +608,16 @@ pub fn lookup_token(arena: *mem.Arena, store: *DialStore, raw_token: str) TokenR
 
 pub fn list_tokens(arena: *mem.Arena, store: *const DialStore) []TokenRecord!io.IoErr {
   try require_unsealed(store)
-  q := try sq.prepare(store.db, "SELECT id, subject, policies, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC")
+  q := try sq.prepare_str(store.db, "SELECT id, subject, policies, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC")
   defer sq.finalize(&q.statement)
   rows := array.make_borrowing<TokenRecord>(arena)
   defer array.release(&rows)
   for try sq.next(&q.statement) {
-    array.push(&rows, TokenRecord{
-      id: sq.text(arena, &q.statement, 0),
-      subject: sq.text(arena, &q.statement, 1),
-      policies: sq.text(arena, &q.statement, 2),
-      token_hash: sq.text(arena, &q.statement, 3),
+    array.push(&rows, .{
+      id: sq.text_str(arena, &q.statement, 0),
+      subject: sq.text_str(arena, &q.statement, 1),
+      policies: sq.text_str(arena, &q.statement, 2),
+      token_hash: sq.text_str(arena, &q.statement, 3),
       expires_at: sq.integer(&q.statement, 4),
       revoked: sq.integer(&q.statement, 5) != 0,
       created_at: sq.integer(&q.statement, 6),
@@ -646,10 +631,10 @@ pub fn list_tokens(arena: *mem.Arena, store: *const DialStore) []TokenRecord!io.
 
 pub fn revoke_token_by_id(store: *DialStore, id: str) !io.IoErr {
   try require_unsealed(store)
-  stmt := try sq.cached(store.stmts, "UPDATE tokens SET revoked = 1 WHERE id = ?")
+  stmt := try sq.cached_str(store.stmts, "UPDATE tokens SET revoked = 1 WHERE id = ?")
   sq.done(stmt)
   defer sq.done(stmt)
-  try sq.bind_text(stmt, 1, id)
+  try sq.bind_str(stmt, 1, id)
   _ = try sq.step(stmt)
 }
 
@@ -661,11 +646,11 @@ pub fn revoke_token_by_id(store: *DialStore, id: str) !io.IoErr {
 // An empty prefix covers nothing.
 pub fn policy_prefix_covers(pref: str, path: str) bool {
   if pref.len == 0 { return false }
-  if bytes.equal(pref, "*") { return true }
-  if pref[pref.len - 1] == '*' { return bytes.starts_with(path, pref[..pref.len - 1]) }
-  if pref[pref.len - 1] == '/' { return bytes.starts_with(path, pref) }
-  if bytes.equal(path, pref) { return true }
-  return path.len > pref.len && bytes.starts_with(path, pref) && path[pref.len] == '/'
+  if pref == "*" { return true }
+  if pref[pref.len - 1] == '*' { return strings.starts_with(path, pref[..pref.len - 1]) }
+  if pref[pref.len - 1] == '/' { return strings.starts_with(path, pref) }
+  if path == pref { return true }
+  return path.len > pref.len && strings.starts_with(path, pref) && path[pref.len] == '/'
 }
 
 // Evaluates comma-separated token policies. Each entry is one of:
@@ -677,19 +662,16 @@ pub fn policy_prefix_covers(pref: str, path: str) bool {
 // "app/..."), never "app-admin-kek".
 pub fn policy_allows(policies: str, cap: str, path: str) bool {
   if policies.len == 0 { return false }
-  pos: usize = 0
-  for pos < policies.len {
-    comma := pos
-    for comma < policies.len && policies[comma] != ',' { comma += 1 }
-    tok := trim_ascii(policies[pos..comma])
-    pos = comma + 1
+  sp := strings.splitter(policies, ",")
+  for strings.next(&sp) {
+    tok := strings.trim(sp.item)
     if tok.len == 0 { continue }
-    if bytes.equal(tok, "admin") || bytes.equal(tok, "*") || bytes.equal(tok, cap) { return true }
+    if tok == "admin" || tok == "*" || tok == cap { return true }
     // Prefix rule: "<cap>:<prefix>" (e.g. "read:prod/" or "write:dev/")
-    if bytes.starts_with(tok, cap) && tok.len > cap.len && tok[cap.len] == ':' {
+    if strings.starts_with(tok, cap) && tok.len > cap.len && tok[cap.len] == ':' {
       pref := tok[cap.len + 1..]
-      if bytes.equal(cap, "transit") && !bytes.equal(pref, "*") && !bytes.starts_with(pref, "transit/") {
-        if bytes.starts_with(path, "transit/") && policy_prefix_covers(pref, path[8..]) { return true }
+      if cap == "transit" && pref != "*" && !strings.starts_with(pref, "transit/") {
+        if strings.starts_with(path, "transit/") && policy_prefix_covers(pref, path[8..]) { return true }
         continue
       }
       if policy_prefix_covers(pref, path) { return true }
@@ -704,41 +686,35 @@ fn kv_legacy_aad(arena: *mem.Arena, ns: str, path: str, ver: i64) str {
   return strings.format(arena, "kv:{}:{}:v{}", ns, path, ver)
 }
 
-fn kv_parts(arena: *mem.Arena, ns: str, path: str, ver: i64) [3][]const u8 {
-  parts: [3][]const u8 = [ns, path, strings.format(arena, "{}", ver)]
-  return parts
-}
-
 pub fn kv_put(arena: *mem.Arena, store: *DialStore, ns: str, path: str, value: str, ttl_secs: i64, actor: str) i64!io.IoErr {
   try require_unsealed(store)
   now := now_unix_secs()
   exp := try expiry_from_ttl(now, ttl_secs)
   next_ver: i64 = 1
-  vq := try sq.cached(store.stmts, "SELECT COALESCE(MAX(version), 0) FROM kv_secrets WHERE namespace = ? AND path = ?")
+  vq := try sq.cached_str(store.stmts, "SELECT COALESCE(MAX(version), 0) FROM kv_secrets WHERE namespace = ? AND path = ?")
   sq.done(vq)
-  try sq.bind_text(vq, 1, ns)
-  try sq.bind_text(vq, 2, path)
+  try sq.bind_str(vq, 1, ns)
+  try sq.bind_str(vq, 2, path)
   if try sq.next(vq) {
     next_ver = sq.integer(vq, 0) + 1
   }
   sq.done(vq)
 
-  parts := kv_parts(arena, ns, path, next_ver)
-  enc := try aead_seal_bound(arena, &store.master_key, "kv", parts[..], value)
+  enc := try aead_seal_bound(arena, &store.master_key, "kv", [ns, path, strings.format(arena, "{}", next_ver)], value)
 
-  ins := try sq.cached(
+  ins := try sq.cached_str(
     store.stmts,
     "INSERT INTO kv_secrets (namespace, path, version, value_enc, ttl_secs, expires_at, deleted, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
   )
   sq.done(ins)
   defer sq.done(ins)
-  try sq.bind_text(ins, 1, ns)
-  try sq.bind_text(ins, 2, path)
+  try sq.bind_str(ins, 1, ns)
+  try sq.bind_str(ins, 2, path)
   try sq.bind_i64(ins, 3, next_ver)
-  try sq.bind_text(ins, 4, enc)
+  try sq.bind_str(ins, 4, enc)
   try sq.bind_i64(ins, 5, ttl_secs)
   try sq.bind_i64(ins, 6, exp)
-  try sq.bind_text(ins, 7, actor)
+  try sq.bind_str(ins, 7, actor)
   try sq.bind_i64(ins, 8, now)
   _ = try sq.step(ins)
   return next_ver
@@ -746,43 +722,41 @@ pub fn kv_put(arena: *mem.Arena, store: *DialStore, ns: str, path: str, value: s
 
 pub fn kv_get(arena: *mem.Arena, store: *DialStore, ns: str, path: str, version: i64) KvRecord!io.IoErr {
   try require_unsealed(store)
-  stmt: *sq.Statement = nil
-  if version > 0 {
-    stmt = try sq.cached(store.stmts, "SELECT namespace, path, version, value_enc, ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets WHERE namespace = ? AND path = ? AND version = ?")
+  stmt := if version > 0 {
+    try sq.cached_str(store.stmts, "SELECT namespace, path, version, value_enc, ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets WHERE namespace = ? AND path = ? AND version = ?")
   } else {
-    stmt = try sq.cached(store.stmts, "SELECT namespace, path, version, value_enc, ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets WHERE namespace = ? AND path = ? ORDER BY version DESC LIMIT 1")
+    try sq.cached_str(store.stmts, "SELECT namespace, path, version, value_enc, ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets WHERE namespace = ? AND path = ? ORDER BY version DESC LIMIT 1")
   }
   sq.done(stmt)
   defer sq.done(stmt)
-  try sq.bind_text(stmt, 1, ns)
-  try sq.bind_text(stmt, 2, path)
+  try sq.bind_str(stmt, 1, ns)
+  try sq.bind_str(stmt, 2, path)
   if version > 0 { try sq.bind_i64(stmt, 3, version) }
   if !(try sq.next(stmt)) { fail .NotFound }
   ver := sq.integer(stmt, 2)
-  enc := sq.bytes(stmt, 3)
+  enc := sq.borrowed_str(stmt, 3)
   ttl := sq.integer(stmt, 4)
   exp := sq.integer(stmt, 5)
   del := sq.integer(stmt, 6) != 0
   if del { fail .NotFound }
   if exp > 0 && now_unix_secs() > exp { fail .NotFound }
-  parts := kv_parts(arena, ns, path, ver)
-  plain := try aead_open_bound(arena, &store.master_key, kv_legacy_aad(arena, ns, path, ver), "kv", parts[..], enc)
-  return KvRecord{
-    namespace: sq.text(arena, stmt, 0),
-    path: sq.text(arena, stmt, 1),
+  plain := try aead_open_bound(arena, &store.master_key, kv_legacy_aad(arena, ns, path, ver), "kv", [ns, path, strings.format(arena, "{}", ver)], enc)
+  return .{
+    namespace: sq.text_str(arena, stmt, 0),
+    path: sq.text_str(arena, stmt, 1),
     version: ver,
-    value: plain,
+    value: #cast(str, plain),
     ttl_secs: ttl,
     expires_at: exp,
     deleted: false,
-    created_by: sq.text(arena, stmt, 7),
+    created_by: sq.text_str(arena, stmt, 7),
     created_at: sq.integer(stmt, 8),
   }
 }
 
 pub fn kv_count(store: *DialStore) i64!io.IoErr {
   try require_unsealed(store)
-  stmt := try sq.cached(
+  stmt := try sq.cached_str(
     store.stmts,
     "SELECT COUNT(*) FROM kv_secrets k INNER JOIN (SELECT namespace, path, MAX(version) AS mv FROM kv_secrets GROUP BY namespace, path) m ON k.namespace = m.namespace AND k.path = m.path AND k.version = m.mv WHERE k.deleted = 0 AND (k.expires_at = 0 OR k.expires_at >= ?)",
   )
@@ -795,27 +769,28 @@ pub fn kv_count(store: *DialStore) i64!io.IoErr {
 
 pub fn kv_list(arena: *mem.Arena, store: *const DialStore, ns_filter: str) []KvRecord!io.IoErr {
   try require_unsealed(store)
-  sql: str = "SELECT k.namespace, k.path, k.version, k.ttl_secs, k.expires_at, k.deleted, k.created_by, k.created_at FROM kv_secrets k INNER JOIN (SELECT namespace, path, MAX(version) AS mv FROM kv_secrets GROUP BY namespace, path) m ON k.namespace = m.namespace AND k.path = m.path AND k.version = m.mv WHERE k.deleted = 0 ORDER BY k.namespace, k.path"
-  if ns_filter.len > 0 {
-    sql = "SELECT k.namespace, k.path, k.version, k.ttl_secs, k.expires_at, k.deleted, k.created_by, k.created_at FROM kv_secrets k INNER JOIN (SELECT namespace, path, MAX(version) AS mv FROM kv_secrets WHERE namespace = ? GROUP BY namespace, path) m ON k.namespace = m.namespace AND k.path = m.path AND k.version = m.mv WHERE k.deleted = 0 ORDER BY k.namespace, k.path"
+  sql: str = if ns_filter.len > 0 {
+    "SELECT k.namespace, k.path, k.version, k.ttl_secs, k.expires_at, k.deleted, k.created_by, k.created_at FROM kv_secrets k INNER JOIN (SELECT namespace, path, MAX(version) AS mv FROM kv_secrets WHERE namespace = ? GROUP BY namespace, path) m ON k.namespace = m.namespace AND k.path = m.path AND k.version = m.mv WHERE k.deleted = 0 ORDER BY k.namespace, k.path"
+  } else {
+    "SELECT k.namespace, k.path, k.version, k.ttl_secs, k.expires_at, k.deleted, k.created_by, k.created_at FROM kv_secrets k INNER JOIN (SELECT namespace, path, MAX(version) AS mv FROM kv_secrets GROUP BY namespace, path) m ON k.namespace = m.namespace AND k.path = m.path AND k.version = m.mv WHERE k.deleted = 0 ORDER BY k.namespace, k.path"
   }
-  q := try sq.prepare(store.db, sql)
+  q := try sq.prepare_str(store.db, sql)
   defer sq.finalize(&q.statement)
-  if ns_filter.len > 0 { try sq.bind_text(&q.statement, 1, ns_filter) }
+  if ns_filter.len > 0 { try sq.bind_str(&q.statement, 1, ns_filter) }
   rows := array.make_borrowing<KvRecord>(arena)
   defer array.release(&rows)
   now := now_unix_secs()
   for try sq.next(&q.statement) {
     exp := sq.integer(&q.statement, 4)
     if exp > 0 && now > exp { continue }
-    array.push(&rows, KvRecord{
-      namespace: sq.text(arena, &q.statement, 0),
-      path: sq.text(arena, &q.statement, 1),
+    array.push(&rows, .{
+      namespace: sq.text_str(arena, &q.statement, 0),
+      path: sq.text_str(arena, &q.statement, 1),
       version: sq.integer(&q.statement, 2),
       ttl_secs: sq.integer(&q.statement, 3),
       expires_at: exp,
       deleted: false,
-      created_by: sq.text(arena, &q.statement, 6),
+      created_by: sq.text_str(arena, &q.statement, 6),
       created_at: sq.integer(&q.statement, 7),
     })
   }
@@ -827,24 +802,24 @@ pub fn kv_list(arena: *mem.Arena, store: *const DialStore, ns_filter: str) []KvR
 
 pub fn kv_versions(arena: *mem.Arena, store: *const DialStore, ns: str, path: str) []KvRecord!io.IoErr {
   try require_unsealed(store)
-  q := try sq.prepare(
+  q := try sq.prepare_str(
     store.db,
     "SELECT namespace, path, version, ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets WHERE namespace = ? AND path = ? ORDER BY version DESC",
   )
   defer sq.finalize(&q.statement)
-  try sq.bind_text(&q.statement, 1, ns)
-  try sq.bind_text(&q.statement, 2, path)
+  try sq.bind_str(&q.statement, 1, ns)
+  try sq.bind_str(&q.statement, 2, path)
   rows := array.make_borrowing<KvRecord>(arena)
   defer array.release(&rows)
   for try sq.next(&q.statement) {
-    array.push(&rows, KvRecord{
-      namespace: sq.text(arena, &q.statement, 0),
-      path: sq.text(arena, &q.statement, 1),
+    array.push(&rows, .{
+      namespace: sq.text_str(arena, &q.statement, 0),
+      path: sq.text_str(arena, &q.statement, 1),
       version: sq.integer(&q.statement, 2),
       ttl_secs: sq.integer(&q.statement, 3),
       expires_at: sq.integer(&q.statement, 4),
       deleted: sq.integer(&q.statement, 5) != 0,
-      created_by: sq.text(arena, &q.statement, 6),
+      created_by: sq.text_str(arena, &q.statement, 6),
       created_at: sq.integer(&q.statement, 7),
     })
   }
@@ -856,11 +831,11 @@ pub fn kv_versions(arena: *mem.Arena, store: *const DialStore, ns: str, path: st
 
 pub fn kv_delete(store: *DialStore, ns: str, path: str) !io.IoErr {
   try require_unsealed(store)
-  stmt := try sq.cached(store.stmts, "UPDATE kv_secrets SET deleted = 1 WHERE namespace = ? AND path = ?")
+  stmt := try sq.cached_str(store.stmts, "UPDATE kv_secrets SET deleted = 1 WHERE namespace = ? AND path = ?")
   sq.done(stmt)
   defer sq.done(stmt)
-  try sq.bind_text(stmt, 1, ns)
-  try sq.bind_text(stmt, 2, path)
+  try sq.bind_str(stmt, 1, ns)
+  try sq.bind_str(stmt, 2, path)
   _ = try sq.step(stmt)
 }
 
@@ -868,46 +843,45 @@ pub fn kv_delete(store: *DialStore, ns: str, path: str) !io.IoErr {
 
 pub fn pki_ca_exists(store: *const DialStore, name: str) bool!io.IoErr {
   try require_unsealed(store)
-  q := try sq.prepare(store.db, "SELECT 1 FROM pki_ca WHERE name = ?")
+  q := try sq.prepare_str(store.db, "SELECT 1 FROM pki_ca WHERE name = ?")
   defer sq.finalize(&q.statement)
-  try sq.bind_text(&q.statement, 1, name)
+  try sq.bind_str(&q.statement, 1, name)
   return try sq.next(&q.statement)
 }
 
 pub fn pki_save_ca(arena: *mem.Arena, store: *const DialStore, ca: *const PkiCaBundle) !io.IoErr {
   try require_unsealed(store)
-  parts: [1][]const u8 = [ca.name]
-  seed_enc := try aead_seal_bound(arena, &store.master_key, "pki-ca", parts[..], ca.private_key_seed[..])
-  prep := try sq.prepare(
+  seed_enc := try aead_seal_bound(arena, &store.master_key, "pki-ca", [ca.name], ca.private_key_seed[..])
+  prep := try sq.prepare_str(
     store.db,
     "INSERT INTO pki_ca (name, common_name, cert_pem, cert_der_b64, key_seed_enc, pub_key_b64, fingerprint, serial_seq, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?) ON CONFLICT(name) DO UPDATE SET common_name=excluded.common_name, cert_pem=excluded.cert_pem, cert_der_b64=excluded.cert_der_b64, key_seed_enc=excluded.key_seed_enc, pub_key_b64=excluded.pub_key_b64, fingerprint=excluded.fingerprint",
   )
   defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, ca.name)
-  try sq.bind_text(&prep.statement, 2, ca.common_name)
-  try sq.bind_text(&prep.statement, 3, ca.cert_pem)
-  try sq.bind_text(&prep.statement, 4, base64.encode(arena, ca.cert_der))
-  try sq.bind_text(&prep.statement, 5, seed_enc)
-  try sq.bind_text(&prep.statement, 6, base64.encode(arena, ca.public_key[..]))
-  try sq.bind_text(&prep.statement, 7, ca.fingerprint)
+  try sq.bind_str(&prep.statement, 1, ca.name)
+  try sq.bind_str(&prep.statement, 2, ca.common_name)
+  try sq.bind_str(&prep.statement, 3, ca.cert_pem)
+  try sq.bind_str(&prep.statement, 4, base64.encode_str(arena, ca.cert_der))
+  try sq.bind_str(&prep.statement, 5, seed_enc)
+  try sq.bind_str(&prep.statement, 6, base64.encode_str(arena, ca.public_key[..]))
+  try sq.bind_str(&prep.statement, 7, ca.fingerprint)
   try sq.bind_i64(&prep.statement, 8, now_unix_secs())
   _ = try sq.step(&prep.statement)
 }
 
 pub fn pki_load_ca(arena: *mem.Arena, store: *const DialStore, name: str) PkiCaRecord!io.IoErr {
   try require_unsealed(store)
-  q := try sq.prepare(store.db, "SELECT name, common_name, cert_pem, cert_der_b64, key_seed_enc, pub_key_b64, fingerprint, serial_seq, created_at FROM pki_ca WHERE name = ?")
+  q := try sq.prepare_str(store.db, "SELECT name, common_name, cert_pem, cert_der_b64, key_seed_enc, pub_key_b64, fingerprint, serial_seq, created_at FROM pki_ca WHERE name = ?")
   defer sq.finalize(&q.statement)
-  try sq.bind_text(&q.statement, 1, name)
+  try sq.bind_str(&q.statement, 1, name)
   if !(try sq.next(&q.statement)) { fail .NotFound }
-  return PkiCaRecord{
-    name: sq.text(arena, &q.statement, 0),
-    common_name: sq.text(arena, &q.statement, 1),
-    cert_pem: sq.text(arena, &q.statement, 2),
-    cert_der_b64: sq.text(arena, &q.statement, 3),
-    key_seed_enc: sq.text(arena, &q.statement, 4),
-    pub_key_b64: sq.text(arena, &q.statement, 5),
-    fingerprint: sq.text(arena, &q.statement, 6),
+  return .{
+    name: sq.text_str(arena, &q.statement, 0),
+    common_name: sq.text_str(arena, &q.statement, 1),
+    cert_pem: sq.text_str(arena, &q.statement, 2),
+    cert_der_b64: sq.text_str(arena, &q.statement, 3),
+    key_seed_enc: sq.text_str(arena, &q.statement, 4),
+    pub_key_b64: sq.text_str(arena, &q.statement, 5),
+    fingerprint: sq.text_str(arena, &q.statement, 6),
     serial_seq: sq.integer(&q.statement, 7),
     created_at: sq.integer(&q.statement, 8),
   }
@@ -915,8 +889,7 @@ pub fn pki_load_ca(arena: *mem.Arena, store: *const DialStore, name: str) PkiCaR
 
 pub fn pki_decrypt_ca_seed(arena: *mem.Arena, store: *const DialStore, ca: *const PkiCaRecord) [32]u8!io.IoErr {
   try require_unsealed(store)
-  parts: [1][]const u8 = [ca.name]
-  raw := try aead_open_bound(arena, &store.master_key, strings.format(arena, "pki:ca:{}", ca.name), "pki-ca", parts[..], ca.key_seed_enc)
+  raw := try aead_open_bound(arena, &store.master_key, strings.format(arena, "pki:ca:{}", ca.name), "pki-ca", [ca.name], ca.key_seed_enc)
   if raw.len != 32 { fail .InvalidInput }
   out: [32]u8
   for i in 0..32 { out[i] = raw[i] }
@@ -925,29 +898,29 @@ pub fn pki_decrypt_ca_seed(arena: *mem.Arena, store: *const DialStore, ca: *cons
 
 pub fn pki_next_serial(store: *const DialStore, ca_name: str) i64!io.IoErr {
   try require_unsealed(store)
-  upd := try sq.prepare(store.db, "UPDATE pki_ca SET serial_seq = serial_seq + 1 WHERE name = ?")
-  try sq.bind_text(&upd.statement, 1, ca_name)
+  upd := try sq.prepare_str(store.db, "UPDATE pki_ca SET serial_seq = serial_seq + 1 WHERE name = ?")
+  try sq.bind_str(&upd.statement, 1, ca_name)
   _ = try sq.step(&upd.statement)
   sq.finalize(&upd.statement)
-  q := try sq.prepare(store.db, "SELECT serial_seq FROM pki_ca WHERE name = ?")
+  q := try sq.prepare_str(store.db, "SELECT serial_seq FROM pki_ca WHERE name = ?")
   defer sq.finalize(&q.statement)
-  try sq.bind_text(&q.statement, 1, ca_name)
+  try sq.bind_str(&q.statement, 1, ca_name)
   if !(try sq.next(&q.statement)) { fail .NotFound }
   return sq.integer(&q.statement, 0)
 }
 
 pub fn pki_record_cert(store: *const DialStore, rec: *const PkiCertRecord) !io.IoErr {
   try require_unsealed(store)
-  prep := try sq.prepare(
+  prep := try sq.prepare_str(
     store.db,
     "INSERT INTO pki_certs (serial, ca_name, common_name, sans, fingerprint, not_before, not_after, revoked, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)",
   )
   defer sq.finalize(&prep.statement)
   try sq.bind_i64(&prep.statement, 1, rec.serial)
-  try sq.bind_text(&prep.statement, 2, rec.ca_name)
-  try sq.bind_text(&prep.statement, 3, rec.common_name)
-  try sq.bind_text(&prep.statement, 4, rec.sans)
-  try sq.bind_text(&prep.statement, 5, rec.fingerprint)
+  try sq.bind_str(&prep.statement, 2, rec.ca_name)
+  try sq.bind_str(&prep.statement, 3, rec.common_name)
+  try sq.bind_str(&prep.statement, 4, rec.sans)
+  try sq.bind_str(&prep.statement, 5, rec.fingerprint)
   try sq.bind_i64(&prep.statement, 6, rec.not_before)
   try sq.bind_i64(&prep.statement, 7, rec.not_after)
   try sq.bind_i64(&prep.statement, 8, rec.created_at)
@@ -956,7 +929,7 @@ pub fn pki_record_cert(store: *const DialStore, rec: *const PkiCertRecord) !io.I
 
 pub fn pki_count_certs(store: *DialStore) i64!io.IoErr {
   try require_unsealed(store)
-  stmt := try sq.cached(store.stmts, "SELECT COUNT(*) FROM pki_certs")
+  stmt := try sq.cached_str(store.stmts, "SELECT COUNT(*) FROM pki_certs")
   sq.done(stmt)
   defer sq.done(stmt)
   if try sq.next(stmt) { return sq.integer(stmt, 0) }
@@ -965,17 +938,17 @@ pub fn pki_count_certs(store: *DialStore) i64!io.IoErr {
 
 pub fn pki_list_certs(arena: *mem.Arena, store: *const DialStore) []PkiCertRecord!io.IoErr {
   try require_unsealed(store)
-  q := try sq.prepare(store.db, "SELECT serial, ca_name, common_name, sans, fingerprint, not_before, not_after, revoked, created_at FROM pki_certs ORDER BY serial DESC")
+  q := try sq.prepare_str(store.db, "SELECT serial, ca_name, common_name, sans, fingerprint, not_before, not_after, revoked, created_at FROM pki_certs ORDER BY serial DESC")
   defer sq.finalize(&q.statement)
   rows := array.make_borrowing<PkiCertRecord>(arena)
   defer array.release(&rows)
   for try sq.next(&q.statement) {
-    array.push(&rows, PkiCertRecord{
+    array.push(&rows, .{
       serial: sq.integer(&q.statement, 0),
-      ca_name: sq.text(arena, &q.statement, 1),
-      common_name: sq.text(arena, &q.statement, 2),
-      sans: sq.text(arena, &q.statement, 3),
-      fingerprint: sq.text(arena, &q.statement, 4),
+      ca_name: sq.text_str(arena, &q.statement, 1),
+      common_name: sq.text_str(arena, &q.statement, 2),
+      sans: sq.text_str(arena, &q.statement, 3),
+      fingerprint: sq.text_str(arena, &q.statement, 4),
       not_before: sq.integer(&q.statement, 5),
       not_after: sq.integer(&q.statement, 6),
       revoked: sq.integer(&q.statement, 7) != 0,
@@ -990,7 +963,7 @@ pub fn pki_list_certs(arena: *mem.Arena, store: *const DialStore) []PkiCertRecor
 
 pub fn pki_revoke_cert(store: *const DialStore, serial: i64) !io.IoErr {
   try require_unsealed(store)
-  prep := try sq.prepare(store.db, "UPDATE pki_certs SET revoked = 1 WHERE serial = ?")
+  prep := try sq.prepare_str(store.db, "UPDATE pki_certs SET revoked = 1 WHERE serial = ?")
   defer sq.finalize(&prep.statement)
   try sq.bind_i64(&prep.statement, 1, serial)
   _ = try sq.step(&prep.statement)
@@ -1007,73 +980,62 @@ fn vault_legacy_aad(arena: *mem.Arena, owner: str, id: str) str {
 }
 
 fn vault_seal_field(arena: *mem.Arena, store: *const DialStore, owner: str, id: str, field: str, plain: str) str!io.IoErr {
-  parts: [3][]const u8 = [owner, id, field]
-  return try aead_seal_bound(arena, &store.master_key, "vault-item", parts[..], plain)
+  return try aead_seal_bound(arena, &store.master_key, "vault-item", [owner, id, field], plain)
 }
 
 // Decrypts one stored field; an empty column is an empty field, and a field that fails
 // to authenticate is an error, never "".
 fn vault_open_field(arena: *mem.Arena, store: *const DialStore, owner: str, id: str, field: str, enc: str) str!io.IoErr {
   if enc.len == 0 { return "" }
-  parts: [3][]const u8 = [owner, id, field]
-  return try aead_open_bound(arena, &store.master_key, vault_legacy_aad(arena, owner, id), "vault-item", parts[..], enc)
+  return #cast(str, try aead_open_bound(arena, &store.master_key, vault_legacy_aad(arena, owner, id), "vault-item", [owner, id, field], enc))
 }
 
 // Authenticates one stored field without ChaCha20 decryption or plaintext allocation.
-fn vault_verify_field(arena: *mem.Arena, store: *const DialStore, owner: str, id: str, field: str, enc: []const u8) !io.IoErr {
+fn vault_verify_field(arena: *mem.Arena, store: *const DialStore, owner: str, id: str, field: str, enc: str) !io.IoErr {
   if enc.len == 0 { return }
-  parts: [3][]const u8 = [owner, id, field]
-  try aead_verify_bound(arena, &store.master_key, vault_legacy_aad(arena, owner, id), "vault-item", parts[..], enc)
+  try aead_verify_bound(arena, &store.master_key, vault_legacy_aad(arena, owner, id), "vault-item", [owner, id, field], enc)
 }
 
 // The owner of item `id`, or "" when it does not exist.
 fn vault_item_owner(arena: *mem.Arena, store: *const DialStore, id: str) str!io.IoErr {
-  q := try sq.prepare(store.db, "SELECT owner FROM personal_items WHERE id = ?")
+  q := try sq.prepare_str(store.db, "SELECT owner FROM personal_items WHERE id = ?")
   defer sq.finalize(&q.statement)
-  try sq.bind_text(&q.statement, 1, id)
+  try sq.bind_str(&q.statement, 1, id)
   if !(try sq.next(&q.statement)) { return "" }
-  return sq.text(arena, &q.statement, 0)
+  return sq.text_str(arena, &q.statement, 0)
 }
 
 // Creates or updates an item for `item.owner`. Updating an item another owner holds fails
 // with PermissionDenied unless `see_all`; an admin's update keeps the item's owner.
 pub fn vault_upsert_item(arena: *mem.Arena, store: *const DialStore, item: *const PersonalItemRecord, see_all: bool) str!io.IoErr {
   try require_unsealed(store)
-  id := item.id
-  if id.len == 0 { id = strings.format(arena, "itm_{}", try random_hex(arena, 8)) }
+  id := if item.id.len > 0 { item.id } else { strings.format(arena, "itm_{}", try random_hex(arena, 8)) }
   owner := item.owner
   // An empty subject owns nothing: it is never treated as root.
   if owner.len == 0 { fail .PermissionDenied }
   existing := try vault_item_owner(arena, store, id)
-  if existing.len > 0 && !bytes.equal(existing, owner) {
+  if existing.len > 0 && existing != owner {
     if !see_all { fail .PermissionDenied }
     owner = existing
   }
   sec_enc := try vault_seal_field(arena, store, owner, id, "secret", item.secret)
-  totp_enc := ""
-  if item.totp_secret.len > 0 {
-    totp_enc = try vault_seal_field(arena, store, owner, id, "totp", item.totp_secret)
-  }
-  notes_enc := ""
-  if item.notes.len > 0 {
-    notes_enc = try vault_seal_field(arena, store, owner, id, "notes", item.notes)
-  }
-  fav_i: i64 = 0
-  if item.favorite { fav_i = 1 }
-  prep := try sq.prepare(
+  totp_enc := if item.totp_secret.len > 0 { try vault_seal_field(arena, store, owner, id, "totp", item.totp_secret) } else { "" }
+  notes_enc := if item.notes.len > 0 { try vault_seal_field(arena, store, owner, id, "notes", item.notes) } else { "" }
+  fav_i: i64 = if item.favorite { 1 } else { 0 }
+  prep := try sq.prepare_str(
     store.db,
     "INSERT INTO personal_items (id, owner, title, username, url, folder, secret_enc, totp_enc, notes_enc, favorite, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, username=excluded.username, url=excluded.url, folder=excluded.folder, secret_enc=excluded.secret_enc, totp_enc=excluded.totp_enc, notes_enc=excluded.notes_enc, favorite=excluded.favorite, updated_at=excluded.updated_at WHERE personal_items.owner = excluded.owner",
   )
   defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, id)
-  try sq.bind_text(&prep.statement, 2, owner)
-  try sq.bind_text(&prep.statement, 3, item.title)
-  try sq.bind_text(&prep.statement, 4, item.username)
-  try sq.bind_text(&prep.statement, 5, item.url)
-  try sq.bind_text(&prep.statement, 6, item.folder)
-  try sq.bind_text(&prep.statement, 7, sec_enc)
-  try sq.bind_text(&prep.statement, 8, totp_enc)
-  try sq.bind_text(&prep.statement, 9, notes_enc)
+  try sq.bind_str(&prep.statement, 1, id)
+  try sq.bind_str(&prep.statement, 2, owner)
+  try sq.bind_str(&prep.statement, 3, item.title)
+  try sq.bind_str(&prep.statement, 4, item.username)
+  try sq.bind_str(&prep.statement, 5, item.url)
+  try sq.bind_str(&prep.statement, 6, item.folder)
+  try sq.bind_str(&prep.statement, 7, sec_enc)
+  try sq.bind_str(&prep.statement, 8, totp_enc)
+  try sq.bind_str(&prep.statement, 9, notes_enc)
   try sq.bind_i64(&prep.statement, 10, fav_i)
   try sq.bind_i64(&prep.statement, 11, now_unix_secs())
   _ = try sq.step(&prep.statement)
@@ -1086,44 +1048,44 @@ pub fn vault_upsert_item(arena: *mem.Arena, store: *const DialStore, item: *cons
 // and `notes_enc` (authenticating their Poly1305 tags without materializing plaintext) and
 // never fails on one bad item: unreadable fields are left out and `corrupt` is set.
 fn vault_row(arena: *mem.Arena, store: *const DialStore, st: *const sq.Statement, reveal: bool) PersonalItemRecord!io.IoErr {
-  id := sq.text(arena, st, 0)
-  ow := sq.text(arena, st, 1)
+  id := sq.text_str(arena, st, 0)
+  ow := sq.text_str(arena, st, 1)
   corrupt := false
   sec_plain: str = ""
   notes_plain: str = ""
-  totp_plain := vault_open_field(arena, store, ow, id, "totp", sq.bytes(st, 7)) catch {
+  totp_plain := vault_open_field(arena, store, ow, id, "totp", sq.borrowed_str(st, 7)) catch {
     corrupt = true
     break ""
   }
   if reveal {
-    sec_plain = vault_open_field(arena, store, ow, id, "secret", sq.bytes(st, 6)) catch {
+    sec_plain = vault_open_field(arena, store, ow, id, "secret", sq.borrowed_str(st, 6)) catch {
       corrupt = true
       break ""
     }
-    notes_plain = vault_open_field(arena, store, ow, id, "notes", sq.bytes(st, 8)) catch {
+    notes_plain = vault_open_field(arena, store, ow, id, "notes", sq.borrowed_str(st, 8)) catch {
       corrupt = true
       break ""
     }
     if corrupt { fail .InvalidInput }
   } else {
     if !corrupt {
-      vault_verify_field(arena, store, ow, id, "secret", sq.bytes(st, 6)) catch {
+      vault_verify_field(arena, store, ow, id, "secret", sq.borrowed_str(st, 6)) catch {
         corrupt = true
       }
     }
     if !corrupt {
-      vault_verify_field(arena, store, ow, id, "notes", sq.bytes(st, 8)) catch {
+      vault_verify_field(arena, store, ow, id, "notes", sq.borrowed_str(st, 8)) catch {
         corrupt = true
       }
     }
   }
-  return PersonalItemRecord{
+  return .{
     id: id,
     owner: ow,
-    title: sq.text(arena, st, 2),
-    username: sq.text(arena, st, 3),
-    url: sq.text(arena, st, 4),
-    folder: sq.text(arena, st, 5),
+    title: sq.text_str(arena, st, 2),
+    username: sq.text_str(arena, st, 3),
+    url: sq.text_str(arena, st, 4),
+    folder: sq.text_str(arena, st, 5),
     secret: sec_plain,
     totp_secret: totp_plain,
     notes: notes_plain,
@@ -1137,14 +1099,13 @@ fn vault_row(arena: *mem.Arena, store: *const DialStore, st: *const sq.Statement
 pub fn vault_list_items(arena: *mem.Arena, store: *const DialStore, owner: str, see_all: bool, reveal: bool) []PersonalItemRecord!io.IoErr {
   try require_unsealed(store)
   if owner.len == 0 { fail .PermissionDenied }
-  all_i: i64 = 0
-  if see_all { all_i = 1 }
-  q := try sq.prepare(
+  all_i: i64 = if see_all { 1 } else { 0 }
+  q := try sq.prepare_str(
     store.db,
     "SELECT id, owner, title, username, url, folder, secret_enc, totp_enc, notes_enc, favorite, updated_at FROM personal_items WHERE owner = ? OR ? = 1 ORDER BY favorite DESC, title ASC",
   )
   defer sq.finalize(&q.statement)
-  try sq.bind_text(&q.statement, 1, owner)
+  try sq.bind_str(&q.statement, 1, owner)
   try sq.bind_i64(&q.statement, 2, all_i)
   rows := array.make_borrowing<PersonalItemRecord>(arena)
   defer array.release(&rows)
@@ -1162,15 +1123,14 @@ pub fn vault_list_items(arena: *mem.Arena, store: *const DialStore, owner: str, 
 pub fn vault_get_item(arena: *mem.Arena, store: *const DialStore, id: str, owner: str, see_all: bool) PersonalItemRecord!io.IoErr {
   try require_unsealed(store)
   if owner.len == 0 { fail .PermissionDenied }
-  all_i: i64 = 0
-  if see_all { all_i = 1 }
-  q := try sq.prepare(
+  all_i: i64 = if see_all { 1 } else { 0 }
+  q := try sq.prepare_str(
     store.db,
     "SELECT id, owner, title, username, url, folder, secret_enc, totp_enc, notes_enc, favorite, updated_at FROM personal_items WHERE id = ? AND (owner = ? OR ? = 1)",
   )
   defer sq.finalize(&q.statement)
-  try sq.bind_text(&q.statement, 1, id)
-  try sq.bind_text(&q.statement, 2, owner)
+  try sq.bind_str(&q.statement, 1, id)
+  try sq.bind_str(&q.statement, 2, owner)
   try sq.bind_i64(&q.statement, 3, all_i)
   if !(try sq.next(&q.statement)) { fail .NotFound }
   return try vault_row(arena, store, &q.statement, true)
@@ -1180,12 +1140,11 @@ pub fn vault_get_item(arena: *mem.Arena, store: *const DialStore, id: str, owner
 pub fn vault_delete_item(store: *const DialStore, id: str, owner: str, see_all: bool) !io.IoErr {
   try require_unsealed(store)
   if owner.len == 0 { fail .PermissionDenied }
-  all_i: i64 = 0
-  if see_all { all_i = 1 }
-  prep := try sq.prepare(store.db, "DELETE FROM personal_items WHERE id = ? AND (owner = ? OR ? = 1)")
+  all_i: i64 = if see_all { 1 } else { 0 }
+  prep := try sq.prepare_str(store.db, "DELETE FROM personal_items WHERE id = ? AND (owner = ? OR ? = 1)")
   defer sq.finalize(&prep.statement)
-  try sq.bind_text(&prep.statement, 1, id)
-  try sq.bind_text(&prep.statement, 2, owner)
+  try sq.bind_str(&prep.statement, 1, id)
+  try sq.bind_str(&prep.statement, 2, owner)
   try sq.bind_i64(&prep.statement, 3, all_i)
   _ = try sq.step(&prep.statement)
   if sq.changes(store.db) == 0 { fail .NotFound }

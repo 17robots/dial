@@ -81,8 +81,8 @@ struct ReqArena {
 
 fn req_arena_acquire(res: *http.Response) ReqArena {
   a := evented.arena(res)
-  if a != nil { return ReqArena{ arena: a, owned: false } }
-  return ReqArena{ arena: mem.arena_alloc(0), owned: true }
+  if a != nil { return .{ arena: a, owned: false } }
+  return .{ arena: mem.arena_alloc(0), owned: true }
 }
 
 fn req_arena_release(ra: *ReqArena) {
@@ -92,8 +92,8 @@ fn req_arena_release(ra: *ReqArena) {
   }
 }
 
-fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
-  try http.respond(res, body, http.ResponseOptions{
+fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
+  try http.respond_str(res, body, .{
     status: status,
     content_type: "application/json",
   })
@@ -105,29 +105,28 @@ fn json_err(arena: *mem.Arena, msg: str) str {
 
 fn extract_req_token(req: *const http.Request) str {
   vt := http.header(req.raw, "X-Vault-Token") catch ""
-  if vt.len > 0 { return trim_ascii(vt) }
+  if vt.len > 0 { return strings.trim(vt) }
   auth := http.header(req.raw, "Authorization") catch ""
-  if bytes.starts_with(auth, "Bearer ") { return trim_ascii(auth[7..]) }
-  if bytes.starts_with(auth, "bearer ") { return trim_ascii(auth[7..]) }
+  if strings.starts_with(auth, "Bearer ") { return strings.trim(auth[7..]) }
+  if strings.starts_with(auth, "bearer ") { return strings.trim(auth[7..]) }
   return ""
 }
 
 // HTTP status for a store error. A store that is sealed answers 503 whatever the error.
 fn store_err_status(store: *const DialStore, err: io.IoErr) u16 {
   if store.sealed { return 503 }
-  case err {
-    .NotFound => { return 404 }
-    .PermissionDenied => { return 403 }
-    .AlreadyExists => { return 409 }
-    .InvalidInput => { return 400 }
-    .Unsupported => { return 400 }
-    _ => { return 500 }
+  return case err {
+    .NotFound => 404
+    .PermissionDenied => 403
+    .AlreadyExists => 409
+    .InvalidInput => 400
+    .Unsupported => 400
+    _ => 500
   }
 }
 
 fn store_err_msg(status: u16, what: str) str {
-  if status == 503 { return "vault is sealed" }
-  return what
+  return if status == 503 { "vault is sealed" } else { what }
 }
 
 // An optional integer member: `fallback` when absent or null; InvalidInput when present
@@ -148,13 +147,13 @@ fn json_opt_bool(obj: *const json.Value, key: str) bool!io.IoErr {
 // and vault item ids, and older clients send them raw, so "app:kek" and "app%3akek" name
 // the same key. A malformed escape ("%zz", a truncated "%4"), an empty result, or a control
 // byte (NUL included) is InvalidInput; so is a decoded '/' unless `allow_slash`.
-pub fn decode_path_name(arena: *mem.Arena, raw: []const u8, allow_slash: bool) str!io.IoErr {
+pub fn decode_path_name(arena: *mem.Arena, raw: str, allow_slash: bool) str!io.IoErr {
   name := urls.percent_decode(arena, raw) catch { fail .InvalidInput }
   try validate_path_name(name, allow_slash)
   return name
 }
 
-pub fn validate_path_name(name: []const u8, allow_slash: bool) !io.IoErr {
+pub fn validate_path_name(name: str, allow_slash: bool) !io.IoErr {
   if name.len == 0 || name.len > 512 { fail .InvalidInput }
   for ch in name {
     if ch < 0x20 || ch == 0x7f { fail .InvalidInput }
@@ -199,38 +198,43 @@ fn require_auth(arena: *mem.Arena, req: *const http.Request, st: *DialServerStat
 
 fn h_web_ui(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
   if !st.enable_ui {
-    try http.respond(res, "Dial Web UI disabled (pass --ui)\n", http.ResponseOptions{ status: 404, content_type: "text/plain" })
+    try http.respond_str(res, "Dial Web UI disabled (pass --ui)\n", .{ status: 404, content_type: "text/plain" })
     return
   }
-  hdrs: [4]http.Header = [
-    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-    http.Header{ name: "X-Frame-Options", value: "DENY" },
-    http.Header{ name: "Referrer-Policy", value: "no-referrer" },
-    http.Header{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
-  ]
-  try http.respond(res, DialWebUiHtml, http.ResponseOptions{ status: 200, content_type: "text/html; charset=utf-8", headers: hdrs[..] })
+  try http.respond(res, DialWebUiHtml, .{
+    status: 200,
+    content_type: "text/html; charset=utf-8",
+    headers: [
+      .{ name: "X-Content-Type-Options", value: "nosniff" },
+      .{ name: "X-Frame-Options", value: "DENY" },
+      .{ name: "Referrer-Policy", value: "no-referrer" },
+      .{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
+    ],
+  })
 }
 
 fn h_web_ui_css(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
   if !st.enable_ui {
-    try http.respond(res, "Dial Web UI disabled (pass --ui)\n", http.ResponseOptions{ status: 404, content_type: "text/plain" })
+    try http.respond_str(res, "Dial Web UI disabled (pass --ui)\n", .{ status: 404, content_type: "text/plain" })
     return
   }
-  hdrs: [1]http.Header = [
-    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-  ]
-  try http.respond(res, kit.console_css(), http.ResponseOptions{ status: 200, content_type: "text/css; charset=utf-8", headers: hdrs[..] })
+  try http.respond(res, kit.console_css(), .{
+    status: 200,
+    content_type: "text/css; charset=utf-8",
+    headers: [.{ name: "X-Content-Type-Options", value: "nosniff" }],
+  })
 }
 
 fn h_web_ui_js(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
   if !st.enable_ui {
-    try http.respond(res, "Dial Web UI disabled (pass --ui)\n", http.ResponseOptions{ status: 404, content_type: "text/plain" })
+    try http.respond_str(res, "Dial Web UI disabled (pass --ui)\n", .{ status: 404, content_type: "text/plain" })
     return
   }
-  hdrs: [1]http.Header = [
-    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-  ]
-  try http.respond(res, kit.console_js(), http.ResponseOptions{ status: 200, content_type: "application/javascript; charset=utf-8", headers: hdrs[..] })
+  try http.respond(res, kit.console_js(), .{
+    status: 200,
+    content_type: "application/javascript; charset=utf-8",
+    headers: [.{ name: "X-Content-Type-Options", value: "nosniff" }],
+  })
 }
 
 fn h_health(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
@@ -238,16 +242,13 @@ fn h_health(res: *http.Response, _req: *const http.Request, st: *DialServerState
   defer req_arena_release(&ra)
   arena := ra.arena
   sync.lock(&st.lock)
-  init_s: str = "false"
-  if st.store.initialized { init_s = "true" }
-  seal_s: str = "false"
-  if st.store.sealed { seal_s = "true" }
+  init_s := if st.store.initialized { "true" } else { "false" }
+  seal_s := if st.store.sealed { "true" } else { "false" }
   prog := st.pending_shares.items.len
   thr := st.store.threshold_k
   shn := st.store.shares_n
   auto_mode := st.store.auto_unseal_mode
-  auto_s: str = "false"
-  if auto_mode.len > 0 { auto_s = "true" }
+  auto_s := if auto_mode.len > 0 { "true" } else { "false" }
   sync.unlock(&st.lock)
   suite_links := kit.suite_links_from_env(arena)
   suite_j := kit.suite_links_json(arena, &suite_links)
@@ -277,9 +278,9 @@ fn h_init(res: *http.Response, req: *const http.Request, st: *DialServerState) !
   sn: i64 = 5
   tk: i64 = 0
   has_tk := false
-  body := trim_ascii(req.body)
+  body := bytes.trim(req.body)
   if body.len > 0 {
-    parsed := json.parse(arena, body) catch {
+    parsed := json.parse_borrowed_bytes(arena, body) catch {
       try send_json(res, 400, json_err(arena, "invalid JSON"))
       return
     }
@@ -305,8 +306,7 @@ fn h_init(res: *http.Response, req: *const http.Request, st: *DialServerState) !
     return
   }
   if !has_tk {
-    tk = 3
-    if sn < 3 { tk = sn }
+    tk = if sn < 3 { sn } else { 3 }
   }
   if tk < 1 || tk > sn {
     try send_json(res, 400, json_err(arena, "'threshold' must be between 1 and 'shares'"))
@@ -332,26 +332,25 @@ fn h_init(res: *http.Response, req: *const http.Request, st: *DialServerState) !
     strings.push(&b, json.write_string(arena, res_init.shares[i]))
   }
   strings.push(&b, "]}")
-  try send_json(res, 200, strings.bytes(&b))
+  try send_json(res, 200, strings.text(&b))
 }
 
 fn h_unseal(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   ra := req_arena_acquire(res)
   defer req_arena_release(&ra)
   arena := ra.arena
-  parsed := json.parse(arena, req.body) catch {
+  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
   }
-  share := trim_ascii(json.get<str>(parsed, "share") catch "")
-  if share.len == 0 { share = trim_ascii(json.get<str>(parsed, "key") catch "") }
+  share := strings.trim(json.get<str>(parsed, "share") catch "")
+  if share.len == 0 { share = strings.trim(json.get<str>(parsed, "key") catch "") }
   if share.len == 0 {
     try send_json(res, 400, json_err(arena, "missing 'share'"))
     return
   }
   // Reject a malformed share at once; the shares already submitted stay.
-  empty_ps := ParsedShare{}
-  ps := parse_shamir_share(share) catch empty_ps
+  ps := parse_shamir_share(share) catch .{}
   if ps.x == 0 {
     try send_json(res, 400, json_err(arena, "malformed share: expected dial-share-v1:<1-255>:<64 hex digits> (unseal progress kept)"))
     return
@@ -370,7 +369,7 @@ fn h_unseal(res: *http.Response, req: *const http.Request, st: *DialServerState)
   }
   thr: usize = st.store.threshold_k
   for prev in st.pending_shares.items {
-    pp := parse_shamir_share(prev) catch empty_ps
+    pp := parse_shamir_share(prev) catch .{}
     if pp.x == ps.x {
       prog := st.pending_shares.items.len
       sync.unlock(&st.lock)
@@ -435,8 +434,7 @@ fn h_metrics(res: *http.Response, _req: *const http.Request, st: *DialServerStat
   defer req_arena_release(&ra)
   arena := ra.arena
   sync.lock(&st.lock)
-  sealed_i: i64 = 0
-  if st.store.sealed { sealed_i = 1 }
+  sealed_i: i64 = if st.store.sealed { 1 } else { 0 }
   kv_n := kv_count(st.store) catch 0
   tk_n := transit_count_keys(st.store) catch 0
   cert_n := pki_count_certs(st.store) catch 0
@@ -449,7 +447,7 @@ fn h_metrics(res: *http.Response, _req: *const http.Request, st: *DialServerStat
     tk_n,
     cert_n,
   )
-  try http.respond(res, body, http.ResponseOptions{ status: 200, content_type: "text/plain; version=0.0.4" })
+  try http.respond_str(res, body, .{ status: 200, content_type: "text/plain; version=0.0.4" })
 }
 
 // --- KV Handlers ---
@@ -465,12 +463,8 @@ fn h_kv_list(res: *http.Response, req: *const http.Request, st: *DialServerState
   arena := ra.arena
   // Listing one namespace needs read on "<ns>/"; listing every namespace needs admin.
   ns := query_param(arena, req, "ns", "")
-  list_cap: str = "admin"
-  list_path: str = "kv/"
-  if ns.len > 0 {
-    list_cap = "read"
-    list_path = strings.format(arena, "{}/", ns)
-  }
+  list_cap := if ns.len > 0 { "read" } else { "admin" }
+  list_path := if ns.len > 0 { strings.format(arena, "{}/", ns) } else { "kv/" }
   sync.lock(&st.lock)
   if st.store.sealed {
     sync.unlock(&st.lock)
@@ -507,7 +501,7 @@ fn h_kv_list(res: *http.Response, req: *const http.Request, st: *DialServerState
     )
   }
   strings.push(&b, "]}")
-  try send_json(res, 200, strings.bytes(&b))
+  try send_json(res, 200, strings.text(&b))
 }
 
 fn h_kv_get(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
@@ -533,8 +527,7 @@ fn h_kv_get(res: *http.Response, req: *const http.Request, st: *DialServerState)
   rec := kv_get(arena, st.store, ns, path, ver) catch err {
     status := store_err_status(st.store, err)
     sync.unlock(&st.lock)
-    msg: str = "secret not found"
-    if status != 404 { msg = store_err_msg(status, "secret could not be read") }
+    msg := if status == 404 { "secret not found" } else { store_err_msg(status, "secret could not be read") }
     try send_json(res, status, json_err(arena, msg))
     return
   }
@@ -583,14 +576,14 @@ fn h_kv_versions(res: *http.Response, req: *const http.Request, st: *DialServerS
     strings.push_format(&b, "{{\"version\":{},\"created_by\":{},\"created_at\":{}}}", v.version, json.write_string(arena, v.created_by), v.created_at)
   }
   strings.push(&b, "]}")
-  try send_json(res, 200, strings.bytes(&b))
+  try send_json(res, 200, strings.text(&b))
 }
 
 fn h_kv_put(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   ra := req_arena_acquire(res)
   defer req_arena_release(&ra)
   arena := ra.arena
-  parsed := json.parse(arena, req.body) catch {
+  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
   }
@@ -633,7 +626,7 @@ fn h_kv_delete(res: *http.Response, req: *const http.Request, st: *DialServerSta
   ra := req_arena_acquire(res)
   defer req_arena_release(&ra)
   arena := ra.arena
-  parsed := json.parse(arena, req.body) catch {
+  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
   }
@@ -681,12 +674,11 @@ fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *DialServerS
   for i in 0..toks.len {
     if i > 0 { strings.push(&b, ",") }
     t := &toks[i]
-    rs: str = "false"
-    if t.revoked { rs = "true" }
+    rs := if t.revoked { "true" } else { "false" }
     strings.push_format(&b, "{{\"id\":{},\"subject\":{},\"policies\":{},\"expires_at\":{},\"revoked\":{}}}", json.write_string(arena, t.id), json.write_string(arena, t.subject), json.write_string(arena, t.policies), t.expires_at, rs)
   }
   strings.push(&b, "]}")
-  try send_json(res, 200, strings.bytes(&b))
+  try send_json(res, 200, strings.text(&b))
 }
 
 fn h_token_create(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
@@ -697,11 +689,11 @@ fn h_token_create(res: *http.Response, req: *const http.Request, st: *DialServer
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  parsed := json.parse(arena, req.body) catch {
+  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
   }
-  subj := trim_ascii(json.get<str>(parsed, "subject") catch "")
+  subj := strings.trim(json.get<str>(parsed, "subject") catch "")
   pols := json.get<str>(parsed, "policies") catch "read"
   shared := json_opt_bool(parsed, "shared_subject") catch {
     try send_json(res, 400, json_err(arena, "'shared_subject' must be true or false"))
@@ -759,7 +751,7 @@ fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *DialServer
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  parsed := json.parse(arena, req.body) catch {
+  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
   }
@@ -783,8 +775,7 @@ fn h_token_lookup_self(res: *http.Response, req: *const http.Request, st: *DialS
   arena := ra.arena
   raw := extract_req_token(req)
   sync.lock(&st.lock)
-  empty_t := TokenRecord{}
-  tok := lookup_token(arena, st.store, raw) catch empty_t
+  tok := lookup_token(arena, st.store, raw) catch .{}
   sync.unlock(&st.lock)
   if tok.id.len == 0 {
     try send_json(res, 401, json_err(arena, "unauthorized"))
@@ -801,8 +792,7 @@ pub fn audit_verify_json(arena: *mem.Arena, vr: *const AuditVerifyResult) str {
   if !vr.ok {
     return strings.format(arena, "{{\"ok\":false,\"mode\":{},\"checked\":{},\"broken_id\":{},\"error\":{}}}", json.write_string(arena, vr.mode), vr.checked, vr.broken_id, json.write_string(arena, vr.error))
   }
-  hv: str = "false"
-  if vr.head_verified { hv = "true" }
+  hv := if vr.head_verified { "true" } else { "false" }
   return strings.format(
     arena,
     "{{\"ok\":true,\"mode\":{},\"checked\":{},\"legacy_entries\":{},\"head_verified\":{},\"head_hash\":{},\"note\":{}}}",
@@ -822,7 +812,7 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
   p := req.path
 
   // Audit endpoints
-  if bytes.equal(p, "/v1/audit") && bytes.equal(req.method, "GET") {
+  if p == "/v1/audit" && req.method == "GET" {
     sync.lock(&st.lock)
     _ = require_auth_locked(arena, req, st.store, "audit", "audit") catch {
       sync.unlock(&st.lock)
@@ -844,10 +834,10 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       strings.push_format(&b, "{{\"id\":{},\"subject\":{},\"action\":{},\"path\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"entry_hash\":{}}}", a.id, json.write_string(arena, a.subject), json.write_string(arena, a.action), json.write_string(arena, a.path), json.write_string(arena, a.outcome), json.write_string(arena, a.detail), a.created_at, json.write_string(arena, a.entry_hash))
     }
     strings.push(&b, "]}")
-    try send_json(res, 200, strings.bytes(&b))
+    try send_json(res, 200, strings.text(&b))
     return
   }
-  if bytes.equal(p, "/v1/audit/verify") && bytes.equal(req.method, "GET") {
+  if p == "/v1/audit/verify" && req.method == "GET" {
     sync.lock(&st.lock)
     _ = require_auth_locked(arena, req, st.store, "audit", "audit") catch {
       sync.unlock(&st.lock)
@@ -865,7 +855,7 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
   }
 
   // Personal Password & 2FA TOTP Vault endpoints
-  if bytes.equal(p, "/v1/vault/items") && bytes.equal(req.method, "GET") {
+  if p == "/v1/vault/items" && req.method == "GET" {
     sync.lock(&st.lock)
     if st.store.sealed {
       sync.unlock(&st.lock)
@@ -898,13 +888,11 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       tcode: str = ""
       trem: i64 = 0
       if it.totp_secret.len > 0 {
-        empty_tc := TotpCode{}
-        tc := totp_now(arena, it.totp_secret) catch empty_tc
+        tc := totp_now(arena, it.totp_secret) catch .{}
         tcode = tc.code
         trem = tc.remaining_secs
       }
-      corrupt_s: str = ""
-      if it.corrupt { corrupt_s = ",\"corrupt\":true" }
+      corrupt_s := if it.corrupt { ",\"corrupt\":true" } else { "" }
       strings.push_format(
         &b,
         "{{\"id\":{},\"owner\":{},\"title\":{},\"username\":{},\"url\":{},\"folder\":{},\"totp_code\":{},\"totp_remaining\":{},\"updated_at\":{}{}}}",
@@ -921,11 +909,11 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       )
     }
     strings.push(&b, "]}")
-    try send_json(res, 200, strings.bytes(&b))
+    try send_json(res, 200, strings.text(&b))
     return
   }
 
-  if bytes.equal(p, "/v1/vault/items") && bytes.equal(req.method, "POST") {
+  if p == "/v1/vault/items" && req.method == "POST" {
     tok := require_auth(arena, req, st, "write", "vault") catch {
       try send_json(res, 401, json_err(arena, "unauthorized"))
       return
@@ -934,7 +922,7 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       try send_json(res, 403, json_err(arena, NoSubjectVault))
       return
     }
-    parsed := json.parse(arena, req.body) catch {
+    parsed := json.parse_borrowed_bytes(arena, req.body) catch {
       try send_json(res, 400, json_err(arena, "invalid JSON"))
       return
     }
@@ -959,8 +947,7 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
     id := vault_upsert_item(arena, st.store, &rec, see_all) catch err {
       status := store_err_status(st.store, err)
       sync.unlock(&st.lock)
-      msg: str = "write failed"
-      if status == 403 { msg = "item belongs to another owner" }
+      msg := if status == 403 { "item belongs to another owner" } else { "write failed" }
       try send_json(res, status, json_err(arena, store_err_msg(status, msg)))
       return
     }
@@ -970,20 +957,18 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
     return
   }
 
-  if bytes.starts_with(p, "/v1/vault/items/") {
+  if strings.starts_with(p, "/v1/vault/items/") {
     rest := p[16..]
-    reveal := bytes.ends_with(rest, "/reveal") && bytes.equal(req.method, "GET")
-    del := bytes.equal(req.method, "DELETE")
+    reveal := strings.ends_with(rest, "/reveal") && req.method == "GET"
+    del := req.method == "DELETE"
     if reveal || del {
-      raw_id := rest
-      if reveal { raw_id = rest[..rest.len - 7] }
+      raw_id := if reveal { strings.strip_suffix(rest, "/reveal") } else { rest }
       // Item ids may hold any character an item was created with, '/' included.
       id := decode_path_name(arena, raw_id, true) catch {
         try send_json(res, 400, json_err(arena, "malformed item id (bad percent-escape or control character)"))
         return
       }
-      cap: str = "read"
-      if del { cap = "write" }
+      cap := if del { "write" } else { "read" }
       sync.lock(&st.lock)
       tok := require_auth_locked(arena, req, st.store, cap, "vault") catch {
         sync.unlock(&st.lock)
@@ -1026,8 +1011,8 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       sync.unlock(&st.lock)
       tcode: str = ""
       if it.totp_secret.len > 0 {
-        empty_tc := TotpCode{}
-        tcode = (totp_now(arena, it.totp_secret) catch empty_tc).code
+        tc := totp_now(arena, it.totp_secret) catch .{}
+        tcode = tc.code
       }
       try send_json(res, 200, strings.format(arena, "{{\"id\":{},\"title\":{},\"username\":{},\"url\":{},\"folder\":{},\"secret\":{},\"totp_secret\":{},\"totp_code\":{},\"notes\":{}}}", json.write_string(arena, it.id), json.write_string(arena, it.title), json.write_string(arena, it.username), json.write_string(arena, it.url), json.write_string(arena, it.folder), json.write_string(arena, it.secret), json.write_string(arena, it.totp_secret), json.write_string(arena, tcode), json.write_string(arena, it.notes)))
       return
@@ -1040,7 +1025,7 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
 // Paths a sealed vault still answers: health, init, unseal, seal and the static console
 // page (which only shows the unseal form until the vault opens).
 fn sealed_exempt(path: str) bool {
-  return bytes.equal(path, "/v1/sys/health") || bytes.equal(path, "/v1/sys/init") || bytes.equal(path, "/v1/sys/unseal") || bytes.equal(path, "/v1/sys/seal") || bytes.equal(path, "/ui") || bytes.equal(path, "/ui/") || bytes.equal(path, "/ui/style.css") || bytes.equal(path, "/ui/console.js")
+  return path == "/v1/sys/health" || path == "/v1/sys/init" || path == "/v1/sys/unseal" || path == "/v1/sys/seal" || path == "/ui" || path == "/ui/" || path == "/ui/style.css" || path == "/ui/console.js"
 }
 
 // The one seal gate: while sealed, every route except sealed_exempt answers 503 before
@@ -1088,17 +1073,17 @@ pub fn serve_dial(store: *DialStore, cfg: *const DialServerConfig) !io.IoErr {
   ecfg.upload_count = 4
   ecfg.inbox_bytes = 64 * mem.KiB
 
-  addr := socket.ipv4(127, 0, 0, 1, cfg.port)
-  if bytes.equal(cfg.bind_addr, "0.0.0.0") {
-    addr = socket.ipv4(0, 0, 0, 0, cfg.port)
+  addr := if cfg.bind_addr == "0.0.0.0" {
+    socket.ipv4(0, 0, 0, 0, cfg.port)
+  } else {
+    socket.ipv4(127, 0, 0, 1, cfg.port)
   }
   workers: [4]evented.Worker
   srv_arena := mem.arena_alloc(evented.storage_size(ecfg, workers.len) + 4 * mem.MiB)
   defer mem.arena_release(srv_arena)
   console.println("dial server listening on http://{}:{} (sealed={}, ui={})", cfg.bind_addr, cfg.port, store.sealed, cfg.enable_ui)
   if cfg.enable_ui {
-    ui_host := cfg.bind_addr
-    if bytes.equal(ui_host, "0.0.0.0") { ui_host = "127.0.0.1" }
+    ui_host := if cfg.bind_addr == "0.0.0.0" { "127.0.0.1" } else { cfg.bind_addr }
     console.println("  Web Console: http://{}:{}/ui", ui_host, cfg.port)
   }
   if router.failed { fail router.failure }

@@ -28,12 +28,12 @@ pub struct AutoUnsealBootResult {
 }
 
 fn derive_wrap_key_from_bytes(raw: []const u8) [32]u8 {
-  trimmed := trim_ascii(raw)
+  trimmed := bytes.trim(raw)
   out: [32]u8
   if trimmed.len == 64 {
     arena := mem.arena_alloc(0)
     defer mem.arena_release(arena)
-    dec := hex_decode(arena, trimmed) catch []
+    dec := hex_decode(arena, #cast(str, trimmed)) catch []
     if dec.len == 32 {
       for i in 0..32 { out[i] = dec[i] }
       return out
@@ -47,11 +47,11 @@ pub fn load_or_create_keyfile_key(arena: *mem.Arena, path: str) [32]u8!io.IoErr 
   if path.len == 0 { fail .InvalidInput }
   if fs.exists(path) {
     raw := try fs.read_all(arena, path, 65536)
-    if trim_ascii(raw).len == 0 { fail .InvalidInput }
+    if bytes.trim(raw).len == 0 { fail .InvalidInput }
     return derive_wrap_key_from_bytes(raw)
   }
   dir := parent_dir_of(path)
-  if !bytes.equal(dir, ".") && !bytes.equal(dir, ":memory:") {
+  if dir != "." && dir != ":memory:" {
     try fs.make_directory_all(dir)
   }
   fresh := try generate_key32()
@@ -63,18 +63,15 @@ pub fn load_or_create_keyfile_key(arena: *mem.Arena, path: str) [32]u8!io.IoErr 
 
 pub fn load_tpm2_unseal_key(arena: *mem.Arena, handle: str) [32]u8!io.IoErr {
   if !fs.exists("/dev/tpmrm0") && !fs.exists("/dev/tpm0") { fail .NotFound }
-  h := handle
-  if h.len == 0 { h = "0x81000001" }
-  argv: [3]str = ["tpm2_unseal", "-c", h]
-  env_buf: [1][]const u8
+  h := if handle.len == 0 { "0x81000001" } else { handle }
+  env_buf: [1]str
   en: usize = 0
-  empty_e: []u8
-  path_v := process.environment(arena, "PATH") catch empty_e
+  path_v := process.environment(arena, "PATH") catch ""
   if path_v.len > 0 {
     env_buf[0] = strings.format(arena, "PATH={}", path_v)
     en = 1
   }
-  cap := process.capture(arena, "tpm2_unseal", argv[..], process.Options{ environment: env_buf[..en] }, process.CaptureOptions{}) catch { fail .NotFound }
+  cap := process.capture(arena, "tpm2_unseal", ["tpm2_unseal", "-c", h], .{ environment: env_buf[..en] }, .{}) catch { fail .NotFound }
   if !cap.exit.finished || cap.exit.code != 0 || cap.output.len == 0 { fail .PermissionDenied }
   out: [32]u8
   _ = sha256.sum(out[..], cap.output)
@@ -89,20 +86,18 @@ pub fn bootstrap_auto_unseal(
   tpm_handle: str,
   root_override: str,
 ) AutoUnsealBootResult {
-  mode: str = "keyfile"
-  wrap_key: [32]u8
-  if use_tpm {
-    mode = "tpm2"
-    wrap_key = load_tpm2_unseal_key(arena, tpm_handle) catch {
-      return AutoUnsealBootResult{
+  mode := if use_tpm { "tpm2" } else { "keyfile" }
+  wrap_key := if use_tpm {
+    load_tpm2_unseal_key(arena, tpm_handle) catch {
+      return .{
         ok: false,
         mode: mode,
         error: "TPM 2.0 auto-unseal failed (ensure /dev/tpmrm0 exists and `tpm2_unseal -c <handle>` succeeds, or use --auto-unseal-keyfile)",
       }
     }
   } else {
-    wrap_key = load_or_create_keyfile_key(arena, keyfile_path) catch {
-      return AutoUnsealBootResult{
+    load_or_create_keyfile_key(arena, keyfile_path) catch {
+      return .{
         ok: false,
         mode: mode,
         error: strings.format(arena, "failed to load or create auto-unseal keyfile '{}'", keyfile_path),
@@ -112,12 +107,12 @@ pub fn bootstrap_auto_unseal(
 
   if !store.initialized {
     ir := init_vault(arena, store, 5, 3, root_override) catch {
-      return AutoUnsealBootResult{ ok: false, mode: mode, error: "auto-unseal initial vault bootstrap failed" }
+      return .{ ok: false, mode: mode, error: "auto-unseal initial vault bootstrap failed" }
     }
     enable_auto_unseal_key(arena, store, mode, &wrap_key) catch {
-      return AutoUnsealBootResult{ ok: false, mode: mode, error: "failed to wrap master key for auto-unseal" }
+      return .{ ok: false, mode: mode, error: "failed to wrap master key for auto-unseal" }
     }
-    return AutoUnsealBootResult{
+    return .{
       ok: true,
       mode: mode,
       freshly_initialized: true,
@@ -128,23 +123,22 @@ pub fn bootstrap_auto_unseal(
 
   if store.sealed {
     ok := auto_unseal_with_key(arena, store, mode, &wrap_key) catch {
-      return AutoUnsealBootResult{
+      return .{
         ok: false,
         mode: mode,
         error: "vault is initialized without an auto-unseal envelope or wrap key mismatch",
       }
     }
     if !ok {
-      msg: str = "auto-unseal wrap key did not decrypt vault master key"
-      if store.unseal_refusal.len > 0 { msg = store.unseal_refusal }
-      return AutoUnsealBootResult{
+      msg := if store.unseal_refusal.len > 0 { store.unseal_refusal } else { "auto-unseal wrap key did not decrypt vault master key" }
+      return .{
         ok: false,
         mode: mode,
         error: msg,
       }
     }
   }
-  return AutoUnsealBootResult{ ok: true, mode: mode, freshly_initialized: false }
+  return .{ ok: true, mode: mode, freshly_initialized: false }
 }
 
 /// Where `dial server --dev` keeps its single unseal share: beside the vault database, so a
@@ -160,7 +154,7 @@ pub fn dev_unseal_path(arena: *mem.Arena, state_path: str) str {
 // Writes `text` to a new owner-only (0600) file at `path`. A file already there is removed
 // and created afresh, so its old permissions do not carry over; a symbolic link there is
 // refused rather than followed, so the secrets cannot be redirected to another file.
-pub fn write_private_file(path: str, text: []const u8) !io.IoErr {
+pub fn write_private_file(path: str, text: str) !io.IoErr {
   f := fs.create_private(path) catch err {
     case err {
       .AlreadyExists => {
@@ -170,14 +164,14 @@ pub fn write_private_file(path: str, text: []const u8) !io.IoErr {
         // create_private is exclusive: a link planted after the remove fails here.
         g := try fs.create_private(path)
         defer fs.close(&g)
-        try fs.write(&g, text)
+        try io.write_str(fs.writer(&g), text)
         return
       }
       _ => { fail err }
     }
   }
   defer fs.close(&f)
-  try fs.write(&f, text)
+  try io.write_str(fs.writer(&f), text)
 }
 
 /// Where `dial server` writes the root token and recovery shares of a vault it initializes

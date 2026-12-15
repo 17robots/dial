@@ -23,7 +23,7 @@ pub fn native_http_do(
   timeout_secs: i64,
 ) NativeHttpResp!io.IoErr {
   resp := try kit.http_do(arena, method, url, headers, body, tls_verify, timeout_secs)
-  return NativeHttpResp{
+  return .{
     status: resp.status,
     raw: resp.raw,
     body: resp.body,
@@ -39,19 +39,19 @@ pub fn dial_api_request(
   path: str,
   body: str,
 ) NativeHttpResp!io.IoErr {
-  base := trim_ascii(server_url)
+  base := strings.trim(server_url)
   for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
   url := strings.format(arena, "{}{}", base, path)
   hdrs: [3]http.Header
   hn: usize = 0
   if token.len > 0 {
-    hdrs[hn] = http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) }
+    hdrs[hn] = .{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) }
     hn += 1
-    hdrs[hn] = http.Header{ name: "X-Vault-Token", value: token }
+    hdrs[hn] = .{ name: "X-Vault-Token", value: token }
     hn += 1
   }
   if body.len > 0 {
-    hdrs[hn] = http.Header{ name: "Content-Type", value: "application/json" }
+    hdrs[hn] = .{ name: "Content-Type", value: "application/json" }
     hn += 1
   }
   return try native_http_do(arena, method, url, hdrs[..hn], body, true, 30)

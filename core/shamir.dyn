@@ -2,7 +2,6 @@
 // Splits a 32-byte root master key into N shares requiring any K threshold shares to reconstruct.
 // Fewer than K shares reveal zero information-theoretic bits about the master key.
 
-use "core/bytes"
 use "core/io"
 use "heap/mem"
 use "heap/strings"
@@ -35,14 +34,12 @@ fn gf_pow(base: u8, exp: u8) u8 {
 }
 
 fn gf_inv(a: u8) u8 {
-  if a == 0 { return 0 }
   // In GF(256), a^(2^8 - 2) = a^254 = a^(-1)
-  return gf_pow(a, 254)
+  return if a == 0 { 0 } else { gf_pow(a, 254) }
 }
 
 fn gf_div(a: u8, b: u8) u8 {
-  if b == 0 { return 0 }
-  return gf_mul(a, gf_inv(b))
+  return if b == 0 { 0 } else { gf_mul(a, gf_inv(b)) }
 }
 
 fn poly_eval(coeffs: []const u8, x: u8) u8 {
@@ -103,15 +100,14 @@ pub struct ParsedShare {
 // Parses one `dial-share-v1:<x>:<hex>` share, so a caller can reject a malformed or
 // duplicate share as soon as it is submitted.
 pub fn parse_shamir_share(s: str) ParsedShare!io.IoErr {
-  t := trim_ascii(s)
+  t := strings.trim(s)
   prefix := "dial-share-v1:"
-  if !bytes.starts_with(t, prefix) { fail .InvalidInput }
-  rest := t[prefix.len..]
-  col := find_byte(rest, ':')
-  if col == 0 || col >= rest.len { fail .InvalidInput }
-  x_i := parse_canonical_version(rest[..col]) catch { fail .InvalidInput }
+  if !strings.starts_with(t, prefix) { fail .InvalidInput }
+  p := strings.cut(strings.strip_prefix(t, prefix), ":")
+  if !p.found || p.before.len == 0 { fail .InvalidInput }
+  x_i := parse_canonical_version(p.before) catch { fail .InvalidInput }
   if x_i > 255 { fail .InvalidInput }
-  hex_y := rest[col + 1..]
+  hex_y := p.after
   if hex_y.len != 64 { fail .InvalidInput }
   out: ParsedShare
   out.x = #cast(u8, x_i)

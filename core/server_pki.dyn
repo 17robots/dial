@@ -25,8 +25,8 @@ fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerStat
   cn: str = "Dial Internal Root CA"
   days: i64 = 3650
   force := false
-  if trim_ascii(req.body).len > 0 {
-    parsed := json.parse(arena, req.body) catch {
+  if bytes.trim(req.body).len > 0 {
+    parsed := json.parse_borrowed_bytes(arena, req.body) catch {
       try send_json(res, 400, json_err(arena, "invalid JSON"))
       return
     }
@@ -65,8 +65,7 @@ fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerStat
     try send_json(res, status, json_err(arena, store_err_msg(status, "failed to save CA")))
     return
   }
-  act: str = "pki_init"
-  if exists { act = "pki_init_replace" }
+  act := if exists { "pki_init_replace" } else { "pki_init" }
   record_audit(arena, st.store, tok.subject, act, "default", "ok", ca.fingerprint) catch {}
   sync.unlock(&st.lock)
   try send_json(res, 200, strings.format(arena, "{{\"name\":\"default\",\"common_name\":{},\"fingerprint\":{},\"cert_pem\":{}}}", json.write_string(arena, ca.common_name), json.write_string(arena, ca.fingerprint), json.write_string(arena, ca.cert_pem)))
@@ -94,7 +93,7 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  parsed := json.parse(arena, req.body) catch {
+  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
   }
@@ -151,7 +150,7 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
     serial: issued.serial,
     ca_name: "default",
     common_name: issued.common_name,
-    sans: strings.bytes(&sb),
+    sans: strings.text(&sb),
     fingerprint: issued.fingerprint,
     not_before: issued.not_before,
     not_after: issued.not_after,
@@ -193,16 +192,14 @@ pub struct AccessCertIdentity {
 // any other subject or principal is PermissionDenied (as is a token with no subject).
 // Admin may issue for anyone.
 pub fn access_cert_identity(tok_subject: str, is_admin: bool, body_subject: str, body_principal: str) AccessCertIdentity!io.IoErr {
-  subj := body_subject
-  if subj.len == 0 { subj = tok_subject }
-  princ := body_principal
-  if princ.len == 0 { princ = subj }
+  subj := if body_subject.len > 0 { body_subject } else { tok_subject }
+  princ := if body_principal.len > 0 { body_principal } else { subj }
   if !is_admin {
     if tok_subject.len == 0 { fail .PermissionDenied }
-    if !bytes.equal(subj, tok_subject) || !bytes.equal(princ, tok_subject) { fail .PermissionDenied }
+    if subj != tok_subject || princ != tok_subject { fail .PermissionDenied }
   }
   if subj.len == 0 { fail .InvalidInput }
-  return AccessCertIdentity{ subject: subj, principal: princ }
+  return .{ subject: subj, principal: princ }
 }
 
 fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
@@ -213,7 +210,7 @@ fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialSer
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  parsed := json.parse(arena, req.body) catch {
+  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
   }
@@ -288,12 +285,11 @@ fn h_pki_certs(res: *http.Response, req: *const http.Request, st: *DialServerSta
   for i in 0..certs.len {
     if i > 0 { strings.push(&b, ",") }
     c := &certs[i]
-    rs: str = "false"
-    if c.revoked { rs = "true" }
+    rs := if c.revoked { "true" } else { "false" }
     strings.push_format(&b, "{{\"serial\":{},\"common_name\":{},\"sans\":{},\"fingerprint\":{},\"not_after\":{},\"revoked\":{}}}", c.serial, json.write_string(arena, c.common_name), json.write_string(arena, c.sans), json.write_string(arena, c.fingerprint), c.not_after, rs)
   }
   strings.push(&b, "]}")
-  try send_json(res, 200, strings.bytes(&b))
+  try send_json(res, 200, strings.text(&b))
 }
 
 fn h_pki_revoke(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
@@ -304,7 +300,7 @@ fn h_pki_revoke(res: *http.Response, req: *const http.Request, st: *DialServerSt
     try send_json(res, 401, json_err(arena, "unauthorized"))
     return
   }
-  parsed := json.parse(arena, req.body) catch {
+  parsed := json.parse_borrowed_bytes(arena, req.body) catch {
     try send_json(res, 400, json_err(arena, "invalid JSON"))
     return
   }

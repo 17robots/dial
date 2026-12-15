@@ -1,16 +1,16 @@
 // Pure-Dyn static documentation site generator for Dial.
 // Usage: dial-site ROOT OUTPUT
 
-use "core/bytes"
+use "heap/strings"
 use kitsite "../deps/kit/site"
 
-const Tagline: []const u8 = "Pure-Dyn Secrets Manager, Vault-Compatible Transit KMS, Internal Ed25519 PKI CA, SOPS-style DCF encryption, and Personal Password & 2FA TOTP Vault."
+const Tagline: str = "Pure-Dyn Secrets Manager, Vault-Compatible Transit KMS, Internal Ed25519 PKI CA, SOPS-style DCF encryption, and Personal Password & 2FA TOTP Vault."
 
-const Logo: []const u8 = "<svg class=\"logo\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"6\"/><circle cx=\"16\" cy=\"16\" r=\"8.5\"/><path d=\"M16 7.5v3M16 21.5v3M7.5 16h3M21.5 16h3M16 16l4.2-4.2\"/></svg>"
+const Logo: str = "<svg class=\"logo\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"6\"/><circle cx=\"16\" cy=\"16\" r=\"8.5\"/><path d=\"M16 7.5v3M16 21.5v3M7.5 16h3M21.5 16h3M16 16l4.2-4.2\"/></svg>"
 
-const HeroSopsSample: []const u8 = "// Encrypted in-place by `dial encrypt secrets.dcf -i` — safe to commit to Git!\n// Keys stay readable for clean diffs; values are ChaCha20-Poly1305 authenticated.\n\ndb {\n  host = \"10.20.0.21\"\n  user = \"trackr\"\n  password = \"ENC[dial-v1:9f3a1c8e...:7b2e04a1...:4c12f8a0...]\"\n}\n\nstripe {\n  webhook_secret = \"ENC[dial-v1:4c12f8a0...:e91a5d33...:9f3a1c8e...]\"\n}\n"
+const HeroSopsSample: str = "// Encrypted in-place by `dial encrypt secrets.dcf -i` — safe to commit to Git!\n// Keys stay readable for clean diffs; values are ChaCha20-Poly1305 authenticated.\n\ndb {\n  host = \"10.20.0.21\"\n  user = \"trackr\"\n  password = \"ENC[dial-v1:9f3a1c8e...:7b2e04a1...:4c12f8a0...]\"\n}\n\nstripe {\n  webhook_secret = \"ENC[dial-v1:4c12f8a0...:e91a5d33...:9f3a1c8e...]\"\n}\n"
 
-const HeroDeskSample: []const u8 = "// 100% Vault-compatible Transit KMS + Internal Ed25519 PKI CA\n// Point Desk's KMS and Door's Zero-Trust Gateway straight at Dial:\n\nDESK_KMS_KEY = \"vault+http://10.20.0.10:8200/v1/transit/keys/desk-root\"\n\n// Door automatically trusts Dial's Ed25519 Root CA for short-lived access certs:\n// $ door server --dial-addr http://10.20.0.10:8200 --config door.dcf\n"
+const HeroDeskSample: str = "// 100% Vault-compatible Transit KMS + Internal Ed25519 PKI CA\n// Point Desk's KMS and Door's Zero-Trust Gateway straight at Dial:\n\nDESK_KMS_KEY = \"vault+http://10.20.0.10:8200/v1/transit/keys/desk-root\"\n\n// Door automatically trusts Dial's Ed25519 Root CA for short-lived access certs:\n// $ door server --dial-addr http://10.20.0.10:8200 --config door.dcf\n"
 
 fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
   kitsite.head(o, "", "Dial — Secrets, KMS, PKI & Personal 2FA Vault", Tagline)
@@ -29,10 +29,10 @@ fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
 
   kitsite.raw(o, "<div class=\"hero-code\">\n<div class=\"hero-window\">\n<div class=\"hero-chrome\"><span class=\"dots\" aria-hidden=\"true\"><i></i><i></i><i></i></span><div class=\"hero-tabs\" role=\"tablist\" aria-label=\"Dial examples\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"hero-tab active\" data-tab=\"sops\">secrets.dcf</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"kms\">kms + pki</button></div><span class=\"chrome-tag\">ChaCha20-Poly1305</span></div>\n")
   kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"sops\"><div class=\"code\" data-lang=\"dcf\"><pre><code>")
-  kitsite.highlight_dcf(o, bytes.trim_right(HeroSopsSample))
+  kitsite.highlight_dcf(o, strings.trim_right(HeroSopsSample))
   kitsite.raw(o, "</code></pre></div></div>\n")
   kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"kms\" hidden><div class=\"code\" data-lang=\"dcf\"><pre><code>")
-  kitsite.highlight_dcf(o, bytes.trim_right(HeroDeskSample))
+  kitsite.highlight_dcf(o, strings.trim_right(HeroDeskSample))
   kitsite.raw(o, "</code></pre></div></div>\n")
   kitsite.raw(o, "<div class=\"hero-term\"><span class=\"t-prompt\">$</span> <span class=\"t-cmd\">dial run --ns prod -- ./app</span><span class=\"t-out\">injected 6 secrets · audit #42 verified</span></div>\n</div>\n</div>\n</div>\n")
 
@@ -79,20 +79,20 @@ fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
 
 fn main() i32 {
   top_tabs: [4]kitsite.NavLink = [
-    kitsite.NavLink{ href: "docs/getting-started.html#install", label: "Install", section: "" },
-    kitsite.NavLink{ href: "docs/getting-started.html", label: "Guide", section: "guide" },
-    kitsite.NavLink{ href: "docs/personal-vault.html", label: "2FA Vault", section: "" },
-    kitsite.NavLink{ href: "docs/cli.html", label: "Reference", section: "reference" },
+    .{ href: "docs/getting-started.html#install", label: "Install", section: "" },
+    .{ href: "docs/getting-started.html", label: "Guide", section: "guide" },
+    .{ href: "docs/personal-vault.html", label: "2FA Vault", section: "" },
+    .{ href: "docs/cli.html", label: "Reference", section: "reference" },
   ]
   side_links: [5]kitsite.NavLink = [
-    kitsite.NavLink{ href: "https://17robots.github.io/", label: "17robots Hub", section: "" },
-    kitsite.NavLink{ href: "https://17robots.github.io/dcf/", label: "DCF Config", section: "" },
-    kitsite.NavLink{ href: "https://17robots.github.io/dam/", label: "Dam IaC", section: "" },
-    kitsite.NavLink{ href: "https://17robots.github.io/desk/", label: "Desk Orchestrator", section: "" },
-    kitsite.NavLink{ href: "https://17robots.github.io/door/", label: "Door Gateway", section: "" },
+    .{ href: "https://17robots.github.io/", label: "17robots Hub", section: "" },
+    .{ href: "https://17robots.github.io/dcf/", label: "DCF Config", section: "" },
+    .{ href: "https://17robots.github.io/dam/", label: "Dam IaC", section: "" },
+    .{ href: "https://17robots.github.io/desk/", label: "Desk Orchestrator", section: "" },
+    .{ href: "https://17robots.github.io/door/", label: "Door Gateway", section: "" },
   ]
   path_overrides: [1]kitsite.PathRule = [
-    kitsite.PathRule{ source: "SECURITY.md", output: "security.html" },
+    .{ source: "SECURITY.md", output: "security.html" },
   ]
   cfg := kitsite.Config{
     tool: "dial",
