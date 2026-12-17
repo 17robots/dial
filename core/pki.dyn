@@ -9,7 +9,6 @@ use "core/crypto/x509"
 use "core/io"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/crypto/random"
 use "std/time"
@@ -39,7 +38,7 @@ pub struct PkiIssuedCert {
 
 // --- Minimal ASN.1 DER encoder ---
 
-fn der_push_len(_arena: *mem.Arena, b: *strings.Builder, len: usize) {
+fn der_push_len(b: *strings.Builder, len: usize) in region {
   if len < 128 {
     strings.push_byte(b, #cast(u8, len))
   } else if len < 256 {
@@ -51,15 +50,15 @@ fn der_push_len(_arena: *mem.Arena, b: *strings.Builder, len: usize) {
   }
 }
 
-fn der_tlv(arena: *mem.Arena, tag: u8, content: []const u8) []const u8 {
-  b := strings.Builder{ arena: arena }
+fn der_tlv(tag: u8, content: []const u8) []const u8 in region {
+  b: strings.Builder
   strings.push_byte(&b, tag)
-  der_push_len(arena, &b, content.len)
+  der_push_len(&b, content.len)
   strings.push_bytes(&b, content)
   return strings.bytes(&b)
 }
 
-fn der_int_i64(arena: *mem.Arena, v: i64) []const u8 {
+fn der_int_i64(v: i64) []const u8 in region {
   val: u64 = #cast(u64, v)
   tmp: [9]u8
   n: usize = 0
@@ -83,47 +82,47 @@ fn der_int_i64(arena: *mem.Arena, v: i64) []const u8 {
       n += 1
     }
   }
-  return der_tlv(arena, 0x02, tmp[..n])
+  return der_tlv(0x02, tmp[..n])
 }
 
-fn der_bitstring(arena: *mem.Arena, raw: []const u8) []const u8 {
-  buf := mem.push_bytes(arena, raw.len + 1)
+fn der_bitstring(raw: []const u8) []const u8 in region {
+  buf := #alloc([]u8, raw.len + 1)
   buf[0] = 0 // 0 unused bits
   for i in 0..raw.len { buf[i + 1] = raw[i] }
-  return der_tlv(arena, 0x03, buf)
+  return der_tlv(0x03, buf)
 }
 
-fn der_concat(arena: *mem.Arena, parts: []const []const u8) []const u8 {
-  b := strings.Builder{ arena: arena }
+fn der_concat(parts: []const []const u8) []const u8 in region {
+  b: strings.Builder
   for p in parts { strings.push_bytes(&b, p) }
   return strings.bytes(&b)
 }
 
-fn der_seq(arena: *mem.Arena, parts: []const []const u8) []const u8 {
-  return der_tlv(arena, 0x30, der_concat(arena, parts))
+fn der_seq(parts: []const []const u8) []const u8 in region {
+  return der_tlv(0x30, der_concat(parts))
 }
 
-fn der_set(arena: *mem.Arena, parts: []const []const u8) []const u8 {
-  return der_tlv(arena, 0x31, der_concat(arena, parts))
+fn der_set(parts: []const []const u8) []const u8 in region {
+  return der_tlv(0x31, der_concat(parts))
 }
 
-fn der_ed25519_alg_id(arena: *mem.Arena) []const u8 {
+fn der_ed25519_alg_id() []const u8 in region {
   // OID 1.3.101.112 (id-Ed25519): 06 03 2B 65 70
   oid: [5]u8 = [0x06, 0x03, 0x2B, 0x65, 0x70]
-  return der_seq(arena, [oid[..]])
+  return der_seq([oid[..]])
 }
 
-fn der_cn_name(arena: *mem.Arena, cn: str) []const u8 {
+fn der_cn_name(cn: str) []const u8 in region {
   // OID 2.5.4.3 (commonName): 06 03 55 04 03
   oid: [5]u8 = [0x06, 0x03, 0x55, 0x04, 0x03]
-  val := der_tlv(arena, 0x0C, cn) // UTF8String
-  atv := der_seq(arena, [oid[..], val])
-  rdn := der_set(arena, [atv])
-  return der_seq(arena, [rdn])
+  val := der_tlv(0x0C, cn) // UTF8String
+  atv := der_seq([oid[..], val])
+  rdn := der_set([atv])
+  return der_seq([rdn])
 }
 
-fn der_pad2(arena: *mem.Arena, v: i64) str {
-  return if v < 10 { strings.format(arena, "0{}", v) } else { strings.format(arena, "{}", v) }
+fn der_pad2(v: i64) str in region {
+  return if v < 10 { strings.format("0{}", v) } else { strings.format("{}", v) }
 }
 
 // Longest root CA validity: 100 years.
@@ -131,90 +130,88 @@ pub const PkiMaxCaDays: i64 = 36500
 
 // RFC 5280 4.1.2.5: UTCTime (YYMMDDHHMMSSZ) for years 1950 through 2049, GeneralizedTime
 // (YYYYMMDDHHMMSSZ) for every other year.
-fn der_time(arena: *mem.Arena, unix_secs: i64) []const u8 {
+fn der_time(unix_secs: i64) []const u8 in region {
   dt := time.date_time(.{ seconds: unix_secs, nanoseconds: 0 }, 0)
   if dt.year < 1950 || dt.year >= 2050 {
     g := strings.format(
-      arena,
       "{}{}{}{}{}{}{}Z",
-      der_pad2(arena, dt.year / 100),
-      der_pad2(arena, dt.year % 100),
-      der_pad2(arena, dt.month),
-      der_pad2(arena, dt.day),
-      der_pad2(arena, dt.hour),
-      der_pad2(arena, dt.minute),
-      der_pad2(arena, dt.second),
+      der_pad2(dt.year / 100),
+      der_pad2(dt.year % 100),
+      der_pad2(dt.month),
+      der_pad2(dt.day),
+      der_pad2(dt.hour),
+      der_pad2(dt.minute),
+      der_pad2(dt.second),
     )
-    return der_tlv(arena, 0x18, g)
+    return der_tlv(0x18, g)
   }
   yy := dt.year % 100
   s := strings.format(
-    arena,
     "{}{}{}{}{}{}Z",
-    der_pad2(arena, yy),
-    der_pad2(arena, dt.month),
-    der_pad2(arena, dt.day),
-    der_pad2(arena, dt.hour),
-    der_pad2(arena, dt.minute),
-    der_pad2(arena, dt.second),
+    der_pad2(yy),
+    der_pad2(dt.month),
+    der_pad2(dt.day),
+    der_pad2(dt.hour),
+    der_pad2(dt.minute),
+    der_pad2(dt.second),
   )
-  return der_tlv(arena, 0x17, s)
+  return der_tlv(0x17, s)
 }
 
-fn der_spki_ed25519(arena: *mem.Arena, pub_key: *const [32]u8) []const u8 {
-  alg := der_ed25519_alg_id(arena)
-  bs := der_bitstring(arena, pub_key.*[..])
-  return der_seq(arena, [alg, bs])
+fn der_spki_ed25519(pub_key: *const [32]u8) []const u8 in region {
+  alg := der_ed25519_alg_id()
+  bs := der_bitstring(pub_key.*[..])
+  return der_seq([alg, bs])
 }
 
-fn der_pkcs8_ed25519(arena: *mem.Arena, seed: *const [32]u8) []const u8 {
-  ver := der_int_i64(arena, 0)
-  alg := der_ed25519_alg_id(arena)
-  inner_oct := der_tlv(arena, 0x04, seed.*[..])
-  outer_oct := der_tlv(arena, 0x04, inner_oct)
-  return der_seq(arena, [ver, alg, outer_oct])
+fn der_pkcs8_ed25519(seed: *const [32]u8) []const u8 in region {
+  ver := der_int_i64(0)
+  alg := der_ed25519_alg_id()
+  inner_oct := der_tlv(0x04, seed.*[..])
+  outer_oct := der_tlv(0x04, inner_oct)
+  return der_seq([ver, alg, outer_oct])
 }
 
-fn der_ext_basic_constraints(arena: *mem.Arena, is_ca: bool) []const u8 {
+fn der_ext_basic_constraints(is_ca: bool) []const u8 in region {
   // OID 2.5.29.19: 06 03 55 1D 13
   oid: [5]u8 = [0x06, 0x03, 0x55, 0x1D, 0x13]
   crit: [3]u8 = [0x01, 0x01, 0xFF] // BOOLEAN TRUE
-  bc_val := if is_ca { der_tlv(arena, 0x30, [0x01, 0x01, 0xFF]) } else { der_tlv(arena, 0x30, "") }
-  oct := der_tlv(arena, 0x04, bc_val)
-  return der_seq(arena, [oid[..], crit[..], oct])
+  bc_val := if is_ca { der_tlv(0x30, [0x01, 0x01, 0xFF]) } else { der_tlv(0x30, "") }
+  oct := der_tlv(0x04, bc_val)
+  return der_seq([oid[..], crit[..], oct])
 }
 
-fn der_ext_key_usage(arena: *mem.Arena, is_ca: bool) []const u8 {
+fn der_ext_key_usage(is_ca: bool) []const u8 in region {
   // OID 2.5.29.15: 06 03 55 1D 0F
   oid: [5]u8 = [0x06, 0x03, 0x55, 0x1D, 0x0F]
   crit: [3]u8 = [0x01, 0x01, 0xFF]
   // BitString: keyCertSign (bit 5 -> 0x04) + cRLSign (bit 6 -> 0x02) for CA; digitalSignature (bit 0 -> 0x80) for leaf
   bs := if is_ca {
-    der_tlv(arena, 0x03, [0x01, 0x06]) // 1 unused bit, bits 5&6 set
+    der_tlv(0x03, [0x01, 0x06]) // 1 unused bit, bits 5&6 set
   } else {
-    der_tlv(arena, 0x03, [0x07, 0x80]) // 7 unused bits, bit 0 set
+    der_tlv(0x03, [0x07, 0x80]) // 7 unused bits, bit 0 set
   }
-  oct := der_tlv(arena, 0x04, bs)
-  return der_seq(arena, [oid[..], crit[..], oct])
+  oct := der_tlv(0x04, bs)
+  return der_seq([oid[..], crit[..], oct])
 }
 
-fn der_ext_san_dns(arena: *mem.Arena, sans: []const str) []const u8 {
+fn der_ext_san_dns(sans: []const str) []const u8 in region {
   // OID 2.5.29.17: 06 03 55 1D 11
   oid: [5]u8 = [0x06, 0x03, 0x55, 0x1D, 0x11]
-  b := strings.Builder{ arena: arena }
+  b: strings.Builder
   for s in sans {
     if s.len == 0 { continue }
     // GeneralName dNSName [2] IMPLICIT IA5String -> tag 0x82
-    strings.push_bytes(&b, der_tlv(arena, 0x82, s))
+    strings.push_bytes(&b, der_tlv(0x82, s))
   }
-  san_seq := der_tlv(arena, 0x30, strings.bytes(&b))
-  oct := der_tlv(arena, 0x04, san_seq)
-  return der_seq(arena, [oid[..], oct])
+  san_seq := der_tlv(0x30, strings.bytes(&b))
+  oct := der_tlv(0x04, san_seq)
+  return der_seq([oid[..], oct])
 }
 
-pub fn pem_encode(arena: *mem.Arena, label: str, der: []const u8) str {
-  b64 := base64.encode_str(arena, der)
-  b := strings.make_builder(arena, b64.len + b64.len / 64 + label.len * 2 + 40)
+pub fn pem_encode(label: str, der: []const u8) str in region {
+  b64 := base64.encode_str(der)
+  b := strings.make_builder(b64.len + b64.len / 64 + label.len * 2 + 40)
   strings.push_format(&b, "-----BEGIN {}-----\n", label)
   pos: usize = 0
   for pos < b64.len {
@@ -229,7 +226,6 @@ pub fn pem_encode(arena: *mem.Arena, label: str, der: []const u8) str {
 }
 
 fn sign_x509_ed25519(
-  arena: *mem.Arena,
   serial: i64,
   issuer_cn: str,
   subject_cn: str,
@@ -239,43 +235,43 @@ fn sign_x509_ed25519(
   not_after: i64,
   is_ca: bool,
   sans: []const str,
-) []const u8!io.IoErr {
+) []const u8!io.IoErr in region {
   // version [0] EXPLICIT INTEGER 2 (v3)
-  v_int := der_int_i64(arena, 2)
-  ver := der_tlv(arena, 0xA0, v_int)
-  ser := der_int_i64(arena, serial)
-  alg := der_ed25519_alg_id(arena)
-  iss := der_cn_name(arena, issuer_cn)
-  nb := der_time(arena, not_before)
-  na := der_time(arena, not_after)
-  validity := der_seq(arena, [nb, na])
-  subj := der_cn_name(arena, subject_cn)
-  spki := der_spki_ed25519(arena, subject_pub)
+  v_int := der_int_i64(2)
+  ver := der_tlv(0xA0, v_int)
+  ser := der_int_i64(serial)
+  alg := der_ed25519_alg_id()
+  iss := der_cn_name(issuer_cn)
+  nb := der_time(not_before)
+  na := der_time(not_after)
+  validity := der_seq([nb, na])
+  subj := der_cn_name(subject_cn)
+  spki := der_spki_ed25519(subject_pub)
 
   exts: [3][]const u8
   en: usize = 0
-  exts[en] = der_ext_basic_constraints(arena, is_ca)
+  exts[en] = der_ext_basic_constraints(is_ca)
   en += 1
-  exts[en] = der_ext_key_usage(arena, is_ca)
+  exts[en] = der_ext_key_usage(is_ca)
   en += 1
   if !is_ca && sans.len > 0 {
-    exts[en] = der_ext_san_dns(arena, sans)
+    exts[en] = der_ext_san_dns(sans)
     en += 1
   }
-  exts_seq := der_seq(arena, exts[..en])
-  exts_wrap := der_tlv(arena, 0xA3, exts_seq)
+  exts_seq := der_seq(exts[..en])
+  exts_wrap := der_tlv(0xA3, exts_seq)
 
-  tbs := der_seq(arena, [ver, ser, alg, iss, validity, subj, spki, exts_wrap])
+  tbs := der_seq([ver, ser, alg, iss, validity, subj, spki, exts_wrap])
 
   sig: [64]u8
   ed25519.sign(sig[..], tbs, signer_seed.*[..]) catch { fail .InvalidInput }
-  sig_bs := der_bitstring(arena, sig[..])
-  return der_seq(arena, [tbs, alg, sig_bs])
+  sig_bs := der_bitstring(sig[..])
+  return der_seq([tbs, alg, sig_bs])
 }
 
 // Generates a new self-signed Ed25519 Root Certificate Authority valid for `ttl_days`
 // (0 means 3650 days / 10 years; negative or past PkiMaxCaDays fails with InvalidInput).
-pub fn pki_generate_ca(arena: *mem.Arena, name: str, common_name: str, ttl_days: i64) PkiCaBundle!io.IoErr {
+pub fn pki_generate_ca(name: str, common_name: str, ttl_days: i64) PkiCaBundle!io.IoErr in region {
   seed: [32]u8
   random.fill(seed[..]) catch { fail .InvalidInput }
   pub_k: [32]u8
@@ -284,23 +280,22 @@ pub fn pki_generate_ca(arena: *mem.Arena, name: str, common_name: str, ttl_days:
   if ttl_days < 0 || ttl_days > PkiMaxCaDays { fail .InvalidInput }
   now := now_unix_secs()
   days := if ttl_days == 0 { 3650 } else { ttl_days }
-  der := try sign_x509_ed25519(arena, 1, common_name, common_name, &pub_k, &seed, now - 60, now + days * 86400, true, [])
+  der := try sign_x509_ed25519(1, common_name, common_name, &pub_k, &seed, now - 60, now + days * 86400, true, [])
   fp_bytes: [32]u8
   _ = sha256.sum(fp_bytes[..], der)
   return .{
     name: name,
     common_name: common_name,
     cert_der: der,
-    cert_pem: pem_encode(arena, "CERTIFICATE", der),
+    cert_pem: pem_encode("CERTIFICATE", der),
     private_key_seed: seed,
     public_key: pub_k,
-    fingerprint: hex_encode(arena, fp_bytes[..]),
+    fingerprint: hex_encode(fp_bytes[..]),
   }
 }
 
 // Issues a short-lived leaf Ed25519 X.509 v3 certificate signed by the Root CA.
 pub fn pki_issue_cert(
-  arena: *mem.Arena,
   ca_cn: str,
   ca_cert_pem: str,
   ca_seed: *const [32]u8,
@@ -308,7 +303,7 @@ pub fn pki_issue_cert(
   common_name: str,
   sans: []const str,
   ttl_secs: i64,
-) PkiIssuedCert!io.IoErr {
+) PkiIssuedCert!io.IoErr in region {
   leaf_seed: [32]u8
   random.fill(leaf_seed[..]) catch { fail .InvalidInput }
   leaf_pub: [32]u8
@@ -319,27 +314,27 @@ pub fn pki_issue_cert(
   ttl := if ttl_secs == 0 { 86400 } else { ttl_secs }
   eff_sans: []str
   if sans.len > 0 {
-    eff_sans = mem.push_array<str>(arena, sans.len)
+    eff_sans = #alloc([]str, sans.len)
     for i in 0..sans.len { eff_sans[i] = sans[i] }
   } else if common_name.len > 0 {
-    eff_sans = mem.push_array<str>(arena, 1)
+    eff_sans = #alloc([]str, 1)
     eff_sans[0] = common_name
   }
 
-  der := try sign_x509_ed25519(arena, serial, ca_cn, common_name, &leaf_pub, ca_seed, now - 30, now + ttl, false, eff_sans)
+  der := try sign_x509_ed25519(serial, ca_cn, common_name, &leaf_pub, ca_seed, now - 30, now + ttl, false, eff_sans)
   fp_bytes: [32]u8
   _ = sha256.sum(fp_bytes[..], der)
-  pkcs8 := der_pkcs8_ed25519(arena, &leaf_seed)
+  pkcs8 := der_pkcs8_ed25519(&leaf_seed)
 
   return .{
     serial: serial,
     common_name: common_name,
     sans: eff_sans,
     cert_der: der,
-    cert_pem: pem_encode(arena, "CERTIFICATE", der),
-    key_pem: pem_encode(arena, "PRIVATE KEY", pkcs8),
+    cert_pem: pem_encode("CERTIFICATE", der),
+    key_pem: pem_encode("PRIVATE KEY", pkcs8),
     ca_pem: ca_cert_pem,
-    fingerprint: hex_encode(arena, fp_bytes[..]),
+    fingerprint: hex_encode(fp_bytes[..]),
     not_before: now - 30,
     not_after: now + ttl,
   }
@@ -353,28 +348,26 @@ pub fn pki_verify_leaf_der(leaf_der: []const u8, ca_der: []const u8, hostname: s
 
 // Issues a signed short-lived access certificate (`dial-access-cert-v1`) for `door` zero-trust sessions.
 pub fn pki_issue_access_cert(
-  arena: *mem.Arena,
   ca_seed: *const [32]u8,
   subject: str,
   principal: str,
   targets: []const str,
   ttl_secs: i64,
-) str!io.IoErr {
+) str!io.IoErr in region {
   if ttl_secs < 0 || ttl_secs > MaxTtlSecs { fail .InvalidInput }
   now := now_unix_secs()
   ttl := if ttl_secs == 0 { 3600 } else { ttl_secs }
-  tb := strings.Builder{ arena: arena }
+  tb: strings.Builder
   strings.push(&tb, "[")
   for i in 0..targets.len {
     if i > 0 { strings.push(&tb, ",") }
-    strings.push(&tb, json.write_string(arena, targets[i]))
+    strings.push(&tb, json.write_string(targets[i]))
   }
   strings.push(&tb, "]")
   payload := strings.format(
-    arena,
     "{{\"type\":\"dial-access-cert-v1\",\"subject\":{},\"principal\":{},\"targets\":{},\"iat\":{},\"exp\":{}}}",
-    json.write_string(arena, subject),
-    json.write_string(arena, principal),
+    json.write_string(subject),
+    json.write_string(principal),
     strings.text(&tb),
     now,
     now + ttl,
@@ -382,10 +375,9 @@ pub fn pki_issue_access_cert(
   sig: [64]u8
   ed25519.sign(sig[..], payload, ca_seed.*[..]) catch { fail .InvalidInput }
   return strings.format(
-    arena,
     "{{\"payload_b64\":{},\"signature\":{},\"algorithm\":\"ed25519\",\"expires_at\":{}}}",
-    json.write_string(arena, b64_encode(arena, payload)),
-    json.write_string(arena, b64_encode(arena, sig[..])),
+    json.write_string(b64_encode(payload)),
+    json.write_string(b64_encode(sig[..])),
     now + ttl,
   )
 }

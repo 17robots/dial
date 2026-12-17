@@ -12,7 +12,6 @@ use poly "core/crypto/poly1305"
 use binary "core/encoding/binary"
 use "core/io"
 use "heap/encoding/base64"
-use "heap/mem"
 use "heap/strings"
 use "std/crypto/random"
 
@@ -24,12 +23,12 @@ pub fn find_byte(s: str, needle: u8) usize {
   return strings.find_byte(s, needle) catch s.len
 }
 
-pub fn b64_encode(arena: *mem.Arena, data: []const u8) str {
-  return base64.encode_str(arena, data)
+pub fn b64_encode(data: []const u8) str in region {
+  return base64.encode_str(data)
 }
 
-pub fn b64_decode(arena: *mem.Arena, s: str) []u8!io.IoErr {
-  return base64.decode_str(arena, s) catch { fail .InvalidInput }
+pub fn b64_decode(s: str) []u8!io.IoErr in region {
+  return base64.decode_str(s) catch { fail .InvalidInput }
 }
 
 fn constant_time_equal_str(a: str, b: str) bool {
@@ -38,11 +37,11 @@ fn constant_time_equal_str(a: str, b: str) bool {
 
 pub fn hex_nibble(c: u8) u8 { return kit.hex_nibble(c) }
 
-pub fn hex_encode(arena: *mem.Arena, data: []const u8) str { return kit.hex_encode(arena, data) }
+pub fn hex_encode(data: []const u8) str in region { return kit.hex_encode(data) }
 
-pub fn hex_decode(arena: *mem.Arena, s: str) []u8!io.IoErr { return try kit.hex_decode(arena, s) }
+pub fn hex_decode(s: str) []u8!io.IoErr in region { return try kit.hex_decode(s) }
 
-pub fn sha256_hex(arena: *mem.Arena, data: []const u8) str { return kit.sha256_hex(arena, data) }
+pub fn sha256_hex(data: []const u8) str in region { return kit.sha256_hex(data) }
 
 pub fn constant_time_equal(a: []const u8, b: []const u8) bool { return kit.constant_time_equal(a, b) }
 
@@ -54,97 +53,111 @@ pub fn generate_key32() [32]u8!io.IoErr {
 
 // Random bytes as hex. Fails when the operating system CSPRNG fails; it never
 // falls back to fixed bytes.
-pub fn random_hex(arena: *mem.Arena, nbytes: usize) str!io.IoErr { return try kit.random_hex(arena, nbytes) }
+pub fn random_hex(nbytes: usize) str!io.IoErr in region { return try kit.random_hex(nbytes) }
 
-fn aead_seal_prefixed(arena: *mem.Arena, prefix: str, key: *const [32]u8, aad: []const u8, plain: []const u8) str!io.IoErr {
+fn aead_seal_prefixed(prefix: str, key: *const [32]u8, aad: []const u8, plain: []const u8) str!io.IoErr in region out {
   nonce: [12]u8
   random.fill(nonce[..]) catch { fail .InvalidInput }
   tag: [16]u8
-  cipher := mem.push_bytes(arena, plain.len)
-  aead.seal(cipher, tag[..], plain, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
-  return strings.format(
-    arena,
-    "{}{}:{}:{}",
-    prefix,
-    b64_encode(arena, nonce[..]),
-    b64_encode(arena, tag[..]),
-    b64_encode(arena, cipher),
-  )
+  region scratch {
+    cipher := #alloc([]u8, plain.len)
+    aead.seal(cipher, tag[..], plain, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
+    n_b64 := b64_encode(nonce[..])
+    t_b64 := b64_encode(tag[..])
+    c_b64 := b64_encode(cipher)
+    in out {
+      return strings.format("{}{}:{}:{}", prefix, n_b64, t_b64, c_b64)
+    }
+  }
 }
 
 // Encrypts plaintext using ChaCha20-Poly1305 AEAD bound to `aad` -> `dial-v1:<nonce_b64>:<tag_b64>:<ct_b64>`.
 // Use it only with fixed binding strings; anything built from user-controlled names goes
 // through aead_seal_bound, whose binding cannot collide.
-pub fn aead_seal_str(arena: *mem.Arena, key: *const [32]u8, aad: str, plain: []const u8) str!io.IoErr {
-  return try aead_seal_prefixed(arena, "dial-v1:", key, aad, plain)
+pub fn aead_seal_str(key: *const [32]u8, aad: str, plain: []const u8) str!io.IoErr in region {
+  return try aead_seal_prefixed("dial-v1:", key, aad, plain)
 }
 
 // Authenticates and decrypts a `dial-v1:` AEAD envelope bound to `aad`.
-pub fn aead_open_str(arena: *mem.Arena, key: *const [32]u8, aad: str, envelope: str) []u8!io.IoErr {
+pub fn aead_open_str(key: *const [32]u8, aad: str, envelope: str) []u8!io.IoErr in region {
   if !strings.starts_with(envelope, "dial-v1:") { fail .InvalidInput }
-  return try aead_open_prefixed(arena, key, aad, envelope[8..])
+  return try aead_open_prefixed(key, aad, envelope[8..])
 }
 
 // Appends `<len>:<bytes>` so no field can absorb a separator from its neighbour.
-pub fn append_length_prefixed(_arena: *mem.Arena, b: *strings.Builder, field: str) {
+pub fn append_length_prefixed(b: *strings.Builder, field: str) in region {
   strings.push_format(b, "{}:", field.len)
   strings.push(b, field)
 }
 
 // The unambiguous AEAD binding used by `dial-v2:` envelopes: a version tag, the domain
 // and every part, each length-prefixed.
-pub fn aad_v2(arena: *mem.Arena, domain: str, parts: []const str) str {
-  b := strings.Builder{ arena: arena }
+pub fn aad_v2(domain: str, parts: []const str) str in region {
+  b: strings.Builder
   strings.push(&b, "dial-aad-v2|")
-  append_length_prefixed(arena, &b, domain)
+  append_length_prefixed(&b, domain)
   for p in parts {
     strings.push(&b, "|")
-    append_length_prefixed(arena, &b, p)
+    append_length_prefixed(&b, p)
   }
   return strings.text(&b)
 }
 
 // Encrypts plaintext into a `dial-v2:` envelope bound to aad_v2(domain, parts).
-pub fn aead_seal_bound(arena: *mem.Arena, key: *const [32]u8, domain: str, parts: []const str, plain: []const u8) str!io.IoErr {
-  return try aead_seal_prefixed(arena, "dial-v2:", key, aad_v2(arena, domain, parts), plain)
+pub fn aead_seal_bound(key: *const [32]u8, domain: str, parts: []const str, plain: []const u8) str!io.IoErr in region out {
+  region scratch {
+    aad := aad_v2(domain, parts)
+    in out {
+      return try aead_seal_prefixed("dial-v2:", key, aad, plain)
+    }
+  }
 }
 
 // Opens a `dial-v2:` envelope bound to aad_v2(domain, parts), or a `dial-v1:` envelope
 // written by an earlier release, which was bound to the legacy string `legacy_aad`.
-pub fn aead_open_bound(arena: *mem.Arena, key: *const [32]u8, legacy_aad: str, domain: str, parts: []const str, envelope: str) []u8!io.IoErr {
+pub fn aead_open_bound(key: *const [32]u8, legacy_aad: str, domain: str, parts: []const str, envelope: str) []u8!io.IoErr in region out {
   if strings.starts_with(envelope, "dial-v2:") {
-    return try aead_open_prefixed(arena, key, aad_v2(arena, domain, parts), envelope[8..])
+    region scratch {
+      aad := aad_v2(domain, parts)
+      in out {
+        return try aead_open_prefixed(key, aad, envelope[8..])
+      }
+    }
   }
-  return try aead_open_str(arena, key, legacy_aad, envelope)
+  return try aead_open_str(key, legacy_aad, envelope)
 }
 
-fn aead_open_prefixed(arena: *mem.Arena, key: *const [32]u8, aad: []const u8, rest: str) []u8!io.IoErr {
+fn aead_open_prefixed(key: *const [32]u8, aad: []const u8, rest: str) []u8!io.IoErr in region out {
   p1 := strings.cut(rest, ":")
   if !p1.found { fail .InvalidInput }
   p2 := strings.cut(p1.after, ":")
   if !p2.found { fail .InvalidInput }
 
-  nonce := try b64_decode(arena, p1.before)
-  tag := try b64_decode(arena, p2.before)
-  cipher := try b64_decode(arena, p2.after)
-  if nonce.len != 12 || tag.len != 16 { fail .InvalidInput }
+  region scratch {
+    nonce := try b64_decode(p1.before)
+    tag := try b64_decode(p2.before)
+    cipher := try b64_decode(p2.after)
+    if nonce.len != 12 || tag.len != 16 { fail .InvalidInput }
 
-  plain := mem.push_bytes(arena, cipher.len)
-  aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch { fail .PermissionDenied }
-  return plain
+    in out {
+      plain := #alloc([]u8, cipher.len)
+      aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch { fail .PermissionDenied }
+      return plain
+    }
+  }
 }
 
 // Authenticates a ChaCha20-Poly1305 envelope's Poly1305 MAC without running ChaCha20
 // decryption or materializing plaintext in memory.
-fn aead_verify_prefixed(arena: *mem.Arena, key: *const [32]u8, aad: []const u8, rest: str) !io.IoErr {
+fn aead_verify_prefixed(key: *const [32]u8, aad: []const u8, rest: str) !io.IoErr in region {
   p1 := strings.cut(rest, ":")
   if !p1.found { fail .InvalidInput }
   p2 := strings.cut(p1.after, ":")
   if !p2.found { fail .InvalidInput }
 
-  nonce := try b64_decode(arena, p1.before)
-  tag := try b64_decode(arena, p2.before)
-  cipher := try b64_decode(arena, p2.after)
+  nonce := try b64_decode(p1.before)
+  tag := try b64_decode(p2.before)
+  cipher := try b64_decode(p2.after)
   if nonce.len != 12 || tag.len != 16 { fail .InvalidInput }
 
   first: [64]u8
@@ -168,22 +181,22 @@ fn aead_verify_prefixed(arena: *mem.Arena, key: *const [32]u8, aad: []const u8, 
 }
 
 // Authenticates a `dial-v2:` or `dial-v1:` envelope without decrypting its payload,
-// rewinding all temporary allocations from `arena`.
-pub fn aead_verify_bound(arena: *mem.Arena, key: *const [32]u8, legacy_aad: str, domain: str, parts: []const str, envelope: str) !io.IoErr {
-  mark := mem.arena_mark(arena)
-  defer mem.arena_rewind(arena, mark)
-  if strings.starts_with(envelope, "dial-v2:") {
-    try aead_verify_prefixed(arena, key, aad_v2(arena, domain, parts), envelope[8..])
-    return
+// reclaiming all temporary allocations on return.
+pub fn aead_verify_bound(key: *const [32]u8, legacy_aad: str, domain: str, parts: []const str, envelope: str) !io.IoErr {
+  region {
+    if strings.starts_with(envelope, "dial-v2:") {
+      try aead_verify_prefixed(key, aad_v2(domain, parts), envelope[8..])
+      return
+    }
+    if !strings.starts_with(envelope, "dial-v1:") { fail .InvalidInput }
+    try aead_verify_prefixed(key, legacy_aad, envelope[8..])
   }
-  if !strings.starts_with(envelope, "dial-v1:") { fail .InvalidInput }
-  try aead_verify_prefixed(arena, key, legacy_aad, envelope[8..])
 }
 
 // Generates a CSPRNG high-entropy password of `length` characters (default 24, min 8, max 128).
 // Each character is drawn uniformly: random bytes at or above the largest multiple of the
 // alphabet size are discarded (rejection sampling), so no character is favoured.
-pub fn generate_password(arena: *mem.Arena, length: usize, symbols: bool) str!io.IoErr {
+pub fn generate_password(length: usize, symbols: bool) str!io.IoErr in region {
   n := length
   if n < 8 { n = 8 }
   if n > 128 { n = 128 }
@@ -193,7 +206,7 @@ pub fn generate_password(arena: *mem.Arena, length: usize, symbols: bool) str!io
     "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
   }
   limit: usize = 256 - (256 % alphabet.len)
-  out := mem.push_bytes(arena, n)
+  out := #alloc([]u8, n)
   rbuf: [64]u8
   filled: usize = 0
   for filled < n {
@@ -304,18 +317,20 @@ pub fn sha1_sum(dst: []u8, msg: []const u8) {
   }
 }
 
-pub fn hmac_sha1(arena: *mem.Arena, dst: []u8, key: []const u8, msg: []const u8) {
+pub fn hmac_sha1(dst: []u8, key: []const u8, msg: []const u8) {
   kblk: [64]u8
   if key.len > 64 {
     sha1_sum(kblk[..20], key)
   } else {
     for i in 0..key.len { kblk[i] = key[i] }
   }
-  inner := mem.push_bytes(arena, 64 + msg.len)
-  for i in 0..64 { inner[i] = kblk[i] ^ 0x36 }
-  for i in 0..msg.len { inner[64 + i] = msg[i] }
   ihash: [20]u8
-  sha1_sum(ihash[..], inner)
+  region {
+    inner := #alloc([]u8, 64 + msg.len)
+    for i in 0..64 { inner[i] = kblk[i] ^ 0x36 }
+    for i in 0..msg.len { inner[64 + i] = msg[i] }
+    sha1_sum(ihash[..], inner)
+  }
 
   outer: [84]u8
   for i in 0..64 { outer[i] = kblk[i] ^ 0x5C }
@@ -324,8 +339,8 @@ pub fn hmac_sha1(arena: *mem.Arena, dst: []u8, key: []const u8, msg: []const u8)
 }
 
 // RFC 4648 Base32 decoder (case-insensitive, ignores spaces/hyphens/padding).
-pub fn base32_decode(arena: *mem.Arena, input: str) []u8!io.IoErr {
-  out := mem.push_bytes(arena, (input.len * 5) / 8 + 1)
+pub fn base32_decode(input: str) []u8!io.IoErr in region {
+  out := #alloc([]u8, (input.len * 5) / 8 + 1)
   n: usize = 0
   acc: u32 = 0
   bits: u32 = 0
@@ -376,10 +391,8 @@ pub struct TotpCode {
 }
 
 // Computes an RFC 6238 6-digit TOTP code at `unix_secs` with 30-second step.
-pub fn totp_at(arena: *mem.Arena, secret_or_uri: str, unix_secs: i64) TotpCode!io.IoErr {
+pub fn totp_at(secret_or_uri: str, unix_secs: i64) TotpCode!io.IoErr in region out {
   sec_b32 := extract_totp_secret(secret_or_uri)
-  key := try base32_decode(arena, sec_b32)
-  if key.len == 0 { fail .InvalidInput }
   period: i64 = 30
   counter: u64 = #cast(u64, unix_secs / period)
   ctr_bytes: [8]u8
@@ -388,7 +401,11 @@ pub fn totp_at(arena: *mem.Arena, secret_or_uri: str, unix_secs: i64) TotpCode!i
     ctr_bytes[i] = (counter >> shift) & 0xFF
   }
   mac: [20]u8
-  hmac_sha1(arena, mac[..], key, ctr_bytes[..])
+  region scratch {
+    key := try base32_decode(sec_b32)
+    if key.len == 0 { fail .InvalidInput }
+    hmac_sha1(mac[..], key, ctr_bytes[..])
+  }
   offset: usize = mac[19] & 0x0F
   bin_code: u32 = ((#cast(u32, mac[offset] & 0x7F)) << 24) | (#cast(u32, mac[offset + 1]) << 16) | (#cast(u32, mac[offset + 2]) << 8) | #cast(u32, mac[offset + 3])
   otp := bin_code % 1000000
@@ -400,28 +417,35 @@ pub fn totp_at(arena: *mem.Arena, secret_or_uri: str, unix_secs: i64) TotpCode!i
     v /= 10
   }
   rem := period - (unix_secs % period)
-  return .{
-    code: strings.clone(arena, #cast(str, buf[..])),
-    remaining_secs: rem,
-    period: period,
+  in out {
+    return .{
+      code: #clone(#cast(str, buf[..])),
+      remaining_secs: rem,
+      period: period,
+    }
   }
 }
 
-pub fn totp_now(arena: *mem.Arena, secret_or_uri: str) TotpCode!io.IoErr {
-  return try totp_at(arena, secret_or_uri, now_unix_secs())
+pub fn totp_now(secret_or_uri: str) TotpCode!io.IoErr in region {
+  return try totp_at(secret_or_uri, now_unix_secs())
 }
 
 // Verifies an HMAC-SHA256 bearer token signature or constant-time hash.
-pub fn token_hash(arena: *mem.Arena, raw_token: str) str {
-  return sha256_hex(arena, raw_token)
+pub fn token_hash(raw_token: str) str in region {
+  return sha256_hex(raw_token)
 }
 
-pub fn mint_bearer_token(arena: *mem.Arena, key: *const [32]u8, token_id: str, subject: str) str!io.IoErr {
-  nonce := try random_hex(arena, 12)
-  body := strings.format(arena, "dlt1.{}.{}.{}", token_id, subject, nonce)
-  mac: [32]u8
-  _ = hmac.sha256(mac[..], key.*[..], body)
-  return strings.format(arena, "{}.{}", body, hex_encode(arena, mac[..16]))
+pub fn mint_bearer_token(key: *const [32]u8, token_id: str, subject: str) str!io.IoErr in region out {
+  region scratch {
+    nonce := try random_hex(12)
+    body := strings.format("dlt1.{}.{}.{}", token_id, subject, nonce)
+    mac: [32]u8
+    _ = hmac.sha256(mac[..], key.*[..], body)
+    mac_hex := hex_encode(mac[..16])
+    in out {
+      return strings.format("{}.{}", body, mac_hex)
+    }
+  }
 }
 
 // Parses a version number written canonically: decimal digits only, no sign, no leading

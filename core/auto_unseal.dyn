@@ -13,7 +13,6 @@
 use "core/bytes"
 use "core/crypto/sha256"
 use "core/io"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/process"
@@ -31,64 +30,69 @@ fn derive_wrap_key_from_bytes(raw: []const u8) [32]u8 {
   trimmed := bytes.trim(raw)
   out: [32]u8
   if trimmed.len == 64 {
-    arena := mem.arena_alloc(0)
-    defer mem.arena_release(arena)
-    dec := hex_decode(arena, #cast(str, trimmed)) catch []
-    if dec.len == 32 {
-      for i in 0..32 { out[i] = dec[i] }
-      return out
+    region {
+      dec := hex_decode(#cast(str, trimmed)) catch []
+      if dec.len == 32 {
+        for i in 0..32 { out[i] = dec[i] }
+        return out
+      }
     }
   }
   _ = sha256.sum(out[..], trimmed)
   return out
 }
 
-pub fn load_or_create_keyfile_key(arena: *mem.Arena, path: str) [32]u8!io.IoErr {
+pub fn load_or_create_keyfile_key(path: str) [32]u8!io.IoErr {
   if path.len == 0 { fail .InvalidInput }
   if fs.exists(path) {
-    raw := try fs.read_all(arena, path, 65536)
-    if bytes.trim(raw).len == 0 { fail .InvalidInput }
-    return derive_wrap_key_from_bytes(raw)
+    region {
+      raw := try fs.read_all(path, 65536)
+      if bytes.trim(raw).len == 0 { fail .InvalidInput }
+      return derive_wrap_key_from_bytes(raw)
+    }
   }
   dir := parent_dir_of(path)
   if dir != "." && dir != ":memory:" {
     try fs.make_directory_all(dir)
   }
   fresh := try generate_key32()
-  hex := strings.format(arena, "{}\n", hex_encode(arena, fresh[..]))
-  // Owner-only from the moment it exists: no window where the wrap key is world-readable.
-  try write_private_file(path, hex)
+  region {
+    hex := strings.format("{}\n", hex_encode(fresh[..]))
+    // Owner-only from the moment it exists: no window where the wrap key is world-readable.
+    try write_private_file(path, hex)
+  }
   return fresh
 }
 
-pub fn load_tpm2_unseal_key(arena: *mem.Arena, handle: str) [32]u8!io.IoErr {
+pub fn load_tpm2_unseal_key(handle: str) [32]u8!io.IoErr {
   if !fs.exists("/dev/tpmrm0") && !fs.exists("/dev/tpm0") { fail .NotFound }
   h := if handle.len == 0 { "0x81000001" } else { handle }
-  env_buf: [1]str
-  en: usize = 0
-  path_v := process.environment(arena, "PATH") catch ""
-  if path_v.len > 0 {
-    env_buf[0] = strings.format(arena, "PATH={}", path_v)
-    en = 1
+  region {
+    env_buf: [1]str
+    en: usize = 0
+    path_v := process.environment("PATH") catch ""
+    if path_v.len > 0 {
+      env_buf[0] = strings.format("PATH={}", path_v)
+      en = 1
+    }
+    cap := process.capture("tpm2_unseal", ["tpm2_unseal", "-c", h], .{ environment: env_buf[..en] }, .{}) catch { fail .NotFound }
+    if !cap.exit.finished || cap.exit.code != 0 || cap.output.len == 0 { fail .PermissionDenied }
+    out: [32]u8
+    _ = sha256.sum(out[..], cap.output)
+    return out
   }
-  cap := process.capture(arena, "tpm2_unseal", ["tpm2_unseal", "-c", h], .{ environment: env_buf[..en] }, .{}) catch { fail .NotFound }
-  if !cap.exit.finished || cap.exit.code != 0 || cap.output.len == 0 { fail .PermissionDenied }
-  out: [32]u8
-  _ = sha256.sum(out[..], cap.output)
-  return out
 }
 
 pub fn bootstrap_auto_unseal(
-  arena: *mem.Arena,
   store: *DialStore,
   use_tpm: bool,
   keyfile_path: str,
   tpm_handle: str,
   root_override: str,
-) AutoUnsealBootResult {
+) AutoUnsealBootResult in region {
   mode := if use_tpm { "tpm2" } else { "keyfile" }
   wrap_key := if use_tpm {
-    load_tpm2_unseal_key(arena, tpm_handle) catch {
+    load_tpm2_unseal_key(tpm_handle) catch {
       return .{
         ok: false,
         mode: mode,
@@ -96,20 +100,20 @@ pub fn bootstrap_auto_unseal(
       }
     }
   } else {
-    load_or_create_keyfile_key(arena, keyfile_path) catch {
+    load_or_create_keyfile_key(keyfile_path) catch {
       return .{
         ok: false,
         mode: mode,
-        error: strings.format(arena, "failed to load or create auto-unseal keyfile '{}'", keyfile_path),
+        error: strings.format("failed to load or create auto-unseal keyfile '{}'", keyfile_path),
       }
     }
   }
 
   if !store.initialized {
-    ir := init_vault(arena, store, 5, 3, root_override) catch {
+    ir := init_vault(store, 5, 3, root_override) catch {
       return .{ ok: false, mode: mode, error: "auto-unseal initial vault bootstrap failed" }
     }
-    enable_auto_unseal_key(arena, store, mode, &wrap_key) catch {
+    enable_auto_unseal_key(store, mode, &wrap_key) catch {
       return .{ ok: false, mode: mode, error: "failed to wrap master key for auto-unseal" }
     }
     return .{
@@ -122,7 +126,7 @@ pub fn bootstrap_auto_unseal(
   }
 
   if store.sealed {
-    ok := auto_unseal_with_key(arena, store, mode, &wrap_key) catch {
+    ok := auto_unseal_with_key(store, mode, &wrap_key) catch {
       return .{
         ok: false,
         mode: mode,
@@ -130,7 +134,7 @@ pub fn bootstrap_auto_unseal(
       }
     }
     if !ok {
-      msg := if store.unseal_refusal.len > 0 { store.unseal_refusal } else { "auto-unseal wrap key did not decrypt vault master key" }
+      msg := if store.unseal_refusal.len > 0 { #clone(store.unseal_refusal) } else { "auto-unseal wrap key did not decrypt vault master key" }
       return .{
         ok: false,
         mode: mode,
@@ -144,13 +148,10 @@ pub fn bootstrap_auto_unseal(
 /// Where `dial server --dev` keeps its single unseal share: beside the vault database, so a
 /// restarted dev server (reboot, crash, systemd `Restart=always`) unseals itself. Dev mode
 /// already uses a fixed root token, so this adds no exposure; never use --dev in production.
-pub fn dev_unseal_path(arena: *mem.Arena, state_path: str) str {
-  return strings.format(arena, "{}.dev-unseal", state_path)
+pub fn dev_unseal_path(state_path: str) str in region {
+  return strings.format("{}.dev-unseal", state_path)
 }
 
-/// Writes `text` to `path` readable only by its owner (mode 0600 from creation, no window).
-/// A new file is created 0600 by the open itself; an existing file is truncated and its
-/// permissions set to 0600 before anything is written.
 // Writes `text` to a new owner-only (0600) file at `path`. A file already there is removed
 // and created afresh, so its old permissions do not carry over; a symbolic link there is
 // refused rather than followed, so the secrets cannot be redirected to another file.
@@ -177,7 +178,6 @@ pub fn write_private_file(path: str, text: str) !io.IoErr {
 /// Where `dial server` writes the root token and recovery shares of a vault it initializes
 /// itself (auto-unseal first boot) when stdout is not a terminal: beside the database,
 /// mode 0600, instead of into a log such as journald.
-pub fn init_secrets_path(arena: *mem.Arena, state_path: str) str {
-  return strings.format(arena, "{}.init-secrets", state_path)
+pub fn init_secrets_path(state_path: str) str in region {
+  return strings.format("{}.init-secrets", state_path)
 }
-

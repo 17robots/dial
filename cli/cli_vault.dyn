@@ -2,9 +2,7 @@
 // personal password vault, totp, and CSPRNG password/hex generator.
 
 use "core/parse"
-use "heap/container/array"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -23,17 +21,17 @@ fn split_ns_path(raw: str) NsPath {
   return .{ ns: "default", path: raw }
 }
 
-fn cmd_kv(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_kv(args: []const str) i32 in region {
   if args.len < 1 {
     console.eprintln("usage: dial kv set|get|list|rm ...")
     return 2
   }
   sub := args[0]
-  srv := resolve_server(arena, args)
-  tok := resolve_token(arena, args)
+  srv := resolve_server(args)
+  tok := resolve_token(args)
   if sub == "set" {
     // The value may come from --value-env VAR or --value-file F|- so it stays out of `ps`.
-    sv := secret_arg(arena, args, 2, "value")
+    sv := secret_arg(args, 2, "value")
     if sv.error.len > 0 { return 2 }
     if args.len < 2 || is_cli_flag(args[1]) || !sv.given {
       console.eprintln("usage: dial kv set <ns/path> <value | --value-env VAR | --value-file F|-> [--ttl SECS]")
@@ -43,8 +41,8 @@ fn cmd_kv(arena: *mem.Arena, args: []const str) i32 {
     ttl_f := int_flag(args, "--ttl", 0)
     if !ttl_f.ok { return 2 }
     ttl := ttl_f.value
-    body := strings.format(arena, "{{\"namespace\":{},\"path\":{},\"value\":{},\"ttl_secs\":{}}}", json.write_string(arena, sp.ns), json.write_string(arena, sp.path), json.write_string(arena, sv.value), ttl)
-    resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/kv", body) catch {
+    body := strings.format("{{\"namespace\":{},\"path\":{},\"value\":{},\"ttl_secs\":{}}}", json.write_string(sp.ns), json.write_string(sp.path), json.write_string(sv.value), ttl)
+    resp := core.dial_api_request(srv, tok, "POST", "/v1/kv", body) catch {
       console.eprintln("error: request failed")
       return 1
     }
@@ -58,8 +56,8 @@ fn cmd_kv(arena: *mem.Arena, args: []const str) i32 {
     }
     sp := split_ns_path(args[1])
     ver := find_flag(args, "--version", "0")
-    q := strings.format(arena, "/v1/kv/get?ns={}&path={}&version={}", enc(arena, sp.ns), enc(arena, sp.path), enc(arena, ver))
-    resp := core.dial_api_request(arena, srv, tok, "GET", q, "") catch {
+    q := strings.format("/v1/kv/get?ns={}&path={}&version={}", enc(sp.ns), enc(sp.path), enc(ver))
+    resp := core.dial_api_request(srv, tok, "GET", q, "") catch {
       console.eprintln("error: request failed")
       return 1
     }
@@ -71,7 +69,7 @@ fn cmd_kv(arena: *mem.Arena, args: []const str) i32 {
       console.println("{}", resp.body)
       return 0
     }
-    parsed := json.parse_borrowed_bytes(arena, resp.body) catch {
+    parsed := json.parse_borrowed_bytes(resp.body) catch {
       console.println("{}", resp.body)
       return 0
     }
@@ -80,8 +78,8 @@ fn cmd_kv(arena: *mem.Arena, args: []const str) i32 {
   }
   if sub == "list" {
     ns := find_flag(args, "--ns", "")
-    q := if ns.len > 0 { strings.format(arena, "/v1/kv/list?ns={}", enc(arena, ns)) } else { "/v1/kv/list" }
-    resp := core.dial_api_request(arena, srv, tok, "GET", q, "") catch {
+    q := if ns.len > 0 { strings.format("/v1/kv/list?ns={}", enc(ns)) } else { "/v1/kv/list" }
+    resp := core.dial_api_request(srv, tok, "GET", q, "") catch {
       console.eprintln("error: request failed")
       return 1
     }
@@ -91,8 +89,8 @@ fn cmd_kv(arena: *mem.Arena, args: []const str) i32 {
   if sub == "rm" {
     if args.len < 2 { return 2 }
     sp := split_ns_path(args[1])
-    body := strings.format(arena, "{{\"namespace\":{},\"path\":{}}}", json.write_string(arena, sp.ns), json.write_string(arena, sp.path))
-    resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/kv/delete", body) catch { return 1 }
+    body := strings.format("{{\"namespace\":{},\"path\":{}}}", json.write_string(sp.ns), json.write_string(sp.path))
+    resp := core.dial_api_request(srv, tok, "POST", "/v1/kv/delete", body) catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
@@ -101,8 +99,8 @@ fn cmd_kv(arena: *mem.Arena, args: []const str) i32 {
 }
 
 // Doppler-style secret env injection (`dial run --ns prod -- <cmd...>`): zero .env files written to disk!
-fn env_name_upper(arena: *mem.Arena, p: str) str {
-  eb := strings.Builder{ arena: arena }
+fn env_name_upper(p: str) str in region {
+  eb: strings.Builder
   for ch in p {
     if ch >= 'a' && ch <= 'z' {
       strings.push_byte(&eb, ch - 32)
@@ -115,10 +113,10 @@ fn env_name_upper(arena: *mem.Arena, p: str) str {
   return strings.text(&eb)
 }
 
-fn expand_home_path(arena: *mem.Arena, p: str) str {
+fn expand_home_path(p: str) str in region {
   if strings.starts_with(p, "~/") {
-    home := kit.env_or(arena, "HOME", "")
-    if home.len > 0 { return strings.format(arena, "{}{}", home, p[1..]) }
+    home := kit.env_or("HOME", "")
+    if home.len > 0 { return strings.format("{}{}", home, p[1..]) }
   }
   return p
 }
@@ -131,25 +129,25 @@ struct DcfKey {
   error: str,
 }
 
-fn resolve_dcf_key(arena: *mem.Arena, args: []const str) DcfKey {
+fn resolve_dcf_key(args: []const str) DcfKey in region {
   key_hex := find_flag(args, "--key", "")
   if key_hex.len > 0 { return .{ hex: key_hex, error: "" } }
   key_file := find_flag(args, "--key-file", "")
   if key_file.len == 0 {
-    key_hex = env_or(arena, "DIAL_KEY", "")
+    key_hex = env_or("DIAL_KEY", "")
     if key_hex.len > 0 { return .{ hex: key_hex, error: "" } }
-    key_file = env_or(arena, "DIAL_KEY_FILE", "")
+    key_file = env_or("DIAL_KEY_FILE", "")
   }
   if key_file.len == 0 { return .{ hex: "", error: "" } }
-  raw := fs.read_text_bounded(arena, expand_home_path(arena, key_file), 1024) catch {
-    return .{ hex: "", error: strings.format(arena, "cannot read key file '{}'", key_file) }
+  raw := fs.read_text_bounded(expand_home_path(key_file), 1024) catch {
+    return .{ hex: "", error: strings.format("cannot read key file '{}'", key_file) }
   }
   return .{ hex: strings.trim(raw), error: "" }
 }
 
-fn cmd_run(arena: *mem.Arena, args: []const str) i32 {
-  srv := resolve_server(arena, args)
-  tok := resolve_token(arena, args)
+fn cmd_run(args: []const str) i32 in region out {
+  srv := resolve_server(args)
+  tok := resolve_token(args)
   ns := find_flag(args, "--ns", "default")
   sops_file := find_flag(args, "--file", "")
 
@@ -166,33 +164,32 @@ fn cmd_run(arena: *mem.Arena, args: []const str) i32 {
   }
   cmd_args := args[sep_idx + 1..]
 
-  env := array.make_borrowing<str>(arena)
-  defer array.release(&env)
+  env: [..]str
   inherit_keys: [15]str = [
     "PATH", "HOME", "USER", "TERM", "LANG", "SHELL", "TMPDIR",
     "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
     "DIAL_ADDR", "DIAL_TOKEN", "DOOR_ADDR", "DOOR_TOKEN", "DESK_ADDR",
   ]
   for k in inherit_keys {
-    v := kit.env_or(arena, k, "")
-    if v.len > 0 { array.push(&env, strings.format(arena, "{}={}", k, v)) }
+    v := kit.env_or(k, "")
+    if v.len > 0 { #push(&env, strings.format("{}={}", k, v)) }
   }
 
   if sops_file.len > 0 {
     // Mode 1: Decrypt SOPS-encrypted `.dcf` file in memory & inject every key into the child process!
-    dk := resolve_dcf_key(arena, args)
+    dk := resolve_dcf_key(args)
     if dk.error.len > 0 {
       console.eprintln("error: {}", dk.error)
       return 1
     }
     key_hex := dk.hex
-    raw_dcf := fs.read_text_bounded(arena, expand_home_path(arena, sops_file), 4 * mem.MiB) catch {
+    raw_dcf := fs.read_text_bounded(expand_home_path(sops_file), 4 * 1024 * 1024) catch {
       console.eprintln("error: cannot read secrets file '{}'", sops_file)
       return 1
     }
     plain_dcf: str = raw_dcf
     if strings.contains(raw_dcf, "ENC[dial-v1:") {
-      kb := core.hex_decode(arena, key_hex) catch {
+      kb := core.hex_decode(key_hex) catch {
         console.eprintln("error: invalid or missing hex key (pass --key or --key-file, or set DIAL_KEY or DIAL_KEY_FILE)")
         return 1
       }
@@ -202,7 +199,7 @@ fn cmd_run(arena: *mem.Arena, args: []const str) i32 {
       }
       k32: [32]u8
       for i in 0..32 { k32[i] = kb[i] }
-      plain_dcf = core.sops_decrypt_dcf(arena, &k32, raw_dcf) catch {
+      plain_dcf = core.sops_decrypt_dcf(&k32, raw_dcf) catch {
         console.eprintln("error: failed to decrypt '{}'", sops_file)
         return 1
       }
@@ -218,13 +215,13 @@ fn cmd_run(arena: *mem.Arena, args: []const str) i32 {
       vpart := strings.trim(kv.after)
       if vpart.len >= 2 && vpart[0] == '"' && vpart[vpart.len - 1] == '"' { vpart = vpart[1..vpart.len - 1] }
       if kname.len > 0 {
-        array.push(&env, strings.format(arena, "{}={}", env_name_upper(arena, kname), vpart))
+        #push(&env, strings.format("{}={}", env_name_upper(kname), vpart))
       }
     }
   } else {
     // Mode 2: Live `dial` server KV namespace injection
-    q := strings.format(arena, "/v1/kv/list?ns={}", enc(arena, ns))
-    lresp := core.dial_api_request(arena, srv, tok, "GET", q, "") catch {
+    q := strings.format("/v1/kv/list?ns={}", enc(ns))
+    lresp := core.dial_api_request(srv, tok, "GET", q, "") catch {
       console.eprintln("error: cannot fetch secrets from {}", srv)
       return 1
     }
@@ -232,7 +229,7 @@ fn cmd_run(arena: *mem.Arena, args: []const str) i32 {
       console.eprintln("error: {}", lresp.body)
       return 1
     }
-    parsed := json.parse_borrowed_bytes(arena, lresp.body) catch nil
+    parsed := json.parse_borrowed_bytes(lresp.body) catch nil
     if parsed != nil {
       arr := json.object_get(parsed, "secrets")
       if json.is_array(arr) {
@@ -241,16 +238,18 @@ fn cmd_run(arena: *mem.Arena, args: []const str) i32 {
           if json.is_object(it) {
             p := json.get<str>(it, "path") catch ""
             if p.len > 0 {
-              gq := strings.format(arena, "/v1/kv/get?ns={}&path={}", enc(arena, ns), enc(arena, p))
-              gresp := core.dial_api_request(arena, srv, tok, "GET", gq, "") catch {
-                it = it.next
-                continue
-              }
-              if gresp.ok {
-                gp := json.parse_borrowed_bytes(arena, gresp.body) catch nil
-                if gp != nil {
-                  val := json.get<str>(gp, "value") catch ""
-                  array.push(&env, strings.format(arena, "{}={}", env_name_upper(arena, p), val))
+              region scratch {
+                gq := strings.format("/v1/kv/get?ns={}&path={}", enc(ns), enc(p))
+                gresp := core.dial_api_request(srv, tok, "GET", gq, "") catch .{}
+                if gresp.ok {
+                  gp := json.parse_borrowed_bytes(gresp.body) catch nil
+                  if gp != nil {
+                    val := json.get<str>(gp, "value") catch ""
+                    ename := env_name_upper(p)
+                    in out {
+                      #push(&env, strings.format("{}={}", ename, val))
+                    }
+                  }
                 }
               }
             }
@@ -261,9 +260,9 @@ fn cmd_run(arena: *mem.Arena, args: []const str) i32 {
     }
   }
 
-  found_exe := process.find_executable(arena, cmd_args[0]) catch ""
+  found_exe := process.find_executable(cmd_args[0]) catch ""
   exe := if found_exe.len > 0 { found_exe } else { cmd_args[0] }
-  child := process.spawn(arena, exe, cmd_args, .{ environment: env.items, group: false }) catch {
+  child := process.spawn(exe, cmd_args, .{ environment: env[..], group: false }) catch {
     console.eprintln("error: failed to spawn '{}'", cmd_args[0])
     return 1
   }
@@ -271,13 +270,13 @@ fn cmd_run(arena: *mem.Arena, args: []const str) i32 {
   return #cast(i32, ex.code)
 }
 
-fn cmd_sops(arena: *mem.Arena, args: []const str, is_encrypt: bool) i32 {
+fn cmd_sops(args: []const str, is_encrypt: bool) i32 in region {
   if args.len < 1 {
     console.eprintln("usage: dial encrypt|decrypt <file.dcf> [--key HEX | --key-file PATH] [-i]")
     return 2
   }
   path := args[0]
-  dk := resolve_dcf_key(arena, args)
+  dk := resolve_dcf_key(args)
   if dk.error.len > 0 {
     console.eprintln("error: {}", dk.error)
     return 1
@@ -287,24 +286,24 @@ fn cmd_sops(arena: *mem.Arena, args: []const str, is_encrypt: bool) i32 {
     console.eprintln("error: provide a 64-hex-char 32-byte key via --key, --key-file, DIAL_KEY or DIAL_KEY_FILE")
     return 2
   }
-  kbytes := core.hex_decode(arena, key_hex) catch {
+  kbytes := core.hex_decode(key_hex) catch {
     console.eprintln("error: invalid hex key")
     return 2
   }
   key: [32]u8
   for i in 0..32 { key[i] = kbytes[i] }
 
-  src := fs.read_text_bounded(arena, path, 16 * mem.MiB) catch {
+  src := fs.read_text_bounded(path, 16 * 1024 * 1024) catch {
     console.eprintln("error: cannot read '{}'", path)
     return 1
   }
   out := if is_encrypt {
-    core.sops_encrypt_dcf(arena, &key, src) catch {
+    core.sops_encrypt_dcf(&key, src) catch {
       console.eprintln("error: encryption failed")
       return 1
     }
   } else {
-    core.sops_decrypt_dcf(arena, &key, src) catch {
+    core.sops_decrypt_dcf(&key, src) catch {
       console.eprintln("error: decryption/authentication failed (wrong key or tampered ciphertext)")
       return 1
     }
@@ -321,17 +320,17 @@ fn cmd_sops(arena: *mem.Arena, args: []const str, is_encrypt: bool) i32 {
   return 0
 }
 
-fn cmd_vault(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_vault(args: []const str) i32 in region {
   sub := if args.len > 0 { args[0] } else { "list" }
-  srv := resolve_server(arena, args)
-  tok := resolve_token(arena, args)
+  srv := resolve_server(args)
+  tok := resolve_token(args)
   if sub == "list" {
-    resp := core.dial_api_request(arena, srv, tok, "GET", "/v1/vault/items", "") catch { return 1 }
+    resp := core.dial_api_request(srv, tok, "GET", "/v1/vault/items", "") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "add" {
-    pw := secret_arg(arena, args, 2, "value")
+    pw := secret_arg(args, 2, "value")
     if pw.error.len > 0 { return 2 }
     if args.len < 2 || is_cli_flag(args[1]) || !pw.given {
       console.eprintln("usage: dial vault add <title> <password | --value-env VAR | --value-file F|-> [--user U] [--url URL] [--totp SECRET | --totp-env VAR | --totp-file F]")
@@ -340,37 +339,37 @@ fn cmd_vault(arena: *mem.Arena, args: []const str) i32 {
     user := find_flag(args, "--user", "")
     url := find_flag(args, "--url", "")
     totp_arg := find_flag(args, "--totp", "")
-    totp_in := core.read_secret_input(arena, args, "totp", totp_arg, has_flag(args, "--totp"))
+    totp_in := core.read_secret_input(args, "totp", totp_arg, has_flag(args, "--totp"))
     if totp_in.error.len > 0 {
       console.eprintln("error: {}", totp_in.error)
       return 2
     }
-    body := strings.format(arena, "{{\"title\":{},\"secret\":{},\"username\":{},\"url\":{},\"totp_secret\":{}}}", json.write_string(arena, args[1]), json.write_string(arena, pw.value), json.write_string(arena, user), json.write_string(arena, url), json.write_string(arena, strings.trim(totp_in.value)))
-    resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/vault/items", body) catch { return 1 }
+    body := strings.format("{{\"title\":{},\"secret\":{},\"username\":{},\"url\":{},\"totp_secret\":{}}}", json.write_string(args[1]), json.write_string(pw.value), json.write_string(user), json.write_string(url), json.write_string(strings.trim(totp_in.value)))
+    resp := core.dial_api_request(srv, tok, "POST", "/v1/vault/items", body) catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "get" && args.len >= 2 {
-    resp := core.dial_api_request(arena, srv, tok, "GET", strings.format(arena, "/v1/vault/items/{}/reveal", enc(arena, args[1])), "") catch { return 1 }
+    resp := core.dial_api_request(srv, tok, "GET", strings.format("/v1/vault/items/{}/reveal", enc(args[1])), "") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "rm" && args.len >= 2 {
-    resp := core.dial_api_request(arena, srv, tok, "DELETE", strings.format(arena, "/v1/vault/items/{}", enc(arena, args[1])), "") catch { return 1 }
+    resp := core.dial_api_request(srv, tok, "DELETE", strings.format("/v1/vault/items/{}", enc(args[1])), "") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   return 2
 }
 
-fn cmd_totp(arena: *mem.Arena, args: []const str) i32 {
-  ts := secret_arg(arena, args, 0, "value")
+fn cmd_totp(args: []const str) i32 in region {
+  ts := secret_arg(args, 0, "value")
   if ts.error.len > 0 { return 2 }
   if !ts.given {
     console.eprintln("usage: dial totp <base32-secret-or-otpauth-uri | --value-env VAR | --value-file F|->")
     return 2
   }
-  tc := core.totp_now(arena, strings.trim(ts.value)) catch {
+  tc := core.totp_now(strings.trim(ts.value)) catch {
     console.eprintln("error: invalid Base32 TOTP secret")
     return 1
   }
@@ -378,7 +377,7 @@ fn cmd_totp(arena: *mem.Arena, args: []const str) i32 {
   return 0
 }
 
-fn cmd_gen(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_gen(args: []const str) i32 in region {
   if has_flag(args, "--hex") {
     nbytes: usize = 32
     if args.len > 0 && !strings.starts_with(args[0], "-") {
@@ -386,7 +385,7 @@ fn cmd_gen(arena: *mem.Arena, args: []const str) i32 {
     }
     if nbytes < 1 { nbytes = 1 }
     if nbytes > 256 { nbytes = 256 }
-    hx := core.random_hex(arena, nbytes) catch {
+    hx := core.random_hex(nbytes) catch {
       console.eprintln("error: the system random number generator failed")
       return 1
     }
@@ -397,7 +396,7 @@ fn cmd_gen(arena: *mem.Arena, args: []const str) i32 {
   if args.len > 0 && !strings.starts_with(args[0], "-") {
     len = parse.value<usize>(args[0]) catch 24
   }
-  pw := core.generate_password(arena, len, !has_flag(args, "--no-symbols")) catch {
+  pw := core.generate_password(len, !has_flag(args, "--no-symbols")) catch {
     console.eprintln("error: the system random number generator failed")
     return 1
   }

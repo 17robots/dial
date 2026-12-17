@@ -2,7 +2,6 @@
 
 use "core/parse"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -12,14 +11,14 @@ use core "../core"
 // Shows secrets that `dial server` generated itself. At a terminal they are printed.
 // Otherwise stdout is a log (systemd sends it to journald), so they go to a 0600 file
 // beside the state database and only its path is printed.
-fn deliver_init_secrets(arena: *mem.Arena, state_path: str, heading: str, text: str) {
+fn deliver_init_secrets(state_path: str, heading: str, text: str) in region {
   if terminal.is_attached(1) || state_path == ":memory:" {
     console.println("{}", heading)
     console.print("{}", text)
     return
   }
-  p := core.init_secrets_path(arena, state_path)
-  core.write_private_file(p, strings.format(arena, "{}\n{}", heading, text)) catch {
+  p := core.init_secrets_path(state_path)
+  core.write_private_file(p, strings.format("{}\n{}", heading, text)) catch {
     console.eprintln("warning: could not write '{}'; printing the secrets instead", p)
     console.println("{}", heading)
     console.print("{}", text)
@@ -30,7 +29,7 @@ fn deliver_init_secrets(arena: *mem.Arena, state_path: str, heading: str, text: 
   console.println("  Move them somewhere safe offline, then delete that file.")
 }
 
-fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_server(args: []const str) i32 in region {
   port_f := int_flag(args, "--port", 8200)
   if !port_f.ok { return 2 }
   if port_f.value < 0 || port_f.value > 65535 {
@@ -42,43 +41,43 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
   state_path := find_flag(args, "--state", ".dial/vault.db")
   dev_mode := has_flag(args, "--dev")
   // Secrets may come from the environment so they stay out of the process arguments.
-  root_override := find_flag(args, "--root-token", env_or(arena, "DIAL_ROOT_TOKEN", ""))
+  root_override := find_flag(args, "--root-token", env_or("DIAL_ROOT_TOKEN", ""))
   if root_override.len == 0 && dev_mode { root_override = "dial-dev-root" }
   ui_on := dev_mode
   for a in args {
     if a == "--ui" { ui_on = true }
     if a == "--no-ui" { ui_on = false }
   }
-  webhook := find_flag(args, "--audit-webhook", env_or(arena, "DIAL_AUDIT_WEBHOOK", ""))
-  auto_keyfile := find_flag(args, "--auto-unseal-keyfile", env_or(arena, "DIAL_AUTO_UNSEAL_KEYFILE", ""))
-  auto_tpm := has_flag(args, "--auto-unseal-tpm") || env_or(arena, "DIAL_AUTO_UNSEAL_TPM", "") == "1"
-  tpm_handle := find_flag(args, "--tpm-handle", env_or(arena, "DIAL_TPM_HANDLE", "0x81000001"))
+  webhook := find_flag(args, "--audit-webhook", env_or("DIAL_AUDIT_WEBHOOK", ""))
+  auto_keyfile := find_flag(args, "--auto-unseal-keyfile", env_or("DIAL_AUTO_UNSEAL_KEYFILE", ""))
+  auto_tpm := has_flag(args, "--auto-unseal-tpm") || env_or("DIAL_AUTO_UNSEAL_TPM", "") == "1"
+  tpm_handle := find_flag(args, "--tpm-handle", env_or("DIAL_TPM_HANDLE", "0x81000001"))
 
-  store := core.open_store(arena, state_path) catch {
+  store := core.open_store(state_path) catch {
     console.eprintln("error: failed to open dial store '{}'", state_path)
     return 1
   }
   defer core.close_store(&store)
 
   if auto_tpm || auto_keyfile.len > 0 {
-    boot := core.bootstrap_auto_unseal(arena, &store, auto_tpm, auto_keyfile, tpm_handle, root_override)
+    boot := core.bootstrap_auto_unseal(&store, auto_tpm, auto_keyfile, tpm_handle, root_override)
     if !boot.ok {
       console.eprintln("error: {}", boot.error)
       return 1
     }
     if boot.freshly_initialized {
-      sb := strings.Builder{ arena: arena }
+      sb: strings.Builder
       strings.push_format(&sb, "  Root Token     : {}\n", boot.root_token)
       for i in 0..boot.recovery_shares.len {
         strings.push_format(&sb, "  Recovery Share {}: {}\n", i + 1, boot.recovery_shares[i])
       }
-      deliver_init_secrets(arena, state_path, strings.format(arena, "dial auto-unseal ({}) initialized vault:", boot.mode), strings.text(&sb))
+      deliver_init_secrets(state_path, strings.format("dial auto-unseal ({}) initialized vault:", boot.mode), strings.text(&sb))
       console.println("  (Save recovery shares offline; subsequent reboots auto-unseal via {})", boot.mode)
     } else {
       console.println("dial: auto-unsealed via {} (barrier open, audit logged)", boot.mode)
     }
   } else if dev_mode && !store.initialized {
-    ir := core.init_vault(arena, &store, 1, 1, root_override) catch {
+    ir := core.init_vault(&store, 1, 1, root_override) catch {
       console.eprintln("error: dev init failed")
       return 1
     }
@@ -91,9 +90,9 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
     }
     saved := false
     if state_path != ":memory:" {
-      kp := core.dev_unseal_path(arena, state_path)
+      kp := core.dev_unseal_path(state_path)
       saved = true
-      core.write_private_file(kp, strings.format(arena, "{}\n", ir.shares[0])) catch {
+      core.write_private_file(kp, strings.format("{}\n", ir.shares[0])) catch {
         saved = false
         console.eprintln("warning: could not save the dev unseal key to '{}'; restarts will start sealed", kp)
       }
@@ -102,12 +101,12 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
     // Off a terminal (a service log) the key is shown only when no file holds it.
     if tty || !saved { console.println("  Unseal Key : {}", ir.shares[0]) }
   } else if dev_mode && store.initialized && store.sealed {
-    kp := core.dev_unseal_path(arena, state_path)
-    raw := fs.read_text_bounded(arena, kp, 4096) catch ""
+    kp := core.dev_unseal_path(state_path)
+    raw := fs.read_text_bounded(kp, 4096) catch ""
     if raw.len == 0 {
       console.eprintln("warning: dev vault is sealed and '{}' is missing; unseal it with `dial unseal`", kp)
     } else {
-      ok := core.unseal_vault_with_shares(arena, &store, [strings.trim(raw)]) catch false
+      ok := core.unseal_vault_with_shares(&store, [strings.trim(raw)]) catch false
       if ok {
         console.println("dial dev mode: unsealed from '{}'", kp)
         if root_override == "dial-dev-root" {
@@ -134,23 +133,23 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
   return 0
 }
 
-fn cmd_init(arena: *mem.Arena, args: []const str) i32 {
-  srv := resolve_server(arena, args)
+fn cmd_init(args: []const str) i32 in region {
+  srv := resolve_server(args)
   sn_s := find_flag(args, "--shares", "5")
   sn := parse.value<i64>(sn_s) catch {
     console.eprintln("error: --shares must be an integer")
     return 2
   }
-  body := strings.format(arena, "{{\"shares\":{}}}", sn)
+  body := strings.format("{{\"shares\":{}}}", sn)
   tk_s := find_flag(args, "--threshold", "")
   if tk_s.len > 0 {
     tk := parse.value<i64>(tk_s) catch {
       console.eprintln("error: --threshold must be an integer")
       return 2
     }
-    body = strings.format(arena, "{{\"shares\":{},\"threshold\":{}}}", sn, tk)
+    body = strings.format("{{\"shares\":{},\"threshold\":{}}}", sn, tk)
   }
-  resp := core.dial_api_request(arena, srv, "", "POST", "/v1/sys/init", body) catch {
+  resp := core.dial_api_request(srv, "", "POST", "/v1/sys/init", body) catch {
     console.eprintln("error: cannot reach dial server at {}", srv)
     return 1
   }
@@ -158,16 +157,16 @@ fn cmd_init(arena: *mem.Arena, args: []const str) i32 {
   return if resp.ok { 0 } else { 1 }
 }
 
-fn cmd_unseal(arena: *mem.Arena, args: []const str) i32 {
-  share := secret_arg(arena, args, 0, "value")
+fn cmd_unseal(args: []const str) i32 in region {
+  share := secret_arg(args, 0, "value")
   if share.error.len > 0 { return 2 }
   if !share.given {
     console.eprintln("usage: dial unseal <share | --value-env VAR | --value-file F|-> [--server URL]")
     return 2
   }
-  srv := resolve_server(arena, args)
-  body := strings.format(arena, "{{\"share\":{}}}", json.write_string(arena, strings.trim(share.value)))
-  resp := core.dial_api_request(arena, srv, "", "POST", "/v1/sys/unseal", body) catch {
+  srv := resolve_server(args)
+  body := strings.format("{{\"share\":{}}}", json.write_string(strings.trim(share.value)))
+  resp := core.dial_api_request(srv, "", "POST", "/v1/sys/unseal", body) catch {
     console.eprintln("error: cannot reach dial server at {}", srv)
     return 1
   }
@@ -175,10 +174,10 @@ fn cmd_unseal(arena: *mem.Arena, args: []const str) i32 {
   return if resp.ok { 0 } else { 1 }
 }
 
-fn cmd_seal(arena: *mem.Arena, args: []const str) i32 {
-  srv := resolve_server(arena, args)
-  tok := resolve_token(arena, args)
-  resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/sys/seal", "{}") catch {
+fn cmd_seal(args: []const str) i32 in region {
+  srv := resolve_server(args)
+  tok := resolve_token(args)
+  resp := core.dial_api_request(srv, tok, "POST", "/v1/sys/seal", "{}") catch {
     console.eprintln("error: cannot reach dial server at {}", srv)
     return 1
   }
@@ -186,9 +185,9 @@ fn cmd_seal(arena: *mem.Arena, args: []const str) i32 {
   return if resp.ok { 0 } else { 1 }
 }
 
-fn cmd_status(arena: *mem.Arena, args: []const str) i32 {
-  srv := resolve_server(arena, args)
-  resp := core.dial_api_request(arena, srv, "", "GET", "/v1/sys/health", "") catch {
+fn cmd_status(args: []const str) i32 in region {
+  srv := resolve_server(args)
+  resp := core.dial_api_request(srv, "", "GET", "/v1/sys/health", "") catch {
     console.eprintln("error: cannot reach dial server at {}", srv)
     return 1
   }
@@ -196,28 +195,28 @@ fn cmd_status(arena: *mem.Arena, args: []const str) i32 {
   return if resp.ok { 0 } else { 1 }
 }
 
-fn cmd_transit(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_transit(args: []const str) i32 in region {
   if args.len < 2 {
     console.eprintln("usage: dial transit create|encrypt|decrypt|rotate|rewrap <key> [value]")
     return 2
   }
   sub := args[0]
   key_name := args[1]
-  srv := resolve_server(arena, args)
-  tok := resolve_token(arena, args)
+  srv := resolve_server(args)
+  tok := resolve_token(args)
   if sub == "create" {
     kt := find_flag(args, "--type", "chacha20-poly1305")
-    body := strings.format(arena, "{{\"type\":{}}}", json.write_string(arena, kt))
-    resp := core.dial_api_request(arena, srv, tok, "POST", strings.format(arena, "/v1/transit/keys/{}", enc(arena, key_name)), body) catch { return 1 }
+    body := strings.format("{{\"type\":{}}}", json.write_string(kt))
+    resp := core.dial_api_request(srv, tok, "POST", strings.format("/v1/transit/keys/{}", enc(key_name)), body) catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "rotate" {
-    resp := core.dial_api_request(arena, srv, tok, "POST", strings.format(arena, "/v1/transit/keys/{}/rotate", enc(arena, key_name)), "{}") catch { return 1 }
+    resp := core.dial_api_request(srv, tok, "POST", strings.format("/v1/transit/keys/{}/rotate", enc(key_name)), "{}") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
-  tv := secret_arg(arena, args, 2, "value")
+  tv := secret_arg(args, 2, "value")
   if tv.error.len > 0 { return 2 }
   if !tv.given {
     console.eprintln("usage: dial transit {} <key> <value | --value-env VAR | --value-file F|->", sub)
@@ -225,38 +224,38 @@ fn cmd_transit(arena: *mem.Arena, args: []const str) i32 {
   }
   val := tv.value
   if sub == "encrypt" {
-    body := strings.format(arena, "{{\"plaintext\":{}}}", json.write_string(arena, core.b64_encode(arena, val)))
-    resp := core.dial_api_request(arena, srv, tok, "POST", strings.format(arena, "/v1/transit/encrypt/{}", enc(arena, key_name)), body) catch { return 1 }
+    body := strings.format("{{\"plaintext\":{}}}", json.write_string(core.b64_encode(val)))
+    resp := core.dial_api_request(srv, tok, "POST", strings.format("/v1/transit/encrypt/{}", enc(key_name)), body) catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "decrypt" || sub == "rewrap" {
-    body := strings.format(arena, "{{\"ciphertext\":{}}}", json.write_string(arena, val))
-    resp := core.dial_api_request(arena, srv, tok, "POST", strings.format(arena, "/v1/transit/{}/{}", sub, enc(arena, key_name)), body) catch { return 1 }
+    body := strings.format("{{\"ciphertext\":{}}}", json.write_string(val))
+    resp := core.dial_api_request(srv, tok, "POST", strings.format("/v1/transit/{}/{}", sub, enc(key_name)), body) catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   return 2
 }
 
-fn cmd_pki(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_pki(args: []const str) i32 in region {
   if args.len < 1 {
     console.eprintln("usage: dial pki init|ca|issue|certs|revoke ...")
     return 2
   }
   sub := args[0]
-  srv := resolve_server(arena, args)
-  tok := resolve_token(arena, args)
+  srv := resolve_server(args)
+  tok := resolve_token(args)
   if sub == "init" {
     cn := find_flag(args, "--cn", "Dial Internal Root CA")
     force_s := if has_flag(args, "--force") { "true" } else { "false" }
-    body := strings.format(arena, "{{\"common_name\":{},\"force\":{}}}", json.write_string(arena, cn), force_s)
-    resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/pki/init", body) catch { return 1 }
+    body := strings.format("{{\"common_name\":{},\"force\":{}}}", json.write_string(cn), force_s)
+    resp := core.dial_api_request(srv, tok, "POST", "/v1/pki/init", body) catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "ca" {
-    resp := core.dial_api_request(arena, srv, tok, "GET", "/v1/pki/ca", "") catch { return 1 }
+    resp := core.dial_api_request(srv, tok, "GET", "/v1/pki/ca", "") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
@@ -266,24 +265,24 @@ fn cmd_pki(arena: *mem.Arena, args: []const str) i32 {
     ttl_f := int_flag(args, "--ttl", 86400)
     if !ttl_f.ok { return 2 }
     ttl := ttl_f.value
-    body := strings.format(arena, "{{\"common_name\":{},\"ttl_secs\":{}}}", json.write_string(arena, cn), ttl)
-    resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/pki/issue", body) catch { return 1 }
+    body := strings.format("{{\"common_name\":{},\"ttl_secs\":{}}}", json.write_string(cn), ttl)
+    resp := core.dial_api_request(srv, tok, "POST", "/v1/pki/issue", body) catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "certs" {
-    resp := core.dial_api_request(arena, srv, tok, "GET", "/v1/pki/certs", "") catch { return 1 }
+    resp := core.dial_api_request(srv, tok, "GET", "/v1/pki/certs", "") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   return 2
 }
 
-fn cmd_token(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_token(args: []const str) i32 in region {
   if args.len < 1 { return 2 }
   sub := args[0]
-  srv := resolve_server(arena, args)
-  tok := resolve_token(arena, args)
+  srv := resolve_server(args)
+  tok := resolve_token(args)
   if sub == "create" {
     // Without --subject the server gives the token a subject of its own ("tok-<id>").
     subj := find_flag(args, "--subject", "")
@@ -292,26 +291,26 @@ fn cmd_token(arena: *mem.Arena, args: []const str) i32 {
     if !ttl_f.ok { return 2 }
     ttl := ttl_f.value
     shared_s := if has_flag(args, "--shared-subject") { "true" } else { "false" }
-    body := strings.format(arena, "{{\"subject\":{},\"policies\":{},\"ttl_secs\":{},\"shared_subject\":{}}}", json.write_string(arena, subj), json.write_string(arena, pols), ttl, shared_s)
-    resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/auth/token/create", body) catch { return 1 }
+    body := strings.format("{{\"subject\":{},\"policies\":{},\"ttl_secs\":{},\"shared_subject\":{}}}", json.write_string(subj), json.write_string(pols), ttl, shared_s)
+    resp := core.dial_api_request(srv, tok, "POST", "/v1/auth/token/create", body) catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "list" {
-    resp := core.dial_api_request(arena, srv, tok, "GET", "/v1/auth/tokens", "") catch { return 1 }
+    resp := core.dial_api_request(srv, tok, "GET", "/v1/auth/tokens", "") catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "revoke" && args.len >= 2 {
-    body := strings.format(arena, "{{\"id\":{}}}", json.write_string(arena, args[1]))
-    resp := core.dial_api_request(arena, srv, tok, "POST", "/v1/auth/token/revoke", body) catch { return 1 }
+    body := strings.format("{{\"id\":{}}}", json.write_string(args[1]))
+    resp := core.dial_api_request(srv, tok, "POST", "/v1/auth/token/revoke", body) catch { return 1 }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   return 2
 }
 
-fn cmd_audit(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_audit(args: []const str) i32 in region {
   // Offline check of a (sealed) database file: links, legacy hashes and head position only.
   state := find_flag(args, "--state", "")
   if state.len > 0 && has_flag(args, "--verify") {
@@ -320,19 +319,19 @@ fn cmd_audit(arena: *mem.Arena, args: []const str) i32 {
       return 1
     }
     // Read-only: verifying never changes the file, and works on a read-only copy.
-    store := core.open_store_read_only(arena, state) catch {
+    store := core.open_store_read_only(state) catch {
       console.eprintln("error: failed to open dial store '{}' read-only", state)
       return 1
     }
     defer core.close_store(&store)
-    vr := core.verify_audit_chain(arena, &store)
-    console.println("{}", core.audit_verify_json(arena, &vr))
+    vr := core.verify_audit_chain(&store)
+    console.println("{}", core.audit_verify_json(&vr))
     return if vr.ok { 0 } else { 1 }
   }
-  srv := resolve_server(arena, args)
-  tok := resolve_token(arena, args)
+  srv := resolve_server(args)
+  tok := resolve_token(args)
   path := if has_flag(args, "--verify") { "/v1/audit/verify" } else { "/v1/audit" }
-  resp := core.dial_api_request(arena, srv, tok, "GET", path, "") catch { return 1 }
+  resp := core.dial_api_request(srv, tok, "GET", path, "") catch { return 1 }
   console.println("{}", resp.body)
   return if resp.ok { 0 } else { 1 }
 }

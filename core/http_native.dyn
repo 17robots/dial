@@ -2,7 +2,6 @@
 
 use kit "../deps/kit"
 use "core/io"
-use "heap/mem"
 use "heap/strings"
 use "std/net/http"
 
@@ -14,15 +13,14 @@ pub struct NativeHttpResp {
 }
 
 pub fn native_http_do(
-  arena: *mem.Arena,
   method: str,
   url: str,
   headers: []const http.Header,
   body: []const u8,
   tls_verify: bool,
   timeout_secs: i64,
-) NativeHttpResp!io.IoErr {
-  resp := try kit.http_do(arena, method, url, headers, body, tls_verify, timeout_secs)
+) NativeHttpResp!io.IoErr in region {
+  resp := try kit.http_do(method, url, headers, body, tls_verify, timeout_secs)
   return .{
     status: resp.status,
     raw: resp.raw,
@@ -32,20 +30,19 @@ pub fn native_http_do(
 }
 
 pub fn dial_api_request(
-  arena: *mem.Arena,
   server_url: str,
   token: str,
   method: str,
   path: str,
   body: str,
-) NativeHttpResp!io.IoErr {
+) NativeHttpResp!io.IoErr in region {
   base := strings.trim(server_url)
   for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
-  url := strings.format(arena, "{}{}", base, path)
+  url := strings.format("{}{}", base, path)
   hdrs: [3]http.Header
   hn: usize = 0
   if token.len > 0 {
-    hdrs[hn] = .{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) }
+    hdrs[hn] = .{ name: "Authorization", value: strings.format("Bearer {}", token) }
     hn += 1
     hdrs[hn] = .{ name: "X-Vault-Token", value: token }
     hn += 1
@@ -54,5 +51,5 @@ pub fn dial_api_request(
     hdrs[hn] = .{ name: "Content-Type", value: "application/json" }
     hn += 1
   }
-  return try native_http_do(arena, method, url, hdrs[..hn], body, true, 30)
+  return try native_http_do(method, url, hdrs[..hn], body, true, 30)
 }

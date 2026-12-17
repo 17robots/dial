@@ -3,7 +3,6 @@
 // Fewer than K shares reveal zero information-theoretic bits about the master key.
 
 use "core/io"
-use "heap/mem"
 use "heap/strings"
 use "std/crypto/random"
 
@@ -54,42 +53,51 @@ fn poly_eval(coeffs: []const u8, x: u8) u8 {
 
 // Splits a 32-byte master key into `shares_n` shares with reconstruction threshold `threshold_k` (1 <= k <= n <= 255).
 // Format: `dial-share-v1:<x_u8>:<64-char-hex-y>`
-pub fn shamir_split(arena: *mem.Arena, secret: *const [32]u8, shares_n: u8, threshold_k: u8) []str!io.IoErr {
+pub fn shamir_split(secret: *const [32]u8, shares_n: u8, threshold_k: u8) []str!io.IoErr in region out {
   if shares_n < 1 || threshold_k < 1 || threshold_k > shares_n { fail .InvalidInput }
   n_len: usize = shares_n
-  out := mem.push_array<str>(arena, n_len)
+  shares := #alloc([]str, n_len)
   // For k == 1 (homelab single-key split), every share carries the raw key at x=1..n
   if threshold_k == 1 {
-    hex_k := hex_encode(arena, secret.*[..])
-    // Count in usize: with a u8 counter, `shares_n + 1` wraps to 0 at 255 shares.
-    for s in 0..n_len {
-      out[s] = strings.format(arena, "dial-share-v1:{}:{}", s + 1, hex_k)
+    region scratch {
+      hex_k := hex_encode(secret.*[..])
+      // Count in usize: with a u8 counter, `shares_n + 1` wraps to 0 at 255 shares.
+      in out {
+        for s in 0..n_len {
+          shares[s] = strings.format("dial-share-v1:{}:{}", s + 1, hex_k)
+        }
+      }
     }
-    return out
+    return shares
   }
 
   k_len: usize = threshold_k
   // Build one random degree-(k-1) polynomial per secret byte
-  polys := mem.push_bytes(arena, 32 * k_len)
-  rand_coeffs := mem.push_bytes(arena, 32 * (k_len - 1))
-  random.fill(rand_coeffs) catch { fail .InvalidInput }
-  for byte_i in 0..32 {
-    polys[byte_i * k_len] = secret.*[byte_i]
-    for c in 1..k_len {
-      polys[byte_i * k_len + c] = rand_coeffs[byte_i * (k_len - 1) + (c - 1)]
-    }
-  }
-
-  for s in 0..n_len {
-    x: u8 = #cast(u8, s + 1)
-    y_buf: [32]u8
+  region scratch {
+    polys := #alloc([]u8, 32 * k_len)
+    rand_coeffs := #alloc([]u8, 32 * (k_len - 1))
+    random.fill(rand_coeffs) catch { fail .InvalidInput }
     for byte_i in 0..32 {
-      coeffs := polys[byte_i * k_len..(byte_i + 1) * k_len]
-      y_buf[byte_i] = poly_eval(coeffs, x)
+      polys[byte_i * k_len] = secret.*[byte_i]
+      for c in 1..k_len {
+        polys[byte_i * k_len + c] = rand_coeffs[byte_i * (k_len - 1) + (c - 1)]
+      }
     }
-    out[s] = strings.format(arena, "dial-share-v1:{}:{}", x, hex_encode(arena, y_buf[..]))
+
+    for s in 0..n_len {
+      x: u8 = #cast(u8, s + 1)
+      y_buf: [32]u8
+      for byte_i in 0..32 {
+        coeffs := polys[byte_i * k_len..(byte_i + 1) * k_len]
+        y_buf[byte_i] = poly_eval(coeffs, x)
+      }
+      y_hex := hex_encode(y_buf[..])
+      in out {
+        shares[s] = strings.format("dial-share-v1:{}:{}", x, y_hex)
+      }
+    }
   }
-  return out
+  return shares
 }
 
 pub struct ParsedShare {
@@ -121,38 +129,40 @@ pub fn parse_shamir_share(s: str) ParsedShare!io.IoErr {
 }
 
 // Reconstructs a 32-byte master key from K distinct Shamir shares using Lagrange interpolation at x = 0.
-pub fn shamir_combine(arena: *mem.Arena, share_strs: []const str) [32]u8!io.IoErr {
+pub fn shamir_combine(share_strs: []const str) [32]u8!io.IoErr {
   if share_strs.len == 0 { fail .InvalidInput }
-  parsed := mem.push_array<ParsedShare>(arena, share_strs.len)
-  for i in 0..share_strs.len {
-    p := try parse_shamir_share(share_strs[i])
-    for j in 0..i {
-      if parsed[j].x == p.x { fail .InvalidInput }
+  region {
+    parsed := #alloc([]ParsedShare, share_strs.len)
+    for i in 0..share_strs.len {
+      p := try parse_shamir_share(share_strs[i])
+      for j in 0..i {
+        if parsed[j].x == p.x { fail .InvalidInput }
+      }
+      parsed[i] = p
     }
-    parsed[i] = p
-  }
-  if parsed.len == 1 { return parsed[0].y }
+    if parsed.len == 1 { return parsed[0].y }
 
-  // Precompute Lagrange basis weights L_i(0) = prod_{j != i} (x_j / (x_j ^ x_i))
-  weights := mem.push_bytes(arena, parsed.len)
-  for i in 0..parsed.len {
-    num: u8 = 1
-    den: u8 = 1
-    for j in 0..parsed.len {
-      if i == j { continue }
-      num = gf_mul(num, parsed[j].x)
-      den = gf_mul(den, parsed[j].x ^ parsed[i].x)
-    }
-    weights[i] = gf_div(num, den)
-  }
-
-  secret: [32]u8
-  for byte_i in 0..32 {
-    acc: u8 = 0
+    // Precompute Lagrange basis weights L_i(0) = prod_{j != i} (x_j / (x_j ^ x_i))
+    weights := #alloc([]u8, parsed.len)
     for i in 0..parsed.len {
-      acc ^= gf_mul(parsed[i].y[byte_i], weights[i])
+      num: u8 = 1
+      den: u8 = 1
+      for j in 0..parsed.len {
+        if i == j { continue }
+        num = gf_mul(num, parsed[j].x)
+        den = gf_mul(den, parsed[j].x ^ parsed[i].x)
+      }
+      weights[i] = gf_div(num, den)
     }
-    secret[byte_i] = acc
+
+    secret: [32]u8
+    for byte_i in 0..32 {
+      acc: u8 = 0
+      for i in 0..parsed.len {
+        acc ^= gf_mul(parsed[i].y[byte_i], weights[i])
+      }
+      secret[byte_i] = acc
+    }
+    return secret
   }
-  return secret
 }

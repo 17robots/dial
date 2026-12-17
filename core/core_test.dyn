@@ -10,7 +10,6 @@
 use "core/bytes"
 use "core/io"
 use atomic "core/sync/atomic"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/net"
@@ -22,381 +21,377 @@ use "std/thread/posix"
 use sq "vendor/sqlite"
 
 fn test_shamir_secret_sharing_5_of_3() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  secret := generate_key32() catch {
-    testing.expect(false, "generate_key32 failed")
-    return
-  }
-  shares := shamir_split(arena, &secret, 5, 3) catch {
-    testing.expect(false, "shamir_split failed")
-    return
-  }
-  testing.expect(shares.len == 5, "5 shares generated")
+  region {
+    secret := generate_key32() catch {
+      testing.expect(false, "generate_key32 failed")
+      return
+    }
+    shares := shamir_split(&secret, 5, 3) catch {
+      testing.expect(false, "shamir_split failed")
+      return
+    }
+    testing.expect(shares.len == 5, "5 shares generated")
 
-  // Reconstruct from shares {0, 2, 4}
-  rec1 := shamir_combine(arena, [shares[0], shares[2], shares[4]]) catch {
-    testing.expect(false, "shamir_combine sub1 failed")
-    return
-  }
-  testing.expect(constant_time_equal(rec1[..], secret[..]), "subset {1,3,5} reconstructs exact 32-byte key")
+    // Reconstruct from shares {0, 2, 4}
+    rec1 := shamir_combine([shares[0], shares[2], shares[4]]) catch {
+      testing.expect(false, "shamir_combine sub1 failed")
+      return
+    }
+    testing.expect(constant_time_equal(rec1[..], secret[..]), "subset {1,3,5} reconstructs exact 32-byte key")
 
-  // Reconstruct from shares {1, 3, 4}
-  rec2 := shamir_combine(arena, [shares[1], shares[3], shares[4]]) catch {
-    testing.expect(false, "shamir_combine sub2 failed")
-    return
-  }
-  testing.expect(constant_time_equal(rec2[..], secret[..]), "subset {2,4,5} reconstructs exact 32-byte key")
+    // Reconstruct from shares {1, 3, 4}
+    rec2 := shamir_combine([shares[1], shares[3], shares[4]]) catch {
+      testing.expect(false, "shamir_combine sub2 failed")
+      return
+    }
+    testing.expect(constant_time_equal(rec2[..], secret[..]), "subset {2,4,5} reconstructs exact 32-byte key")
 
-  // Only 2 shares (< threshold 3) MUST NOT reconstruct the secret
-  rec_bad := shamir_combine(arena, [shares[0], shares[1]]) catch {
-    testing.expect(false, "combine 2")
-    return
+    // Only 2 shares (< threshold 3) MUST NOT reconstruct the secret
+    rec_bad := shamir_combine([shares[0], shares[1]]) catch {
+      testing.expect(false, "combine 2")
+      return
+    }
+    testing.expect(!constant_time_equal(rec_bad[..], secret[..]), "fewer than K shares cannot recover master key")
   }
-  testing.expect(!constant_time_equal(rec_bad[..], secret[..]), "fewer than K shares cannot recover master key")
 }
 
 fn test_rfc6238_totp_and_otpauth() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
+    // Official RFC 6238 SHA-1 test vector: key = "12345678901234567890" -> Base32 "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    // At t = 59s -> 8-digit 94287082 -> 6-digit "287082"!
+    tc1 := totp_at("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59) catch {
+      testing.expect(false, "totp_at failed")
+      return
+    }
+    testing.expect(tc1.code == "287082", "RFC 6238 t=59s vector matches 287082")
 
-  // Official RFC 6238 SHA-1 test vector: key = "12345678901234567890" -> Base32 "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-  // At t = 59s -> 8-digit 94287082 -> 6-digit "287082"!
-  tc1 := totp_at(arena, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59) catch {
-    testing.expect(false, "totp_at failed")
-    return
+    // At t = 1111111109s -> 8-digit 07081804 -> 6-digit "081804"
+    tc2 := totp_at("otpauth://totp/GitHub:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=GitHub", 1111111109) catch {
+      testing.expect(false, "totp_at otpauth failed")
+      return
+    }
+    testing.expect(tc2.code == "081804", "RFC 6238 otpauth URI t=1111111109s matches 081804")
   }
-  testing.expect(tc1.code == "287082", "RFC 6238 t=59s vector matches 287082")
-
-  // At t = 1111111109s -> 8-digit 07081804 -> 6-digit "081804"
-  tc2 := totp_at(arena, "otpauth://totp/GitHub:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=GitHub", 1111111109) catch {
-    testing.expect(false, "totp_at otpauth failed")
-    return
-  }
-  testing.expect(tc2.code == "081804", "RFC 6238 otpauth URI t=1111111109s matches 081804")
 }
 
 fn test_pki_ed25519_ca_and_x509_validation() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
+    ca := pki_generate_ca("default", "Dial Homelab Root CA", 3650) catch {
+      testing.expect(false, "pki_generate_ca failed")
+      return
+    }
+    testing.expect(strings.contains(ca.cert_pem, "BEGIN CERTIFICATE"), "CA PEM generated")
 
-  ca := pki_generate_ca(arena, "default", "Dial Homelab Root CA", 3650) catch {
-    testing.expect(false, "pki_generate_ca failed")
-    return
+    leaf := pki_issue_cert(ca.common_name, ca.cert_pem, &ca.private_key_seed, 2, "api.home.arpa", ["api.home.arpa", "vault.home.arpa"], 3600) catch {
+      testing.expect(false, "pki_issue_cert failed")
+      return
+    }
+    testing.expect(strings.contains(leaf.cert_pem, "BEGIN CERTIFICATE") && strings.contains(leaf.key_pem, "BEGIN PRIVATE KEY"), "leaf cert+key PEM generated")
+
+    now := now_unix_secs()
+    testing.expect(pki_verify_leaf_der(leaf.cert_der, ca.cert_der, "api.home.arpa", now), "x509.validate accepts leaf for SAN api.home.arpa")
+    testing.expect(pki_verify_leaf_der(leaf.cert_der, ca.cert_der, "vault.home.arpa", now), "x509.validate accepts leaf for SAN vault.home.arpa")
+    testing.expect(!pki_verify_leaf_der(leaf.cert_der, ca.cert_der, "evil.example.com", now), "x509.validate rejects wrong hostname")
   }
-  testing.expect(strings.contains(ca.cert_pem, "BEGIN CERTIFICATE"), "CA PEM generated")
-
-  leaf := pki_issue_cert(arena, ca.common_name, ca.cert_pem, &ca.private_key_seed, 2, "api.home.arpa", ["api.home.arpa", "vault.home.arpa"], 3600) catch {
-    testing.expect(false, "pki_issue_cert failed")
-    return
-  }
-  testing.expect(strings.contains(leaf.cert_pem, "BEGIN CERTIFICATE") && strings.contains(leaf.key_pem, "BEGIN PRIVATE KEY"), "leaf cert+key PEM generated")
-
-  now := now_unix_secs()
-  testing.expect(pki_verify_leaf_der(leaf.cert_der, ca.cert_der, "api.home.arpa", now), "x509.validate accepts leaf for SAN api.home.arpa")
-  testing.expect(pki_verify_leaf_der(leaf.cert_der, ca.cert_der, "vault.home.arpa", now), "x509.validate accepts leaf for SAN vault.home.arpa")
-  testing.expect(!pki_verify_leaf_der(leaf.cert_der, ca.cert_der, "evil.example.com", now), "x509.validate rejects wrong hostname")
 }
 
 fn test_vault_seal_unseal_kv_transit_personal_and_audit() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
+    store := open_store(":memory:") catch {
+      testing.expect(false, "open_store failed")
+      return
+    }
+    defer close_store(&store)
 
-  store := open_store(arena, ":memory:") catch {
-    testing.expect(false, "open_store failed")
-    return
+    // 1. Init with 5-of-3 Shamir shares, seal, and unseal with subset
+    ir := init_vault(&store, 5, 3, "") catch {
+      testing.expect(false, "init_vault failed")
+      return
+    }
+    testing.expect(!store.sealed && ir.shares.len == 5 && ir.root_token.len > 10, "vault initialized")
+    seal_vault(&store)
+    testing.expect(store.sealed, "vault sealed")
+
+    // Sealed vault MUST reject KV writes
+    v_sealed := kv_put(&store, "prod", "db_pass", "s3cr3t", 0, "root") catch 0
+    testing.expect(v_sealed == 0, "sealed vault rejects kv_put")
+
+    unsealed := unseal_vault_with_shares(&store, [ir.shares[0], ir.shares[2], ir.shares[4]]) catch false
+    testing.expect(unsealed && !store.sealed, "vault unsealed with 3-of-5 Shamir shares")
+
+    // 2. Versioned KV v2
+    v1 := kv_put(&store, "prod", "api/db_url", "postgres://v1", 0, "root") catch 0
+    v2 := kv_put(&store, "prod", "api/db_url", "postgres://v2", 0, "root") catch 0
+    testing.expect(v1 == 1 && v2 == 2, "KV versions increment")
+    r_latest := kv_get(&store, "prod", "api/db_url", 0) catch .{}
+    r_v1 := kv_get(&store, "prod", "api/db_url", 1) catch .{}
+    testing.expect(r_latest.value == "postgres://v2" && r_v1.value == "postgres://v1", "KV latest & historical version read")
+
+    // 3. Vault-compatible Transit KMS encrypt -> rotate -> rewrap -> decrypt + Ed25519 sign/verify
+    pt_b64 := b64_encode("desk-cluster-master-key-32bytes!")
+    enc1 := transit_encrypt(&store, "desk-kek", pt_b64) catch .{}
+    testing.expect(strings.starts_with(enc1.ciphertext, "vault:v1:") && enc1.key_version == 1, "transit v1 encrypt")
+    rot := transit_rotate_key(&store, "desk-kek") catch .{}
+    testing.expect(rot.latest_version == 2, "transit rotated to v2")
+    enc2 := transit_rewrap(&store, "desk-kek", enc1.ciphertext) catch .{}
+    testing.expect(strings.starts_with(enc2.ciphertext, "vault:v2:") && enc2.key_version == 2, "transit rewrap to v2")
+    dec := transit_decrypt(&store, "desk-kek", enc2.ciphertext) catch ""
+    testing.expect(dec == pt_b64, "transit decrypt matches original plaintext")
+
+    _ = transit_create_key(&store, "signing-key", "ed25519") catch .{}
+    msg_b64 := b64_encode("release-payload")
+    sig := transit_sign(&store, "signing-key", msg_b64) catch ""
+    testing.expect(transit_verify(&store, "signing-key", msg_b64, sig) catch false, "transit Ed25519 verify ok")
+
+    // 4. Personal Password + TOTP Vault
+    item_id := vault_upsert_item(&store, &.{
+      owner: "root",
+      title: "GitHub",
+      username: "alice",
+      url: "https://github.com",
+      folder: "Dev",
+      secret: "hunter2-ultra-secret",
+      totp_secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+    }, false) catch ""
+    got_it := vault_get_item(&store, item_id, "root", false) catch .{}
+    testing.expect(got_it.secret == "hunter2-ultra-secret" && got_it.totp_secret.len > 0, "personal vault roundtrip")
+
+    // 5. SOPS-style in-place DCF encryption
+    dcf_src := "// homelab secrets\ndb_password = \"super-secret-123\"\napi_key = \"sk_live_999\"\n"
+    dcf_enc := sops_encrypt_dcf(&store.master_key, dcf_src) catch ""
+    testing.expect(strings.contains(dcf_enc, "ENC[dial-v1:") && !strings.contains(dcf_enc, "super-secret-123"), "SOPS encrypts values while preserving keys/comments")
+    dcf_dec := sops_decrypt_dcf(&store.master_key, dcf_enc) catch ""
+    testing.expect(dcf_dec == dcf_src, "SOPS decrypt restores exact original DCF")
+
+    // 6. Tamper-evident keyed audit chain + tamper detection
+    record_audit(&store, "alice", "kv_read", "prod/api/db_url", "ok", "v2") catch {}
+    vr_ok := verify_audit_chain(&store)
+    testing.expect(vr_ok.ok && vr_ok.checked >= 3, vr_ok.error)
+    sq.execute_str(store.db, "UPDATE audit_log SET detail = 'tampered' WHERE id = 2;") catch {}
+    vr_bad := verify_audit_chain(&store)
+    testing.expect(!vr_bad.ok && vr_bad.broken_id == 2, "audit tamper detected at id 2")
+
+    // 7. Embedded Web UI integrity
+    testing.expect(DialWebUiHtml.len > 6000 && bytes.contains(DialWebUiHtml, "/v1/vault/items") && bytes.contains(DialWebUiHtml, "/v1/transit/"), "embedded Web UI intact")
+    testing.expect(!bytes.contains(DialWebUiHtml, "homelab") && !bytes.contains(DialWebUiHtml, "cloudlab"), "no hardcoded personal presets in Web UI")
+    testing.expect(!bytes.contains(DialWebUiHtml, "confirm("), "no blocking window.confirm in Web UI")
+    testing.expect(bytes.contains(DialWebUiHtml, "KitUI.initShortcuts") && bytes.contains(DialWebUiHtml, "KitUI.confirmInline") && bytes.contains(DialWebUiHtml, "data-closable") && bytes.contains(DialWebUiHtml, "data-shortcut-search"), "KitUI v0.8.1 interactions wired")
   }
-  defer close_store(&store)
-
-  // 1. Init with 5-of-3 Shamir shares, seal, and unseal with subset
-  ir := init_vault(arena, &store, 5, 3, "") catch {
-    testing.expect(false, "init_vault failed")
-    return
-  }
-  testing.expect(!store.sealed && ir.shares.len == 5 && ir.root_token.len > 10, "vault initialized")
-  seal_vault(&store)
-  testing.expect(store.sealed, "vault sealed")
-
-  // Sealed vault MUST reject KV writes
-  v_sealed := kv_put(arena, &store, "prod", "db_pass", "s3cr3t", 0, "root") catch 0
-  testing.expect(v_sealed == 0, "sealed vault rejects kv_put")
-
-  unsealed := unseal_vault_with_shares(arena, &store, [ir.shares[0], ir.shares[2], ir.shares[4]]) catch false
-  testing.expect(unsealed && !store.sealed, "vault unsealed with 3-of-5 Shamir shares")
-
-  // 2. Versioned KV v2
-  v1 := kv_put(arena, &store, "prod", "api/db_url", "postgres://v1", 0, "root") catch 0
-  v2 := kv_put(arena, &store, "prod", "api/db_url", "postgres://v2", 0, "root") catch 0
-  testing.expect(v1 == 1 && v2 == 2, "KV versions increment")
-  r_latest := kv_get(arena, &store, "prod", "api/db_url", 0) catch .{}
-  r_v1 := kv_get(arena, &store, "prod", "api/db_url", 1) catch .{}
-  testing.expect(r_latest.value == "postgres://v2" && r_v1.value == "postgres://v1", "KV latest & historical version read")
-
-  // 3. Vault-compatible Transit KMS encrypt -> rotate -> rewrap -> decrypt + Ed25519 sign/verify
-  pt_b64 := b64_encode(arena, "desk-cluster-master-key-32bytes!")
-  enc1 := transit_encrypt(arena, &store, "desk-kek", pt_b64) catch .{}
-  testing.expect(strings.starts_with(enc1.ciphertext, "vault:v1:") && enc1.key_version == 1, "transit v1 encrypt")
-  rot := transit_rotate_key(arena, &store, "desk-kek") catch .{}
-  testing.expect(rot.latest_version == 2, "transit rotated to v2")
-  enc2 := transit_rewrap(arena, &store, "desk-kek", enc1.ciphertext) catch .{}
-  testing.expect(strings.starts_with(enc2.ciphertext, "vault:v2:") && enc2.key_version == 2, "transit rewrap to v2")
-  dec := transit_decrypt(arena, &store, "desk-kek", enc2.ciphertext) catch ""
-  testing.expect(dec == pt_b64, "transit decrypt matches original plaintext")
-
-  _ = transit_create_key(arena, &store, "signing-key", "ed25519") catch .{}
-  msg_b64 := b64_encode(arena, "release-payload")
-  sig := transit_sign(arena, &store, "signing-key", msg_b64) catch ""
-  testing.expect(transit_verify(arena, &store, "signing-key", msg_b64, sig) catch false, "transit Ed25519 verify ok")
-
-  // 4. Personal Password + TOTP Vault
-  item_id := vault_upsert_item(arena, &store, &.{
-    owner: "root",
-    title: "GitHub",
-    username: "alice",
-    url: "https://github.com",
-    folder: "Dev",
-    secret: "hunter2-ultra-secret",
-    totp_secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
-  }, false) catch ""
-  got_it := vault_get_item(arena, &store, item_id, "root", false) catch .{}
-  testing.expect(got_it.secret == "hunter2-ultra-secret" && got_it.totp_secret.len > 0, "personal vault roundtrip")
-
-  // 5. SOPS-style in-place DCF encryption
-  dcf_src := "// homelab secrets\ndb_password = \"super-secret-123\"\napi_key = \"sk_live_999\"\n"
-  dcf_enc := sops_encrypt_dcf(arena, &store.master_key, dcf_src) catch ""
-  testing.expect(strings.contains(dcf_enc, "ENC[dial-v1:") && !strings.contains(dcf_enc, "super-secret-123"), "SOPS encrypts values while preserving keys/comments")
-  dcf_dec := sops_decrypt_dcf(arena, &store.master_key, dcf_enc) catch ""
-  testing.expect(dcf_dec == dcf_src, "SOPS decrypt restores exact original DCF")
-
-  // 6. Tamper-evident keyed audit chain + tamper detection
-  record_audit(arena, &store, "alice", "kv_read", "prod/api/db_url", "ok", "v2") catch {}
-  vr_ok := verify_audit_chain(arena, &store)
-  testing.expect(vr_ok.ok && vr_ok.checked >= 3, vr_ok.error)
-  sq.execute_str(store.db, "UPDATE audit_log SET detail = 'tampered' WHERE id = 2;") catch {}
-  vr_bad := verify_audit_chain(arena, &store)
-  testing.expect(!vr_bad.ok && vr_bad.broken_id == 2, "audit tamper detected at id 2")
-
-  // 7. Embedded Web UI integrity
-  testing.expect(DialWebUiHtml.len > 6000 && bytes.contains(DialWebUiHtml, "/v1/vault/items") && bytes.contains(DialWebUiHtml, "/v1/transit/"), "embedded Web UI intact")
-  testing.expect(!bytes.contains(DialWebUiHtml, "homelab") && !bytes.contains(DialWebUiHtml, "cloudlab"), "no hardcoded personal presets in Web UI")
-  testing.expect(!bytes.contains(DialWebUiHtml, "confirm("), "no blocking window.confirm in Web UI")
-  testing.expect(bytes.contains(DialWebUiHtml, "KitUI.initShortcuts") && bytes.contains(DialWebUiHtml, "KitUI.confirmInline") && bytes.contains(DialWebUiHtml, "data-closable") && bytes.contains(DialWebUiHtml, "data-shortcut-search"), "KitUI v0.8.1 interactions wired")
 }
 
 fn test_auto_unseal_keyfile_init_and_reboot_recovery() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
+    dir := scratch_dir("dial-autounseal-test")
+    defer remove_scratch_dir(dir)
+    db_path := strings.format("{}/vault.db", dir)
+    key_path := strings.format("{}/wrap.key", dir)
+    bad_key_path := strings.format("{}/bad.key", dir)
 
-  dir := scratch_dir(arena, "dial-autounseal-test")
-  defer remove_scratch_dir(arena, dir)
-  db_path := strings.format(arena, "{}/vault.db", dir)
-  key_path := strings.format(arena, "{}/wrap.key", dir)
-  bad_key_path := strings.format(arena, "{}/bad.key", dir)
+    // Boot #1: fresh vault auto-initializes, creates keyfile, returns 5 Shamir recovery shares, stays unsealed
+    st1 := open_store(db_path) catch {
+      testing.expect(false, "open_store boot 1")
+      return
+    }
+    b1 := bootstrap_auto_unseal(&st1, false, key_path, "", "")
+    testing.expect(b1.ok && b1.freshly_initialized && b1.recovery_shares.len == 5 && b1.root_token.len > 10, b1.error)
+    testing.expect(!st1.sealed && st1.auto_unseal_mode == "keyfile", "vault unsealed after boot 1")
+    _ = kv_put(&st1, "homelab", "db_pass", "s3cr3t-survives-reboot", 0, "root") catch 0
+    close_store(&st1)
 
-  // Boot #1: fresh vault auto-initializes, creates keyfile, returns 5 Shamir recovery shares, stays unsealed
-  st1 := open_store(arena, db_path) catch {
-    testing.expect(false, "open_store boot 1")
-    return
+    // Boot #2 with wrong keyfile: fails cleanly and keeps barrier sealed
+    fs.write_text(bad_key_path, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n") catch {}
+    st_bad := open_store(db_path) catch {
+      testing.expect(false, "open_store bad boot")
+      return
+    }
+    b_bad := bootstrap_auto_unseal(&st_bad, false, bad_key_path, "", "")
+    testing.expect(!b_bad.ok && st_bad.sealed, "wrong wrap key keeps vault sealed")
+    close_store(&st_bad)
+
+    // Boot #3 (real reboot): re-opens sealed vault, auto-unseals with keyfile, reads secret & verifies audit chain
+    st2 := open_store(db_path) catch {
+      testing.expect(false, "open_store boot 2")
+      return
+    }
+    defer close_store(&st2)
+    testing.expect(st2.initialized && st2.sealed, "starts sealed after reboot")
+    b2 := bootstrap_auto_unseal(&st2, false, key_path, "", "")
+    testing.expect(b2.ok && !b2.freshly_initialized && !st2.sealed, b2.error)
+    got := kv_get(&st2, "homelab", "db_pass", 0) catch .{}
+    testing.expect(got.value == "s3cr3t-survives-reboot", "secret readable after unattended auto-unseal reboot")
+
+    vr := verify_audit_chain(&st2)
+    testing.expect(vr.ok, vr.error)
   }
-  b1 := bootstrap_auto_unseal(arena, &st1, false, key_path, "", "")
-  testing.expect(b1.ok && b1.freshly_initialized && b1.recovery_shares.len == 5 && b1.root_token.len > 10, b1.error)
-  testing.expect(!st1.sealed && st1.auto_unseal_mode == "keyfile", "vault unsealed after boot 1")
-  _ = kv_put(arena, &st1, "homelab", "db_pass", "s3cr3t-survives-reboot", 0, "root") catch 0
-  close_store(&st1)
-
-  // Boot #2 with wrong keyfile: fails cleanly and keeps barrier sealed
-  fs.write_text(bad_key_path, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n") catch {}
-  st_bad := open_store(arena, db_path) catch {
-    testing.expect(false, "open_store bad boot")
-    return
-  }
-  b_bad := bootstrap_auto_unseal(arena, &st_bad, false, bad_key_path, "", "")
-  testing.expect(!b_bad.ok && st_bad.sealed, "wrong wrap key keeps vault sealed")
-  close_store(&st_bad)
-
-  // Boot #3 (real reboot): re-opens sealed vault, auto-unseals with keyfile, reads secret & verifies audit chain
-  st2 := open_store(arena, db_path) catch {
-    testing.expect(false, "open_store boot 2")
-    return
-  }
-  defer close_store(&st2)
-  testing.expect(st2.initialized && st2.sealed, "starts sealed after reboot")
-  b2 := bootstrap_auto_unseal(arena, &st2, false, key_path, "", "")
-  testing.expect(b2.ok && !b2.freshly_initialized && !st2.sealed, b2.error)
-  got := kv_get(arena, &st2, "homelab", "db_pass", 0) catch .{}
-  testing.expect(got.value == "s3cr3t-survives-reboot", "secret readable after unattended auto-unseal reboot")
-
-  vr := verify_audit_chain(arena, &st2)
-  testing.expect(vr.ok, vr.error)
 }
 
 fn test_dev_unseal_key_file_is_private() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  dir := scratch_dir(arena, "dial-dev-key-test")
-  defer remove_scratch_dir(arena, dir)
-  db := strings.format(arena, "{}/dev.db", dir)
-  kp := dev_unseal_path(arena, db)
-  testing.expect(kp == strings.format(arena, "{}.dev-unseal", db), "dev key sits beside the database")
-  write_private_file(kp, "dial-share-v1:1:abc\n") catch { testing.expect(false, "write dev key") }
-  info := fs.metadata(kp) catch {
-    testing.expect(false, "stat dev key")
-    return
+  region {
+    dir := scratch_dir("dial-dev-key-test")
+    defer remove_scratch_dir(dir)
+    db := strings.format("{}/dev.db", dir)
+    kp := dev_unseal_path(db)
+    testing.expect(kp == strings.format("{}.dev-unseal", db), "dev key sits beside the database")
+    write_private_file(kp, "dial-share-v1:1:abc\n") catch { testing.expect(false, "write dev key") }
+    info := fs.metadata(kp) catch {
+      testing.expect(false, "stat dev key")
+      return
+    }
+    testing.expect((info.mode & 0o777) == 0o600, "dev key is owner-only")
+    raw := fs.read_text(kp) catch ""
+    testing.expect(strings.trim(raw) == "dial-share-v1:1:abc", "dev key round-trips")
   }
-  testing.expect((info.mode & 0o777) == 0o600, "dev key is owner-only")
-  raw := fs.read_text(arena, kp) catch ""
-  testing.expect(strings.trim(raw) == "dial-share-v1:1:abc", "dev key round-trips")
 }
 
 fn test_hex_round_trip_and_bad_input() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  raw: [4]u8 = [0x00, 0x7f, 0xa0, 0xff]
-  hx := hex_encode(arena, raw[..])
-  testing.expect(hx == "007fa0ff", hx)
-  empty_b: []u8
-  back := hex_decode(arena, "007FA0ff") catch empty_b
-  testing.expect(bytes.equal(back, raw[..]), "hex_decode reads either case")
-  odd_refused := false
-  _ = hex_decode(arena, "abc") catch {
-    odd_refused = true
-    break empty_b
+  region {
+    raw: [4]u8 = [0x00, 0x7f, 0xa0, 0xff]
+    hx := hex_encode(raw[..])
+    testing.expect(hx == "007fa0ff", hx)
+    empty_b: []u8
+    back := hex_decode("007FA0ff") catch empty_b
+    testing.expect(bytes.equal(back, raw[..]), "hex_decode reads either case")
+    odd_refused := false
+    _ = hex_decode("abc") catch {
+      odd_refused = true
+      break empty_b
+    }
+    testing.expect(odd_refused, "an odd number of digits is refused")
+    bad_refused := false
+    _ = hex_decode("0g") catch {
+      bad_refused = true
+      break empty_b
+    }
+    testing.expect(bad_refused, "a non-hex digit is refused")
   }
-  testing.expect(odd_refused, "an odd number of digits is refused")
-  bad_refused := false
-  _ = hex_decode(arena, "0g") catch {
-    bad_refused = true
-    break empty_b
-  }
-  testing.expect(bad_refused, "a non-hex digit is refused")
 }
 
 fn test_deleted_and_expired_kv_secrets_are_not_found() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  store := fresh_store(arena)
-  defer close_store(&store)
+  region {
+    store := fresh_store()
+    defer close_store(&store)
 
-  // A delete hides every version; writing again starts a new, readable version.
-  _ = kv_put(arena, &store, "prod", "gone", "v1", 0, "root") catch 0
-  _ = kv_put(arena, &store, "prod", "gone", "v2", 0, "root") catch 0
-  kv_delete(&store, "prod", "gone") catch { testing.expect(false, "kv_delete") }
-  latest := kv_get(arena, &store, "prod", "gone", 0) catch .{}
-  first := kv_get(arena, &store, "prod", "gone", 1) catch .{}
-  testing.expect(latest.version == 0 && first.version == 0, "a deleted secret has no readable version")
-  v3 := kv_put(arena, &store, "prod", "gone", "v3", 0, "root") catch 0
-  again := kv_get(arena, &store, "prod", "gone", 0) catch .{}
-  testing.expect(v3 == 3 && again.value == "v3", "a secret written after a delete is readable")
+    // A delete hides every version; writing again starts a new, readable version.
+    _ = kv_put(&store, "prod", "gone", "v1", 0, "root") catch 0
+    _ = kv_put(&store, "prod", "gone", "v2", 0, "root") catch 0
+    kv_delete(&store, "prod", "gone") catch { testing.expect(false, "kv_delete") }
+    latest := kv_get(&store, "prod", "gone", 0) catch .{}
+    first := kv_get(&store, "prod", "gone", 1) catch .{}
+    testing.expect(latest.version == 0 && first.version == 0, "a deleted secret has no readable version")
+    v3 := kv_put(&store, "prod", "gone", "v3", 0, "root") catch 0
+    again := kv_get(&store, "prod", "gone", 0) catch .{}
+    testing.expect(v3 == 3 && again.value == "v3", "a secret written after a delete is readable")
 
-  // A secret past its expiry is not returned.
-  _ = kv_put(arena, &store, "prod", "short", "brief", 60, "root") catch 0
-  live := kv_get(arena, &store, "prod", "short", 0) catch .{}
-  testing.expect(live.value == "brief" && live.expires_at > 0, "a secret with a TTL is readable before it expires")
-  exec_sql(arena, &store, "UPDATE kv_secrets SET expires_at = 1 WHERE namespace = 'prod' AND path = 'short';")
-  expired := kv_get(arena, &store, "prod", "short", 0) catch .{}
-  testing.expect(expired.version == 0, "an expired secret is not found")
+    // A secret past its expiry is not returned.
+    _ = kv_put(&store, "prod", "short", "brief", 60, "root") catch 0
+    live := kv_get(&store, "prod", "short", 0) catch .{}
+    testing.expect(live.value == "brief" && live.expires_at > 0, "a secret with a TTL is readable before it expires")
+    exec_sql(&store, "UPDATE kv_secrets SET expires_at = 1 WHERE namespace = 'prod' AND path = 'short';")
+    expired := kv_get(&store, "prod", "short", 0) catch .{}
+    testing.expect(expired.version == 0, "an expired secret is not found")
+  }
 }
 
 fn test_transit_cache_rotation_seal_and_ed25519() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  store := open_store(arena, ":memory:") catch {
-    testing.expect(false, "open_store")
-    return
+  region {
+    store := open_store(":memory:") catch {
+      testing.expect(false, "open_store")
+      return
+    }
+    defer close_store(&store)
+    ir := init_vault(&store, 3, 2, "") catch {
+      testing.expect(false, "init_vault")
+      return
+    }
+    testing.expect(store.audit_key_ready && !store_is_sealed(&store), "audit key cached and atomic unsealed on init")
+
+    _ = transit_create_key(&store, "app-aead", TransitTypeAead) catch .{}
+    _ = transit_create_key(&store, "app-ed", TransitTypeEd25519) catch .{}
+    testing.expect(store.transit_cache != nil && store.transit_cache.count == 2, "transit keys populated in cache")
+
+    pt_b64 := b64_encode("secret-payload-for-cache-test")
+    c1 := transit_encrypt(&store, "app-aead", pt_b64) catch .{}
+    testing.expect(c1.key_version == 1 && strings.starts_with(c1.ciphertext, "vault:v1:"), "aead encrypt v1 via cache")
+    r1 := transit_rotate_key(&store, "app-aead") catch .{}
+    testing.expect(r1.latest_version == 2, "aead rotated to v2")
+    c2 := transit_encrypt(&store, "app-aead", pt_b64) catch .{}
+    testing.expect(c2.key_version == 2 && strings.starts_with(c2.ciphertext, "vault:v2:"), "aead encrypt v2 via updated cache")
+    d1 := transit_decrypt(&store, "app-aead", c1.ciphertext) catch ""
+    d2 := transit_decrypt(&store, "app-aead", c2.ciphertext) catch ""
+    testing.expect(d1 == pt_b64 && d2 == pt_b64, "aead decrypts both v1 and v2 from cache")
+
+    msg_b64 := b64_encode("signed-message")
+    s1 := transit_sign(&store, "app-ed", msg_b64) catch ""
+    _ = transit_rotate_key(&store, "app-ed") catch .{}
+    s2 := transit_sign(&store, "app-ed", msg_b64) catch ""
+    testing.expect(strings.starts_with(s1, "vault:v1:") && strings.starts_with(s2, "vault:v2:"), "ed25519 signed v1 and v2")
+    v1_ok := transit_verify(&store, "app-ed", msg_b64, s1) catch false
+    v2_ok := transit_verify(&store, "app-ed", msg_b64, s2) catch false
+    testing.expect(v1_ok && v2_ok, "ed25519 verifies v1 and v2 using cached public keys")
+
+    // Sealing must zero & clear transit cache, audit key cache, and atomic sealed flag.
+    seal_vault(&store)
+    ak_zero := true
+    for b in store.audit_key_cached {
+      if b != 0 { ak_zero = false }
+    }
+    testing.expect(store_is_sealed(&store) && store.transit_cache == nil && !store.audit_key_ready && ak_zero, "seal zeroes audit key and clears transit cache")
+
+    // Unsealing repopulates caches cleanly from SQLite.
+    ok := unseal_vault_with_shares(&store, [ir.shares[0], ir.shares[1]]) catch false
+    testing.expect(ok && !store_is_sealed(&store) && store.audit_key_ready, "unseal restores audit key and atomic flag")
+    d1_after := transit_decrypt(&store, "app-aead", c1.ciphertext) catch ""
+    v2_after := transit_verify(&store, "app-ed", msg_b64, s2) catch false
+    testing.expect(d1_after == pt_b64 && v2_after, "decrypt and verify succeed after seal/unseal cache reload")
   }
-  defer close_store(&store)
-  ir := init_vault(arena, &store, 3, 2, "") catch {
-    testing.expect(false, "init_vault")
-    return
-  }
-  testing.expect(store.audit_key_ready && !store_is_sealed(&store), "audit key cached and atomic unsealed on init")
-
-  _ = transit_create_key(arena, &store, "app-aead", TransitTypeAead) catch .{}
-  _ = transit_create_key(arena, &store, "app-ed", TransitTypeEd25519) catch .{}
-  testing.expect(store.transit_cache != nil && store.transit_cache.count == 2, "transit keys populated in cache")
-
-  pt_b64 := b64_encode(arena, "secret-payload-for-cache-test")
-  c1 := transit_encrypt(arena, &store, "app-aead", pt_b64) catch .{}
-  testing.expect(c1.key_version == 1 && strings.starts_with(c1.ciphertext, "vault:v1:"), "aead encrypt v1 via cache")
-  r1 := transit_rotate_key(arena, &store, "app-aead") catch .{}
-  testing.expect(r1.latest_version == 2, "aead rotated to v2")
-  c2 := transit_encrypt(arena, &store, "app-aead", pt_b64) catch .{}
-  testing.expect(c2.key_version == 2 && strings.starts_with(c2.ciphertext, "vault:v2:"), "aead encrypt v2 via updated cache")
-  d1 := transit_decrypt(arena, &store, "app-aead", c1.ciphertext) catch ""
-  d2 := transit_decrypt(arena, &store, "app-aead", c2.ciphertext) catch ""
-  testing.expect(d1 == pt_b64 && d2 == pt_b64, "aead decrypts both v1 and v2 from cache")
-
-  msg_b64 := b64_encode(arena, "signed-message")
-  s1 := transit_sign(arena, &store, "app-ed", msg_b64) catch ""
-  _ = transit_rotate_key(arena, &store, "app-ed") catch .{}
-  s2 := transit_sign(arena, &store, "app-ed", msg_b64) catch ""
-  testing.expect(strings.starts_with(s1, "vault:v1:") && strings.starts_with(s2, "vault:v2:"), "ed25519 signed v1 and v2")
-  v1_ok := transit_verify(arena, &store, "app-ed", msg_b64, s1) catch false
-  v2_ok := transit_verify(arena, &store, "app-ed", msg_b64, s2) catch false
-  testing.expect(v1_ok && v2_ok, "ed25519 verifies v1 and v2 using cached public keys")
-
-  // Sealing must zero & clear transit cache, audit key cache, and atomic sealed flag.
-  seal_vault(&store)
-  ak_zero := true
-  for b in store.audit_key_cached {
-    if b != 0 { ak_zero = false }
-  }
-  testing.expect(store_is_sealed(&store) && store.transit_cache == nil && !store.audit_key_ready && ak_zero, "seal zeroes audit key and clears transit cache")
-
-  // Unsealing repopulates caches cleanly from SQLite.
-  ok := unseal_vault_with_shares(arena, &store, [ir.shares[0], ir.shares[1]]) catch false
-  testing.expect(ok && !store_is_sealed(&store) && store.audit_key_ready, "unseal restores audit key and atomic flag")
-  d1_after := transit_decrypt(arena, &store, "app-aead", c1.ciphertext) catch ""
-  v2_after := transit_verify(arena, &store, "app-ed", msg_b64, s2) catch false
-  testing.expect(d1_after == pt_b64 && v2_after, "decrypt and verify succeed after seal/unseal cache reload")
 }
 
 fn test_audit_verify_bounded_arena_and_metrics_counts() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  store := fresh_store(arena)
-  defer close_store(&store)
+  region {
+    store := fresh_store()
+    defer close_store(&store)
 
-  // Verify record_audit rewinds caller arena and verify_audit_chain runs in O(1) arena memory.
-  used_before := mem.arena_used(arena)
-  for i in 0..120 {
-    record_audit(arena, &store, "bench", "kv_read", "prod/secret", "ok", "v1") catch {
-      testing.expect(false, "record_audit failed")
-      return
+    // Verify record_audit allocates nothing in caller region and verify_audit_chain runs in O(1) region memory.
+    mark := testing.alloc_begin()
+    for i in 0..120 {
+      record_audit(&store, "bench", "kv_read", "prod/secret", "ok", "v1") catch {
+        testing.expect(false, "record_audit failed")
+        return
+      }
     }
-  }
-  used_after := mem.arena_used(arena)
-  testing.expect(used_after == used_before, "record_audit rewinds caller arena without growth")
+    testing.expect_no_alloc(mark, "record_audit allocates nothing in caller region")
 
-  // A 16 KiB fixed buffer is plenty to verify 120+ audit rows with per-row arena rewind.
-  fixed_buf: [16384]u8
-  small := mem.arena_from_buffer(fixed_buf[..])
-  vr := verify_audit_chain(small, &store)
-  testing.expect(vr.ok && vr.checked >= 121 && vr.head_verified, vr.error)
+    // A 16 KiB fixed buffer is plenty to verify 120+ audit rows with per-row scratch region.
+    fixed_buf: [16384]u8
+    region small(fixed_buf[..]) {
+      vr := verify_audit_chain(&store)
+      testing.expect(vr.ok && vr.checked >= 121 && vr.head_verified, vr.error)
+    }
 
-  // Verify SQL COUNT(*) metric queries match list counts (including deleted & expired KV secrets).
-  _ = kv_put(arena, &store, "prod", "a", "1", 0, "root") catch 0
-  _ = kv_put(arena, &store, "prod", "b", "2", 0, "root") catch 0
-  _ = kv_put(arena, &store, "prod", "c", "3", 60, "root") catch 0
-  kv_delete(&store, "prod", "b") catch {}
-  exec_sql(arena, &store, "UPDATE kv_secrets SET expires_at = 1 WHERE namespace = 'prod' AND path = 'c';")
-  _ = transit_create_key(arena, &store, "k1", "") catch .{}
-  _ = transit_create_key(arena, &store, "k2", "ed25519") catch .{}
-  rec := PkiCertRecord{
-    serial: 2,
-    ca_name: "default",
-    common_name: "svc.local",
-    sans: "svc.local",
-    fingerprint: "fp",
-    not_before: 1,
-    not_after: 9999999999,
-    revoked: false,
-    created_at: 1,
+    // Verify SQL COUNT(*) metric queries match list counts (including deleted & expired KV secrets).
+    _ = kv_put(&store, "prod", "a", "1", 0, "root") catch 0
+    _ = kv_put(&store, "prod", "b", "2", 0, "root") catch 0
+    _ = kv_put(&store, "prod", "c", "3", 60, "root") catch 0
+    kv_delete(&store, "prod", "b") catch {}
+    exec_sql(&store, "UPDATE kv_secrets SET expires_at = 1 WHERE namespace = 'prod' AND path = 'c';")
+    _ = transit_create_key(&store, "k1", "") catch .{}
+    _ = transit_create_key(&store, "k2", "ed25519") catch .{}
+    rec := PkiCertRecord{
+      serial: 2,
+      ca_name: "default",
+      common_name: "svc.local",
+      sans: "svc.local",
+      fingerprint: "fp",
+      not_before: 1,
+      not_after: 9999999999,
+      revoked: false,
+      created_at: 1,
+    }
+    pki_record_cert(&store, &rec) catch {}
+    testing.expect((kv_count(&store) catch -1) == 1, "kv_count excludes deleted and expired secrets")
+    testing.expect((transit_count_keys(&store) catch -1) == 2, "transit_count_keys matches created keys")
+    testing.expect((pki_count_certs(&store) catch -1) == 1, "pki_count_certs matches recorded certs")
   }
-  pki_record_cert(&store, &rec) catch {}
-  testing.expect((kv_count(&store) catch -1) == 1, "kv_count excludes deleted and expired secrets")
-  testing.expect((transit_count_keys(&store) catch -1) == 2, "transit_count_keys matches created keys")
-  testing.expect((pki_count_certs(&store) catch -1) == 1, "pki_count_certs matches recorded certs")
 }
 
 struct WebhookSinkState {
@@ -415,49 +410,48 @@ fn sink_dispatch(res: *http.Response, req: *const http.Request, table: *http.Rou
 }
 
 fn test_audit_webhook_worker_delivery_and_shutdown() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
+    sink := WebhookSinkState{ received: atomic.atomic_u32(0) }
+    routes: [1]http.Route<WebhookSinkState> = [http.post("/hook", h_webhook_sink)]
+    router := http.router(routes[..], &sink)
+    spawner := posix.spawner()
+    ecfg := evented.default_config()
+    ecfg.spawner = &spawner
+    ecfg.connections_per_worker = 16
+    ecfg.request_arena_size = 64 * 1024
+    ecfg.inbox_bytes = 16 * 1024
+    workers: [1]evented.Worker
+    addr := socket.ipv4(127, 0, 0, 1, 0)
+    listener := net.listen_tcp_ipv4(&addr, 16) catch {
+      testing.expect(false, "listen_tcp_ipv4")
+      return
+    }
+    evented.start(workers[..], &listener, ecfg, sink_dispatch, &router) catch {
+      net.listener_close(&listener)
+      testing.expect(false, "evented.start")
+      return
+    }
+    defer {
+      evented.stop(workers[..])
+      evented.join(workers[..]) catch {}
+      net.listener_close(&listener)
+    }
 
-  sink := WebhookSinkState{ received: atomic.atomic_u32(0) }
-  routes: [1]http.Route<WebhookSinkState> = [http.post("/hook", h_webhook_sink)]
-  router := http.router(routes[..], &sink)
-  spawner := posix.spawner()
-  ecfg := evented.default_config()
-  ecfg.spawner = &spawner
-  ecfg.connections_per_worker = 16
-  ecfg.request_arena_size = 64 * mem.KiB
-  ecfg.inbox_bytes = 16 * mem.KiB
-  workers: [1]evented.Worker
-  srv_arena := mem.arena_alloc(evented.storage_size(ecfg, workers.len) + 512 * mem.KiB)
-  defer mem.arena_release(srv_arena)
-  addr := socket.ipv4(127, 0, 0, 1, 0)
-  listener := net.listen_tcp_ipv4(&addr, 16) catch {
-    testing.expect(false, "listen_tcp_ipv4")
-    return
-  }
-  evented.start(srv_arena, workers[..], &listener, ecfg, sink_dispatch, &router) catch {
-    net.listener_close(&listener)
-    testing.expect(false, "evented.start")
-    return
-  }
-  defer {
-    evented.stop(workers[..])
-    evented.join(workers[..]) catch {}
-    net.listener_close(&listener)
-  }
+    port := evented.local_port(workers[..])
+    store := fresh_store()
+    in store.mem {
+      store.audit_webhook_url = strings.format("http://127.0.0.1:{}/hook", port)
+    }
+    audit_webhook_start(&store)
+    testing.expect(store.webhook_worker != nil, "webhook worker started")
 
-  port := evented.local_port(workers[..])
-  store := fresh_store(arena)
-  store.audit_webhook_url = strings.format(arena, "http://127.0.0.1:{}/hook", port)
-  audit_webhook_start(&store)
-  testing.expect(store.webhook_worker != nil, "webhook worker started")
-
-  for i in 0..5 {
-    record_audit(arena, &store, "alice", "kv_read", "prod/key", "ok", "v1") catch {}
+    for i in 0..5 {
+      record_audit(&store, "alice", "kv_read", "prod/key", "ok", "v1") catch {}
+    }
+    // close_store drains all queued webhook events, joins the worker thread, and frees regions cleanly.
+    close_store(&store)
+    testing.expect(store.webhook_worker == nil, "webhook worker shut down cleanly")
+    got := atomic.load_u32(&sink.received, atomic.SeqCst)
+    testing.expect(got == 5, "all 5 audit webhooks delivered via persistent background worker")
   }
-  // close_store drains all queued webhook events, joins the worker thread, and frees arenas cleanly.
-  close_store(&store)
-  testing.expect(store.webhook_worker == nil, "webhook worker shut down cleanly")
-  got := atomic.load_u32(&sink.received, atomic.SeqCst)
-  testing.expect(got == 5, "all 5 audit webhooks delivered via persistent background worker")
 }

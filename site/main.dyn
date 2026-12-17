@@ -12,7 +12,7 @@ const HeroSopsSample: str = "// Encrypted in-place by `dial encrypt secrets.dcf 
 
 const HeroDeskSample: str = "// 100% Vault-compatible Transit KMS + Internal Ed25519 PKI CA\n// Point Desk's KMS and Door's Zero-Trust Gateway straight at Dial:\n\nDESK_KMS_KEY = \"vault+http://10.20.0.10:8200/v1/transit/keys/desk-root\"\n\n// Door automatically trusts Dial's Ed25519 Root CA for short-lived access certs:\n// $ door server --dial-addr http://10.20.0.10:8200 --config door.dcf\n"
 
-fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
+fn render_home(o: *kitsite.Out, site: *const kitsite.Site) in region {
   kitsite.head(o, "", "Dial — Secrets, KMS, PKI & Personal 2FA Vault", Tagline)
   kitsite.raw(o, "<body class=\"home\">\n")
   kitsite.top_bar(o, site.cfg, "", "", false)

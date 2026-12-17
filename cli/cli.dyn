@@ -3,7 +3,6 @@
 // and `cli_vault.dyn` (kv, run, sops encrypt/decrypt, personal vault, totp, gen).
 
 use "core/parse"
-use "heap/mem"
 use urls "heap/net/url"
 use "heap/strings"
 use "std/console"
@@ -18,8 +17,8 @@ const SelfUpdateMinSigned: str = "0.4.2"
 const VaultFormatFloor: str = "0.3.0"
 
 // One query-string or path component, percent-encoded.
-fn enc(arena: *mem.Arena, s: str) str {
-  return urls.percent_encode(arena, s)
+fn enc(s: str) str in region {
+  return urls.percent_encode(s)
 }
 
 fn find_flag(args: []const str, flag: str, fallback: str) str {
@@ -49,19 +48,19 @@ fn has_flag(args: []const str, flag: str) bool {
   return kit.has_flag(args, flag)
 }
 
-fn env_or(arena: *mem.Arena, key: str, fallback: str) str {
-  v := strings.trim(kit.env_or(arena, key, ""))
+fn env_or(key: str, fallback: str) str in region {
+  v := strings.trim(kit.env_or(key, ""))
   return if v.len > 0 { v } else { fallback }
 }
 
-fn resolve_server(arena: *mem.Arena, args: []const str) str {
+fn resolve_server(args: []const str) str in region {
   s := find_flag(args, "--server", "")
-  return if s.len > 0 { s } else { env_or(arena, "DIAL_ADDR", "http://127.0.0.1:8200") }
+  return if s.len > 0 { s } else { env_or("DIAL_ADDR", "http://127.0.0.1:8200") }
 }
 
-fn resolve_token(arena: *mem.Arena, args: []const str) str {
+fn resolve_token(args: []const str) str in region {
   t := find_flag(args, "--token", "")
-  return if t.len > 0 { t } else { env_or(arena, "DIAL_TOKEN", "") }
+  return if t.len > 0 { t } else { env_or("DIAL_TOKEN", "") }
 }
 
 // `dial self-update <VERSION>` below 0.3.0 installs a release that cannot unseal a vault
@@ -94,7 +93,7 @@ fn self_update_downgrade_ok(args: []const str) bool {
   return false
 }
 
-pub fn run(arena: *mem.Arena, args: []const str) i32 {
+pub fn run(args: []const str) i32 in region {
   if args.len < 2 {
     print_usage()
     return 0
@@ -112,9 +111,9 @@ pub fn run(arena: *mem.Arena, args: []const str) i32 {
   }
   if cmd == "self-update" {
     if !self_update_downgrade_ok(rest) { return 1 }
-    return kit.run_self_update(arena, "17robots/dial", "dial", core.dial_version(), SelfUpdateMinSigned, rest, "Restart running dial servers to pick up the new binary.")
+    return kit.run_self_update("17robots/dial", "dial", core.dial_version(), SelfUpdateMinSigned, rest, "Restart running dial servers to pick up the new binary.")
   }
-  if cmd == "completions" { return cmd_completions(arena, rest) }
+  if cmd == "completions" { return cmd_completions(rest) }
   // `dial CMD --help` must not start a server, open a store or touch the network.
   if wants_help(rest) {
     if print_command_usage(cmd) { return 0 }
@@ -122,22 +121,22 @@ pub fn run(arena: *mem.Arena, args: []const str) i32 {
     print_usage()
     return 2
   }
-  if cmd == "server" { return cmd_server(arena, rest) }
-  if cmd == "init" { return cmd_init(arena, rest) }
-  if cmd == "unseal" { return cmd_unseal(arena, rest) }
-  if cmd == "seal" { return cmd_seal(arena, rest) }
-  if cmd == "status" { return cmd_status(arena, rest) }
-  if cmd == "kv" { return cmd_kv(arena, rest) }
-  if cmd == "run" { return cmd_run(arena, rest) }
-  if cmd == "encrypt" { return cmd_sops(arena, rest, true) }
-  if cmd == "decrypt" { return cmd_sops(arena, rest, false) }
-  if cmd == "transit" { return cmd_transit(arena, rest) }
-  if cmd == "pki" { return cmd_pki(arena, rest) }
-  if cmd == "vault" { return cmd_vault(arena, rest) }
-  if cmd == "totp" { return cmd_totp(arena, rest) }
-  if cmd == "gen" { return cmd_gen(arena, rest) }
-  if cmd == "token" { return cmd_token(arena, rest) }
-  if cmd == "audit" { return cmd_audit(arena, rest) }
+  if cmd == "server" { return cmd_server(rest) }
+  if cmd == "init" { return cmd_init(rest) }
+  if cmd == "unseal" { return cmd_unseal(rest) }
+  if cmd == "seal" { return cmd_seal(rest) }
+  if cmd == "status" { return cmd_status(rest) }
+  if cmd == "kv" { return cmd_kv(rest) }
+  if cmd == "run" { return cmd_run(rest) }
+  if cmd == "encrypt" { return cmd_sops(rest, true) }
+  if cmd == "decrypt" { return cmd_sops(rest, false) }
+  if cmd == "transit" { return cmd_transit(rest) }
+  if cmd == "pki" { return cmd_pki(rest) }
+  if cmd == "vault" { return cmd_vault(rest) }
+  if cmd == "totp" { return cmd_totp(rest) }
+  if cmd == "gen" { return cmd_gen(rest) }
+  if cmd == "token" { return cmd_token(rest) }
+  if cmd == "audit" { return cmd_audit(rest) }
 
   console.eprintln("error: unknown command '{}'", cmd)
   print_usage()
@@ -222,15 +221,15 @@ fn is_cli_flag(a: str) bool {
 
 // The secret at positional index `idx`, or from --<name>-env / --<name>-file. Prints the error and
 // returns `given: false` with a non-empty error when the input is unusable.
-fn secret_arg(arena: *mem.Arena, args: []const str, idx: usize, name: str) core.SecretInput {
+fn secret_arg(args: []const str, idx: usize, name: str) core.SecretInput in region {
   has_pos := idx < args.len && !is_cli_flag(args[idx])
   pos := if has_pos { args[idx] } else { "" }
-  si := core.read_secret_input(arena, args, name, pos, has_pos)
+  si := core.read_secret_input(args, name, pos, has_pos)
   if si.error.len > 0 { console.eprintln("error: {}", si.error) }
   return si
 }
 
-fn cmd_completions(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_completions(args: []const str) i32 {
   cmds: [20]kit.CompletionCmd = [
     .{ name: "server", desc: "Start the dial secrets, KMS, PKI, and web UI server" },
     .{ name: "init", desc: "Initialize a new vault with Shamir key shares" },
@@ -270,5 +269,5 @@ fn cmd_completions(arena: *mem.Arena, args: []const str) i32 {
     dynamic_fish: "",
     dynamic_subcmds: [],
   }
-  return kit.run_completions_cmd(arena, &spec, args)
+  return kit.run_completions_cmd(&spec, args)
 }
