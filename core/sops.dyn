@@ -2,14 +2,17 @@
 // Encrypts quoted string values in any `.dcf` file into `"ENC[dial-v1:<nonce>:<tag>:<ct>]"`
 // while keeping keys, structure, and comments readable & diffable in Git!
 
+use "core/fmt"
 use "core/io"
 use "heap/strings"
 
 // Encrypts every double-quoted string value after `=` in a `.dcf` file in-place using `key`.
 // Leaves already-encrypted `ENC[dial-v1:...]` values untouched so re-running is idempotent.
 pub fn sops_encrypt_dcf(key: *const [32]u8, src: str) str!io.IoErr in region out {
-  b: strings.Builder
+  b := strings.make_builder(src.len * 2 + 64)
   pos: usize = 0
+  aad_buf: [256]u8
+  env_buf: [1536]u8
   for pos < src.len {
     nl := pos
     for nl < src.len && src[nl] != '\n' { nl += 1 }
@@ -20,14 +23,14 @@ pub fn sops_encrypt_dcf(key: *const [32]u8, src: str) str!io.IoErr in region out
     trimmed := strings.trim(line)
     if trimmed.len == 0 || strings.starts_with(trimmed, "//") || strings.starts_with(trimmed, "#") {
       strings.push(&b, line)
-      if has_nl { strings.push(&b, "\n") }
+      if has_nl { strings.push_byte(&b, '\n') }
       continue
     }
 
     eq := strings.find_byte(line, '=') catch line.len
     if eq >= line.len {
       strings.push(&b, line)
-      if has_nl { strings.push(&b, "\n") }
+      if has_nl { strings.push_byte(&b, '\n') }
       continue
     }
     key_name := strings.trim(line[..eq])
@@ -35,32 +38,44 @@ pub fn sops_encrypt_dcf(key: *const [32]u8, src: str) str!io.IoErr in region out
     if val_part.len >= 2 && val_part[0] == '"' && val_part[val_part.len - 1] == '"' {
       inner := val_part[1..val_part.len - 1]
       if !strings.starts_with(inner, "ENC[dial-v1:") {
-        region scratch {
-          aad := strings.format("sops:dcf:{}", key_name)
-          env := try aead_seal_str(key, aad, inner)
-          // Preserve original leading indentation + key
-          lead := line[..eq + 1]
-          in out {
-            strings.push(&b, lead)
-            strings.push(&b, " \"ENC[")
-            strings.push(&b, env)
-            strings.push(&b, "]\"")
-            if has_nl { strings.push(&b, "\n") }
+        lead := line[..eq + 1]
+        env_len := aead_envelope_len(8, inner.len)
+        if 9 + key_name.len <= aad_buf.len && env_len <= env_buf.len {
+          aad := fmt.format_to(aad_buf[..], "sops:dcf:{}", key_name) catch ""
+          env := try aead_seal_prefixed_to(env_buf[..env_len], "dial-v1:", key, aad, inner)
+          strings.push(&b, lead)
+          strings.push(&b, " \"ENC[")
+          strings.push(&b, env)
+          strings.push(&b, "]\"")
+          if has_nl { strings.push_byte(&b, '\n') }
+        } else {
+          region scratch(block: 64 * 1024) {
+            aad := strings.format("sops:dcf:{}", key_name)
+            env := try aead_seal_str(key, aad, inner)
+            in out {
+              strings.push(&b, lead)
+              strings.push(&b, " \"ENC[")
+              strings.push(&b, env)
+              strings.push(&b, "]\"")
+              if has_nl { strings.push_byte(&b, '\n') }
+            }
           }
         }
         continue
       }
     }
     strings.push(&b, line)
-    if has_nl { strings.push(&b, "\n") }
+    if has_nl { strings.push_byte(&b, '\n') }
   }
   return strings.text(&b)
 }
 
 // Decrypts every `"ENC[dial-v1:...]"` value in a `.dcf` file in-place using `key`.
 pub fn sops_decrypt_dcf(key: *const [32]u8, src: str) str!io.IoErr in region out {
-  b: strings.Builder
+  b := strings.make_builder(src.len)
   pos: usize = 0
+  aad_buf: [256]u8
+  plain_buf: [1536]u8
   for pos < src.len {
     nl := pos
     for nl < src.len && src[nl] != '\n' { nl += 1 }
@@ -71,28 +86,38 @@ pub fn sops_decrypt_dcf(key: *const [32]u8, src: str) str!io.IoErr in region out
     eq := strings.find_byte(line, '=') catch line.len
     if eq >= line.len {
       strings.push(&b, line)
-      if has_nl { strings.push(&b, "\n") }
+      if has_nl { strings.push_byte(&b, '\n') }
       continue
     }
     key_name := strings.trim(line[..eq])
     val_part := strings.trim(line[eq + 1..])
     if val_part.len > 15 && strings.starts_with(val_part, "\"ENC[dial-v1:") && strings.ends_with(val_part, "]\"") {
       env := val_part[5..val_part.len - 2]
-      region scratch {
-        aad := strings.format("sops:dcf:{}", key_name)
-        plain := try aead_open_str(key, aad, env)
-        in out {
-          strings.push(&b, line[..eq + 1])
-          strings.push(&b, " \"")
-          strings.push_bytes(&b, plain)
-          strings.push(&b, "\"")
-          if has_nl { strings.push(&b, "\n") }
+      if 9 + key_name.len <= aad_buf.len && env.len <= 1536 {
+        aad := fmt.format_to(aad_buf[..], "sops:dcf:{}", key_name) catch ""
+        plain := try aead_open_prefixed_to(plain_buf[..], key, aad, env[8..])
+        strings.push(&b, line[..eq + 1])
+        strings.push(&b, " \"")
+        strings.push_bytes(&b, plain)
+        strings.push_byte(&b, '"')
+        if has_nl { strings.push_byte(&b, '\n') }
+      } else {
+        region scratch(block: 64 * 1024) {
+          aad := strings.format("sops:dcf:{}", key_name)
+          plain := try aead_open_str(key, aad, env)
+          in out {
+            strings.push(&b, line[..eq + 1])
+            strings.push(&b, " \"")
+            strings.push_bytes(&b, plain)
+            strings.push_byte(&b, '"')
+            if has_nl { strings.push_byte(&b, '\n') }
+          }
         }
       }
       continue
     }
     strings.push(&b, line)
-    if has_nl { strings.push(&b, "\n") }
+    if has_nl { strings.push_byte(&b, '\n') }
   }
   return strings.text(&b)
 }

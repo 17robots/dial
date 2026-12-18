@@ -2,7 +2,10 @@
 // Splits a 32-byte root master key into N shares requiring any K threshold shares to reconstruct.
 // Fewer than K shares reveal zero information-theoretic bits about the master key.
 
+use "core/fmt"
 use "core/io"
+use "core/slice"
+use hex_enc "heap/encoding/hex"
 use "heap/strings"
 use "std/crypto/random"
 
@@ -51,6 +54,18 @@ fn poly_eval(coeffs: []const u8, x: u8) u8 {
   return acc
 }
 
+fn format_share_str(x: usize, y_hex: []const u8) str in region {
+  xbuf: [16]u8
+  xs := fmt.u64_decimal_to(xbuf[..], x)
+  // "dial-share-v1:" (14) + xs + ":" (1) + 64
+  out := #alloc([]u8, 15 + xs.len + 64)
+  _ = slice.copy(out[0..14], "dial-share-v1:")
+  _ = slice.copy(out[14..14 + xs.len], xs)
+  out[14 + xs.len] = ':'
+  _ = slice.copy(out[15 + xs.len..], y_hex)
+  return #cast(str, out)
+}
+
 // Splits a 32-byte master key into `shares_n` shares with reconstruction threshold `threshold_k` (1 <= k <= n <= 255).
 // Format: `dial-share-v1:<x_u8>:<64-char-hex-y>`
 pub fn shamir_split(secret: *const [32]u8, shares_n: u8, threshold_k: u8) []str!io.IoErr in region out {
@@ -59,21 +74,18 @@ pub fn shamir_split(secret: *const [32]u8, shares_n: u8, threshold_k: u8) []str!
   shares := #alloc([]str, n_len)
   // For k == 1 (homelab single-key split), every share carries the raw key at x=1..n
   if threshold_k == 1 {
-    region scratch {
-      hex_k := hex_encode(secret.*[..])
-      // Count in usize: with a u8 counter, `shares_n + 1` wraps to 0 at 255 shares.
-      in out {
-        for s in 0..n_len {
-          shares[s] = strings.format("dial-share-v1:{}:{}", s + 1, hex_k)
-        }
-      }
+    hex_k: [64]u8
+    _ = hex_enc.encode_to(hex_k[..], secret.*[..])
+    // Count in usize: with a u8 counter, `shares_n + 1` wraps to 0 at 255 shares.
+    for s in 0..n_len {
+      shares[s] = format_share_str(s + 1, hex_k[..])
     }
     return shares
   }
 
   k_len: usize = threshold_k
   // Build one random degree-(k-1) polynomial per secret byte
-  region scratch {
+  region scratch(block: 64 * 1024) {
     polys := #alloc([]u8, 32 * k_len)
     rand_coeffs := #alloc([]u8, 32 * (k_len - 1))
     random.fill(rand_coeffs) catch { fail .InvalidInput }
@@ -84,6 +96,7 @@ pub fn shamir_split(secret: *const [32]u8, shares_n: u8, threshold_k: u8) []str!
       }
     }
 
+    y_hex: [64]u8
     for s in 0..n_len {
       x: u8 = #cast(u8, s + 1)
       y_buf: [32]u8
@@ -91,9 +104,9 @@ pub fn shamir_split(secret: *const [32]u8, shares_n: u8, threshold_k: u8) []str!
         coeffs := polys[byte_i * k_len..(byte_i + 1) * k_len]
         y_buf[byte_i] = poly_eval(coeffs, x)
       }
-      y_hex := hex_encode(y_buf[..])
+      _ = hex_enc.encode_to(y_hex[..], y_buf[..])
       in out {
-        shares[s] = strings.format("dial-share-v1:{}:{}", x, y_hex)
+        shares[s] = format_share_str(s + 1, y_hex[..])
       }
     }
   }
@@ -128,10 +141,47 @@ pub fn parse_shamir_share(s: str) ParsedShare!io.IoErr {
   return out
 }
 
+fn shamir_interpolate(parsed: []const ParsedShare, weights: []u8) [32]u8 {
+  if parsed.len == 1 { return parsed[0].y }
+  // Precompute Lagrange basis weights L_i(0) = prod_{j != i} (x_j / (x_j ^ x_i))
+  for i in 0..parsed.len {
+    num: u8 = 1
+    den: u8 = 1
+    for j in 0..parsed.len {
+      if i == j { continue }
+      num = gf_mul(num, parsed[j].x)
+      den = gf_mul(den, parsed[j].x ^ parsed[i].x)
+    }
+    weights[i] = gf_div(num, den)
+  }
+
+  secret: [32]u8
+  for byte_i in 0..32 {
+    acc: u8 = 0
+    for i in 0..parsed.len {
+      acc ^= gf_mul(parsed[i].y[byte_i], weights[i])
+    }
+    secret[byte_i] = acc
+  }
+  return secret
+}
+
 // Reconstructs a 32-byte master key from K distinct Shamir shares using Lagrange interpolation at x = 0.
 pub fn shamir_combine(share_strs: []const str) [32]u8!io.IoErr {
   if share_strs.len == 0 { fail .InvalidInput }
-  region {
+  if share_strs.len <= 16 {
+    parsed_stack: [16]ParsedShare
+    weights_stack: [16]u8
+    for i in 0..share_strs.len {
+      p := try parse_shamir_share(share_strs[i])
+      for j in 0..i {
+        if parsed_stack[j].x == p.x { fail .InvalidInput }
+      }
+      parsed_stack[i] = p
+    }
+    return shamir_interpolate(parsed_stack[..share_strs.len], weights_stack[..share_strs.len])
+  }
+  region scratch(block: 64 * 1024) {
     parsed := #alloc([]ParsedShare, share_strs.len)
     for i in 0..share_strs.len {
       p := try parse_shamir_share(share_strs[i])
@@ -140,29 +190,7 @@ pub fn shamir_combine(share_strs: []const str) [32]u8!io.IoErr {
       }
       parsed[i] = p
     }
-    if parsed.len == 1 { return parsed[0].y }
-
-    // Precompute Lagrange basis weights L_i(0) = prod_{j != i} (x_j / (x_j ^ x_i))
     weights := #alloc([]u8, parsed.len)
-    for i in 0..parsed.len {
-      num: u8 = 1
-      den: u8 = 1
-      for j in 0..parsed.len {
-        if i == j { continue }
-        num = gf_mul(num, parsed[j].x)
-        den = gf_mul(den, parsed[j].x ^ parsed[i].x)
-      }
-      weights[i] = gf_div(num, den)
-    }
-
-    secret: [32]u8
-    for byte_i in 0..32 {
-      acc: u8 = 0
-      for i in 0..parsed.len {
-        acc ^= gf_mul(parsed[i].y[byte_i], weights[i])
-      }
-      secret[byte_i] = acc
-    }
-    return secret
+    return shamir_interpolate(parsed, weights)
   }
 }
