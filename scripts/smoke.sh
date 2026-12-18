@@ -350,6 +350,15 @@ grep '/v1/kv/list?ns=' "$TMP_DIR/resp" >/dev/null
 if grep 'catch(() => ({' "$TMP_DIR/resp" >/dev/null; then fail "the web console still swallows API errors"; fi
 pass "web console: KV namespace input; API errors are shown"
 
+# The web console serves pre-gzipped bytes when Accept-Encoding: gzip is sent, matching plain HTML.
+UI_GZ_CODE="$(curl -s -D "$TMP_DIR/ui.hdr" -o "$TMP_DIR/ui.gz" -w '%{http_code}' -H 'Accept-Encoding: gzip' "$DIAL_ADDR/ui")"
+[[ "$UI_GZ_CODE" == "200" ]] || fail "GET /ui (gzip) -> HTTP $UI_GZ_CODE"
+grep -i '^Content-Encoding: *gzip' "$TMP_DIR/ui.hdr" >/dev/null || fail "missing Content-Encoding: gzip on /ui"
+grep -i '^Vary: *Accept-Encoding' "$TMP_DIR/ui.hdr" >/dev/null || fail "missing Vary: Accept-Encoding on /ui"
+gzip -dc "$TMP_DIR/ui.gz" > "$TMP_DIR/ui.gunzip"
+cmp -s "$TMP_DIR/resp" "$TMP_DIR/ui.gunzip" || fail "gzipped /ui does not decompress to plain /ui"
+pass "web console: gzip Accept-Encoding serves pre-gzipped bytes matching plain HTML"
+
 # self-update to a release older than 0.3.0 warns and needs --force (no network is touched).
 if "$DIAL_BIN" self-update 0.2.4 >"$TMP_DIR/su.out" 2>&1; then fail "self-update 0.2.4 ran without --force"; fi
 grep 'cannot unseal a vault' "$TMP_DIR/su.out" >/dev/null

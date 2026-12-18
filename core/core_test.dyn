@@ -171,11 +171,17 @@ fn test_vault_seal_unseal_kv_transit_personal_and_audit() {
     vr_bad := verify_audit_chain(&store)
     testing.expect(!vr_bad.ok && vr_bad.broken_id == 2, "audit tamper detected at id 2")
 
-    // 7. Embedded Web UI integrity
-    testing.expect(DialWebUiHtml.len > 6000 && bytes.contains(DialWebUiHtml, "/v1/vault/items") && bytes.contains(DialWebUiHtml, "/v1/transit/"), "embedded Web UI intact")
-    testing.expect(!bytes.contains(DialWebUiHtml, "homelab") && !bytes.contains(DialWebUiHtml, "cloudlab"), "no hardcoded personal presets in Web UI")
-    testing.expect(!bytes.contains(DialWebUiHtml, "confirm("), "no blocking window.confirm in Web UI")
-    testing.expect(bytes.contains(DialWebUiHtml, "KitUI.initShortcuts") && bytes.contains(DialWebUiHtml, "KitUI.confirmInline") && bytes.contains(DialWebUiHtml, "data-closable") && bytes.contains(DialWebUiHtml, "data-shortcut-search"), "KitUI v0.8.1 interactions wired")
+    // 7. Embedded Web UI integrity (pre-gzipped in .rodata, decompressed cleanly)
+    testing.expect(DialWebUiHtmlGz.len >= 2 && DialWebUiHtmlGz[0] == 0x1f && DialWebUiHtmlGz[1] == 0x8b, "embedded Web UI is gzip-compressed")
+    web_ui_html := dial_web_ui_html() catch {
+      testing.expect(false, "decompress embedded Web UI")
+      return
+    }
+    testing.expect(DialWebUiHtmlGz.len * 3 < web_ui_html.len, "embedded Web UI gzip shrinks .rodata")
+    testing.expect(web_ui_html.len > 6000 && bytes.contains(web_ui_html, "/v1/vault/items") && bytes.contains(web_ui_html, "/v1/transit/"), "embedded Web UI intact")
+    testing.expect(!bytes.contains(web_ui_html, "homelab") && !bytes.contains(web_ui_html, "cloudlab"), "no hardcoded personal presets in Web UI")
+    testing.expect(!bytes.contains(web_ui_html, "confirm("), "no blocking window.confirm in Web UI")
+    testing.expect(bytes.contains(web_ui_html, "KitUI.initShortcuts") && bytes.contains(web_ui_html, "KitUI.confirmInline") && bytes.contains(web_ui_html, "data-closable") && bytes.contains(web_ui_html, "data-shortcut-search"), "KitUI v0.8.1 interactions wired")
   }
 }
 

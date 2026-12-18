@@ -180,21 +180,43 @@ fn require_auth(req: *const http.Request, st: *DialServerState, cap: str, path: 
   return tok
 }
 
-fn h_web_ui(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
+fn h_web_ui(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   if !st.enable_ui {
     try http.respond_str(res, "Dial Web UI disabled (pass --ui)\n", .{ status: 404, content_type: "text/plain" })
     return
   }
-  try http.respond(res, DialWebUiHtml, .{
-    status: 200,
-    content_type: "text/html; charset=utf-8",
-    headers: [
-      .{ name: "X-Content-Type-Options", value: "nosniff" },
-      .{ name: "X-Frame-Options", value: "DENY" },
-      .{ name: "Referrer-Policy", value: "no-referrer" },
-      .{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
-    ],
-  })
+  if http.accepts_encoding(req, "gzip") {
+    try http.respond(res, DialWebUiHtmlGz, .{
+      status: 200,
+      content_type: "text/html; charset=utf-8",
+      headers: [
+        .{ name: "Content-Encoding", value: "gzip" },
+        .{ name: "Vary", value: "Accept-Encoding" },
+        .{ name: "X-Content-Type-Options", value: "nosniff" },
+        .{ name: "X-Frame-Options", value: "DENY" },
+        .{ name: "Referrer-Policy", value: "no-referrer" },
+        .{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
+      ],
+    })
+    return
+  }
+  region {
+    html := dial_web_ui_html() catch {
+      try http.respond_str(res, "failed to decompress embedded Web UI\n", .{ status: 500, content_type: "text/plain" })
+      return
+    }
+    try http.respond(res, html, .{
+      status: 200,
+      content_type: "text/html; charset=utf-8",
+      headers: [
+        .{ name: "Vary", value: "Accept-Encoding" },
+        .{ name: "X-Content-Type-Options", value: "nosniff" },
+        .{ name: "X-Frame-Options", value: "DENY" },
+        .{ name: "Referrer-Policy", value: "no-referrer" },
+        .{ name: "Content-Security-Policy", value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" },
+      ],
+    })
+  }
 }
 
 fn h_web_ui_css(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
