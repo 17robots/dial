@@ -321,8 +321,8 @@ fn remove_scratch_dir(dir: str) {
 
 fn remove_db_files(db: str) {
   sfx: [4]str = ["", "-journal", "-wal", "-shm"]
-  region {
-    for x in sfx {
+  for x in sfx {
+    region scratch {
       fs.remove(strings.format("{}{}", db, x)) catch {}
     }
   }
@@ -379,12 +379,18 @@ fn test_audit_chain_written_by_earlier_release_still_verifies() {
       old_canary := aead_seal_str(&mk, "seal_meta:canary", CanaryPlaintext) catch ""
       exec_sql(&st, strings.format("UPDATE seal_meta SET canary_enc = '{}';", old_canary))
       exec_sql(&st, "DELETE FROM audit_log; DELETE FROM audit_head;")
+      prev_buf: [128]u8
       prev: str = "genesis"
       for i in 0..3 {
         ts: i64 = 1700000000 + #cast(i64, i)
-        h := audit_legacy_hash(prev, ts, "system", "kv_write", "prod/x", "ok", "v1")
-        exec_sql(&st, strings.format("INSERT INTO audit_log (subject, action, path, outcome, detail, created_at, prev_hash, entry_hash) VALUES ('system', 'kv_write', 'prod/x', 'ok', 'v1', {}, '{}', '{}');", ts, prev, h))
-        prev = h
+        region scratch {
+          h := audit_legacy_hash(prev, ts, "system", "kv_write", "prod/x", "ok", "v1")
+          exec_sql(&st, strings.format("INSERT INTO audit_log (subject, action, path, outcome, detail, created_at, prev_hash, entry_hash) VALUES ('system', 'kv_write', 'prod/x', 'ok', 'v1', {}, '{}', '{}');", ts, prev, h))
+          if h.len <= prev_buf.len {
+            _ = slice.copy(prev_buf[..h.len], h)
+            prev = #cast(str, prev_buf[..h.len])
+          }
+        }
       }
       close_store(&st)
     }

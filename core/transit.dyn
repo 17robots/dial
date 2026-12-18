@@ -266,17 +266,19 @@ fn transit_get_cached(store: *DialStore, name: str) usize!io.IoErr {
     it = vobj.first
     for it != nil {
       if json.is_string(it) && it.key.len > 0 {
-        ver := parse_canonical_version(it.key) catch { fail .InvalidInput }
-        raw := try b64_decode(it.text)
-        if raw.len != 32 { fail .InvalidInput }
-        v := TransitCachedVersion{ version: ver }
-        for j in 0..32 { v.key[j] = raw[j] }
-        if is_signing {
-          ed25519.public_key(v.pub_key[..], v.key[..]) catch { fail .InvalidInput }
-          v.has_pub_key = true
+        region scratch {
+          ver := parse_canonical_version(it.key) catch { fail .InvalidInput }
+          raw := try b64_decode(it.text)
+          if raw.len != 32 { fail .InvalidInput }
+          v := TransitCachedVersion{ version: ver }
+          for j in 0..32 { v.key[j] = raw[j] }
+          if is_signing {
+            ed25519.public_key(v.pub_key[..], v.key[..]) catch { fail .InvalidInput }
+            v.has_pub_key = true
+          }
+          tmp_vers[idx] = v
+          idx += 1
         }
-        tmp_vers[idx] = v
-        idx += 1
       }
       it = it.next
     }

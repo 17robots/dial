@@ -21,6 +21,6 @@ jobs:
       RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
     with:
       tool: dial
-      dyn_version: 0.1.0-preview.79
+      dyn_version: 0.1.0-preview.80
       files: LICENSE README.md SECURITY.md
       sbom: true
