@@ -3,6 +3,7 @@
 // are in server.dyn.
 
 use "core/bytes"
+use "core/fmt"
 use "core/io"
 use json "heap/encoding/json"
 use "heap/strings"
@@ -13,7 +14,7 @@ use "std/net/http"
 // Creating or replacing the root CA needs admin. An existing CA is replaced only when the
 // request says "force": true, since every certificate it issued stops chaining.
 fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     tok := require_auth(req, st, "admin", "pki/init") catch {
       try send_json(res, 401, json_err("unauthorized"))
       return
@@ -69,7 +70,7 @@ fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerStat
 }
 
 fn h_pki_ca(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     state_lock(st)
     ca := pki_load_ca(st.store, "default") catch {
       state_unlock(st)
@@ -82,7 +83,7 @@ fn h_pki_ca(res: *http.Response, _req: *const http.Request, st: *DialServerState
 }
 
 fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     tok := require_auth(req, st, "pki", "pki/issue") catch {
       try send_json(res, 401, json_err("unauthorized"))
       return
@@ -156,7 +157,8 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
       try send_json(res, status, json_err(store_err_msg(status, "failed to record issued certificate")))
       return
     }
-    record_audit(st.store, tok.subject, "pki_issue", cn, "ok", strings.format("serial={}", issued.serial)) catch {}
+    dbuf: [32]u8
+    record_audit(st.store, tok.subject, "pki_issue", cn, "ok", fmt.format_to(dbuf[..], "serial={}", issued.serial) catch "") catch {}
     state_unlock(st)
     try send_json(
       res,
@@ -196,7 +198,7 @@ pub fn access_cert_identity(tok_subject: str, is_admin: bool, body_subject: str,
 }
 
 fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     tok := require_auth(req, st, "pki", "pki/access-cert") catch {
       try send_json(res, 401, json_err("unauthorized"))
       return
@@ -248,48 +250,56 @@ fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialSer
       try send_json(res, 500, json_err("access certificate signing failed"))
       return
     }
-    record_audit(st.store, tok.subject, "pki_access_cert", subj, "ok", strings.format("ttl={}s", ttl)) catch {}
+    tbuf: [32]u8
+    record_audit(st.store, tok.subject, "pki_access_cert", subj, "ok", fmt.format_to(tbuf[..], "ttl={}s", ttl) catch "") catch {}
     state_unlock(st)
     try send_json(res, 200, cert_json)
   }
 }
 
 fn h_pki_certs(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     state_lock(st)
     _ = require_auth_locked(req, st.store, "pki", "pki/certs") catch {
       state_unlock(st)
-      try send_json(res, 401, json_err("unauthorized"))
+      try send_json_err(res, 401, "unauthorized")
       return
     }
     certs := pki_list_certs(st.store) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
-      try send_json(res, status, json_err(store_err_msg(status, "failed to list certificates")))
+      try send_json_err(res, status, store_err_msg(status, "failed to list certificates"))
       return
     }
     state_unlock(st)
-    b := strings.make_builder(certs.len * 192 + 32)
-    strings.push(&b, "{\"certs\":[")
-    for i in 0..certs.len {
-      if i > 0 { strings.push(&b, ",") }
-      c := &certs[i]
-      rs := if c.revoked { "true" } else { "false" }
-      strings.push_format(&b, "{{\"serial\":{},\"common_name\":{},\"sans\":{},\"fingerprint\":{},\"not_after\":{},\"revoked\":{}}}", c.serial, json.write_string(c.common_name), json.write_string(c.sans), json.write_string(c.fingerprint), c.not_after, rs)
+    w := json.region_writer(certs.len * 192 + 32)
+    json.object_begin(&w)
+    json.key(&w, "certs")
+    json.array_begin(&w)
+    for c in certs {
+      json.object_begin(&w)
+      json.field(&w, "serial", c.serial)
+      json.field(&w, "common_name", c.common_name)
+      json.field(&w, "sans", c.sans)
+      json.field(&w, "fingerprint", c.fingerprint)
+      json.field(&w, "not_after", c.not_after)
+      json.field(&w, "revoked", c.revoked)
+      json.object_end(&w)
     }
-    strings.push(&b, "]}")
-    try send_json(res, 200, strings.text(&b))
+    json.array_end(&w)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
 fn h_pki_revoke(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     tok := require_auth(req, st, "pki", "pki/revoke") catch {
-      try send_json(res, 401, json_err("unauthorized"))
+      try send_json_err(res, 401, "unauthorized")
       return
     }
     parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json(res, 400, json_err("invalid JSON"))
+      try send_json_err(res, 400, "invalid JSON")
       return
     }
     ser := json.get<i64>(parsed, "serial") catch 0
@@ -297,10 +307,11 @@ fn h_pki_revoke(res: *http.Response, req: *const http.Request, st: *DialServerSt
     pki_revoke_cert(st.store, ser) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
-      try send_json(res, status, json_err(store_err_msg(status, "failed to revoke certificate")))
+      try send_json_err(res, status, store_err_msg(status, "failed to revoke certificate"))
       return
     }
-    record_audit(st.store, tok.subject, "pki_revoke", strings.format("#{}", ser), "ok", "revoked") catch {}
+    sbuf: [32]u8
+    record_audit(st.store, tok.subject, "pki_revoke", fmt.format_to(sbuf[..], "#{}", ser) catch "", "ok", "revoked") catch {}
     state_unlock(st)
     try send_json(res, 200, "{\"ok\":true}")
   }

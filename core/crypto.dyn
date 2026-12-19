@@ -9,9 +9,13 @@ use chacha "core/crypto/chacha20"
 use aead "core/crypto/chacha20poly1305"
 use "core/crypto/hmac"
 use poly "core/crypto/poly1305"
+use "core/crypto/sha256"
 use binary "core/encoding/binary"
+use "core/fmt"
 use "core/io"
+use "core/slice"
 use "heap/encoding/base64"
+use hex_enc "heap/encoding/hex"
 use "heap/strings"
 use "std/crypto/random"
 
@@ -43,6 +47,13 @@ pub fn hex_decode(s: str) []u8!io.IoErr in region { return try kit.hex_decode(s)
 
 pub fn sha256_hex(data: []const u8) str in region { return kit.sha256_hex(data) }
 
+pub fn sha256_hex_into(dst: *[64]u8, data: []const u8) str {
+  digest: [32]u8
+  _ = sha256.sum(digest[..], data)
+  _ = hex_enc.encode_to(dst.*[..], digest[..])
+  return #cast(str, dst.*[..])
+}
+
 pub fn constant_time_equal(a: []const u8, b: []const u8) bool { return kit.constant_time_equal(a, b) }
 
 pub fn generate_key32() [32]u8!io.IoErr {
@@ -55,20 +66,55 @@ pub fn generate_key32() [32]u8!io.IoErr {
 // falls back to fixed bytes.
 pub fn random_hex(nbytes: usize) str!io.IoErr in region { return try kit.random_hex(nbytes) }
 
-fn aead_seal_prefixed(prefix: str, key: *const [32]u8, aad: []const u8, plain: []const u8) str!io.IoErr in region out {
+fn aead_envelope_len(prefix_len: usize, plain_len: usize) usize {
+  return prefix_len + 16 + 1 + 24 + 1 + base64.encoded_len(plain_len)
+}
+
+fn aead_seal_prefixed_to(dst: []u8, prefix: str, key: *const [32]u8, aad: []const u8, plain: []const u8) str!io.IoErr {
+  total := aead_envelope_len(prefix.len, plain.len)
+  if dst.len < total { fail .InvalidInput }
   nonce: [12]u8
   random.fill(nonce[..]) catch { fail .InvalidInput }
   tag: [16]u8
-  region scratch {
+
+  _ = slice.copy(dst[..prefix.len], prefix)
+  off := prefix.len
+  _ = base64.encode_to(dst[off..off + 16], nonce[..])
+  dst[off + 16] = ':'
+
+  if plain.len <= 256 {
+    cipher_stack: [256]u8
+    cipher := cipher_stack[..plain.len]
+    aead.seal(cipher, tag[..], plain, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
+    _ = base64.encode_to(dst[off + 17..off + 41], tag[..])
+    dst[off + 41] = ':'
+    _ = base64.encode_to(dst[off + 42..total], cipher)
+    return #cast(str, dst[..total])
+  }
+  if plain.len <= 1024 {
+    cipher_stack: [1024]u8
+    cipher := cipher_stack[..plain.len]
+    aead.seal(cipher, tag[..], plain, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
+    _ = base64.encode_to(dst[off + 17..off + 41], tag[..])
+    dst[off + 41] = ':'
+    _ = base64.encode_to(dst[off + 42..total], cipher)
+    return #cast(str, dst[..total])
+  }
+
+  region scratch(block: 64 * 1024) {
     cipher := #alloc([]u8, plain.len)
     aead.seal(cipher, tag[..], plain, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
-    n_b64 := b64_encode(nonce[..])
-    t_b64 := b64_encode(tag[..])
-    c_b64 := b64_encode(cipher)
-    in out {
-      return strings.format("{}{}:{}:{}", prefix, n_b64, t_b64, c_b64)
-    }
+    _ = base64.encode_to(dst[off + 17..off + 41], tag[..])
+    dst[off + 41] = ':'
+    _ = base64.encode_to(dst[off + 42..total], cipher)
   }
+  return #cast(str, dst[..total])
+}
+
+fn aead_seal_prefixed(prefix: str, key: *const [32]u8, aad: []const u8, plain: []const u8) str!io.IoErr in region {
+  total := aead_envelope_len(prefix.len, plain.len)
+  out := #alloc([]u8, total)
+  return try aead_seal_prefixed_to(out, prefix, key, aad, plain)
 }
 
 // Encrypts plaintext using ChaCha20-Poly1305 AEAD bound to `aad` -> `dial-v1:<nonce_b64>:<tag_b64>:<ct_b64>`.
@@ -86,80 +132,145 @@ pub fn aead_open_str(key: *const [32]u8, aad: str, envelope: str) []u8!io.IoErr 
 
 // Appends `<len>:<bytes>` so no field can absorb a separator from its neighbour.
 pub fn append_length_prefixed(b: *strings.Builder, field: str) in region {
-  strings.push_format(b, "{}:", field.len)
+  lbuf: [24]u8
+  ls := fmt.u64_decimal_to(lbuf[..], field.len)
+  strings.push_bytes(b, ls)
+  strings.push_byte(b, ':')
   strings.push(b, field)
+}
+
+fn fmt_append_lp(fb: *fmt.Buffer, field: str) {
+  fmt.write_u64(fb, field.len)
+  fmt.write_byte(fb, ':')
+  fmt.write_str(fb, field)
+}
+
+fn aad_v2_into(dst: []u8, domain: str, parts: []const str) []const u8! {
+  fb := fmt.buffer(dst)
+  fmt.write_str(&fb, "dial-aad-v2|")
+  fmt_append_lp(&fb, domain)
+  for p in parts {
+    fmt.write_byte(&fb, '|')
+    fmt_append_lp(&fb, p)
+  }
+  return try fmt.finish(&fb)
 }
 
 // The unambiguous AEAD binding used by `dial-v2:` envelopes: a version tag, the domain
 // and every part, each length-prefixed.
 pub fn aad_v2(domain: str, parts: []const str) str in region {
-  b: strings.Builder
+  cap: usize = 12 + domain.len + 21
+  for p in parts { cap += 1 + p.len + 21 }
+  b := strings.make_builder(cap)
   strings.push(&b, "dial-aad-v2|")
   append_length_prefixed(&b, domain)
   for p in parts {
-    strings.push(&b, "|")
+    strings.push_byte(&b, '|')
     append_length_prefixed(&b, p)
   }
   return strings.text(&b)
 }
 
-// Encrypts plaintext into a `dial-v2:` envelope bound to aad_v2(domain, parts).
-pub fn aead_seal_bound(key: *const [32]u8, domain: str, parts: []const str, plain: []const u8) str!io.IoErr in region out {
-  region scratch {
-    aad := aad_v2(domain, parts)
-    in out {
-      return try aead_seal_prefixed("dial-v2:", key, aad, plain)
+fn aead_seal_bound_to(dst: []u8, key: *const [32]u8, domain: str, parts: []const str, plain: []const u8) str!io.IoErr {
+  aad_stack: [128]u8
+  aad := aad_v2_into(aad_stack[..], domain, parts) catch {
+    region scratch(block: 64 * 1024) {
+      aad_h := aad_v2(domain, parts)
+      return try aead_seal_prefixed_to(dst, "dial-v2:", key, aad_h, plain)
     }
   }
+  return try aead_seal_prefixed_to(dst, "dial-v2:", key, aad, plain)
+}
+
+// Encrypts plaintext into a `dial-v2:` envelope bound to aad_v2(domain, parts).
+pub fn aead_seal_bound(key: *const [32]u8, domain: str, parts: []const str, plain: []const u8) str!io.IoErr in region {
+  total := aead_envelope_len(8, plain.len)
+  out := #alloc([]u8, total)
+  return try aead_seal_bound_to(out, key, domain, parts, plain)
+}
+
+fn aead_open_v2(key: *const [32]u8, domain: str, parts: []const str, rest: str) []u8!io.IoErr in region out {
+  aad_stack: [128]u8
+  aad := aad_v2_into(aad_stack[..], domain, parts) catch {
+    region scratch(block: 64 * 1024) {
+      aad_h := aad_v2(domain, parts)
+      in out {
+        return try aead_open_prefixed(key, aad_h, rest)
+      }
+    }
+  }
+  in out {
+    return try aead_open_prefixed(key, aad, rest)
+  }
+}
+
+fn aead_open_v2_to(dst: []u8, key: *const [32]u8, domain: str, parts: []const str, rest: str) []u8!io.IoErr {
+  aad_stack: [128]u8
+  aad := aad_v2_into(aad_stack[..], domain, parts) catch {
+    region scratch(block: 64 * 1024) {
+      aad_h := aad_v2(domain, parts)
+      return try aead_open_prefixed_to(dst, key, aad_h, rest)
+    }
+  }
+  return try aead_open_prefixed_to(dst, key, aad, rest)
 }
 
 // Opens a `dial-v2:` envelope bound to aad_v2(domain, parts), or a `dial-v1:` envelope
 // written by an earlier release, which was bound to the legacy string `legacy_aad`.
-pub fn aead_open_bound(key: *const [32]u8, legacy_aad: str, domain: str, parts: []const str, envelope: str) []u8!io.IoErr in region out {
+pub fn aead_open_bound(key: *const [32]u8, legacy_aad: str, domain: str, parts: []const str, envelope: str) []u8!io.IoErr in region {
   if strings.starts_with(envelope, "dial-v2:") {
-    region scratch {
-      aad := aad_v2(domain, parts)
-      in out {
-        return try aead_open_prefixed(key, aad, envelope[8..])
-      }
-    }
+    return try aead_open_v2(key, domain, parts, envelope[8..])
   }
   return try aead_open_str(key, legacy_aad, envelope)
 }
 
-fn aead_open_prefixed(key: *const [32]u8, aad: []const u8, rest: str) []u8!io.IoErr in region out {
+fn aead_open_prefixed_to(dst: []u8, key: *const [32]u8, aad: []const u8, rest: str) []u8!io.IoErr {
   p1 := strings.cut(rest, ":")
-  if !p1.found { fail .InvalidInput }
+  if !p1.found || p1.before.len != 16 { fail .InvalidInput }
   p2 := strings.cut(p1.after, ":")
-  if !p2.found { fail .InvalidInput }
+  if !p2.found || p2.before.len != 24 { fail .InvalidInput }
 
-  region scratch {
-    nonce := try b64_decode(p1.before)
-    tag := try b64_decode(p2.before)
-    cipher := try b64_decode(p2.after)
-    if nonce.len != 12 || tag.len != 16 { fail .InvalidInput }
-
-    in out {
-      plain := #alloc([]u8, cipher.len)
-      aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch { fail .PermissionDenied }
-      return plain
-    }
-  }
-}
-
-// Authenticates a ChaCha20-Poly1305 envelope's Poly1305 MAC without running ChaCha20
-// decryption or materializing plaintext in memory.
-fn aead_verify_prefixed(key: *const [32]u8, aad: []const u8, rest: str) !io.IoErr in region {
-  p1 := strings.cut(rest, ":")
-  if !p1.found { fail .InvalidInput }
-  p2 := strings.cut(p1.after, ":")
-  if !p2.found { fail .InvalidInput }
-
-  nonce := try b64_decode(p1.before)
-  tag := try b64_decode(p2.before)
-  cipher := try b64_decode(p2.after)
+  nonce_buf: [12]u8
+  tag_buf: [16]u8
+  nonce := base64.decode_to(nonce_buf[..], p1.before) catch { fail .InvalidInput }
+  tag := base64.decode_to(tag_buf[..], p2.before) catch { fail .InvalidInput }
   if nonce.len != 12 || tag.len != 16 { fail .InvalidInput }
 
+  if p2.after.len % 4 != 0 { fail .InvalidInput }
+  max_len := (p2.after.len / 4) * 3
+  if dst.len < max_len {
+    cipher_len := base64.decoded_len(p2.after) catch { fail .InvalidInput }
+    if dst.len < cipher_len { fail .InvalidInput }
+  }
+  plain := base64.decode_to(dst, p2.after) catch { fail .InvalidInput }
+  aead.open(plain, plain, tag, aad, key.*[..], nonce) catch {
+    for i in 0..plain.len { plain[i] = 0 }
+    fail .PermissionDenied
+  }
+  return plain
+}
+
+fn aead_open_prefixed(key: *const [32]u8, aad: []const u8, rest: str) []u8!io.IoErr in region {
+  p1 := strings.cut(rest, ":")
+  if !p1.found || p1.before.len != 16 { fail .InvalidInput }
+  p2 := strings.cut(p1.after, ":")
+  if !p2.found || p2.before.len != 24 { fail .InvalidInput }
+
+  nonce_buf: [12]u8
+  tag_buf: [16]u8
+  nonce := base64.decode_to(nonce_buf[..], p1.before) catch { fail .InvalidInput }
+  tag := base64.decode_to(tag_buf[..], p2.before) catch { fail .InvalidInput }
+  if nonce.len != 12 || tag.len != 16 { fail .InvalidInput }
+
+  plain := base64.decode_str(p2.after) catch { fail .InvalidInput }
+  aead.open(plain, plain, tag, aad, key.*[..], nonce) catch {
+    for i in 0..plain.len { plain[i] = 0 }
+    fail .PermissionDenied
+  }
+  return plain
+}
+
+fn aead_verify_poly1305(key: *const [32]u8, nonce: []const u8, tag: []const u8, aad: []const u8, cipher: []const u8) !io.IoErr {
   first: [64]u8
   chacha.block(first[..], key.*[..], nonce, 0) catch { fail .InvalidInput }
   state := poly.make(first[..32]) catch { fail .InvalidInput }
@@ -180,17 +291,61 @@ fn aead_verify_prefixed(key: *const [32]u8, aad: []const u8, rest: str) !io.IoEr
   if !constant_time_equal(expected[..], tag) { fail .PermissionDenied }
 }
 
+// Authenticates a ChaCha20-Poly1305 envelope's Poly1305 MAC without running ChaCha20
+// decryption or materializing plaintext in memory.
+fn aead_verify_prefixed(key: *const [32]u8, aad: []const u8, rest: str) !io.IoErr {
+  p1 := strings.cut(rest, ":")
+  if !p1.found || p1.before.len != 16 { fail .InvalidInput }
+  p2 := strings.cut(p1.after, ":")
+  if !p2.found || p2.before.len != 24 { fail .InvalidInput }
+
+  nonce_buf: [12]u8
+  tag_buf: [16]u8
+  nonce := base64.decode_to(nonce_buf[..], p1.before) catch { fail .InvalidInput }
+  tag := base64.decode_to(tag_buf[..], p2.before) catch { fail .InvalidInput }
+  if nonce.len != 12 || tag.len != 16 { fail .InvalidInput }
+
+  if p2.after.len % 4 != 0 { fail .InvalidInput }
+  max_c := (p2.after.len / 4) * 3
+  if max_c <= 256 {
+    cbuf: [256]u8
+    cipher := base64.decode_to(cbuf[..], p2.after) catch { fail .InvalidInput }
+    try aead_verify_poly1305(key, nonce, tag, aad, cipher)
+    return
+  }
+  if max_c <= 1024 {
+    cbuf: [1024]u8
+    cipher := base64.decode_to(cbuf[..], p2.after) catch { fail .InvalidInput }
+    try aead_verify_poly1305(key, nonce, tag, aad, cipher)
+    return
+  }
+  region scratch(block: 64 * 1024) {
+    cipher := base64.decode_str(p2.after) catch { fail .InvalidInput }
+    try aead_verify_poly1305(key, nonce, tag, aad, cipher)
+  }
+}
+
+fn aead_verify_v2(key: *const [32]u8, domain: str, parts: []const str, rest: str) !io.IoErr {
+  aad_stack: [128]u8
+  aad := aad_v2_into(aad_stack[..], domain, parts) catch {
+    region scratch(block: 64 * 1024) {
+      aad_h := aad_v2(domain, parts)
+      try aead_verify_prefixed(key, aad_h, rest)
+      return
+    }
+  }
+  try aead_verify_prefixed(key, aad, rest)
+}
+
 // Authenticates a `dial-v2:` or `dial-v1:` envelope without decrypting its payload,
 // reclaiming all temporary allocations on return.
 pub fn aead_verify_bound(key: *const [32]u8, legacy_aad: str, domain: str, parts: []const str, envelope: str) !io.IoErr {
-  region {
-    if strings.starts_with(envelope, "dial-v2:") {
-      try aead_verify_prefixed(key, aad_v2(domain, parts), envelope[8..])
-      return
-    }
-    if !strings.starts_with(envelope, "dial-v1:") { fail .InvalidInput }
-    try aead_verify_prefixed(key, legacy_aad, envelope[8..])
+  if strings.starts_with(envelope, "dial-v2:") {
+    try aead_verify_v2(key, domain, parts, envelope[8..])
+    return
   }
+  if !strings.starts_with(envelope, "dial-v1:") { fail .InvalidInput }
+  try aead_verify_prefixed(key, legacy_aad, envelope[8..])
 }
 
 // Generates a CSPRNG high-entropy password of `length` characters (default 24, min 8, max 128).
@@ -325,11 +480,18 @@ pub fn hmac_sha1(dst: []u8, key: []const u8, msg: []const u8) {
     for i in 0..key.len { kblk[i] = key[i] }
   }
   ihash: [20]u8
-  region {
-    inner := #alloc([]u8, 64 + msg.len)
-    for i in 0..64 { inner[i] = kblk[i] ^ 0x36 }
-    for i in 0..msg.len { inner[64 + i] = msg[i] }
-    sha1_sum(ihash[..], inner)
+  if msg.len <= 64 {
+    inner_stack: [128]u8
+    for i in 0..64 { inner_stack[i] = kblk[i] ^ 0x36 }
+    for i in 0..msg.len { inner_stack[64 + i] = msg[i] }
+    sha1_sum(ihash[..], inner_stack[..64 + msg.len])
+  } else {
+    region scratch(block: 64 * 1024) {
+      inner := #alloc([]u8, 64 + msg.len)
+      for i in 0..64 { inner[i] = kblk[i] ^ 0x36 }
+      for i in 0..msg.len { inner[64 + i] = msg[i] }
+      sha1_sum(ihash[..], inner)
+    }
   }
 
   outer: [84]u8
@@ -338,9 +500,7 @@ pub fn hmac_sha1(dst: []u8, key: []const u8, msg: []const u8) {
   sha1_sum(dst, outer[..])
 }
 
-// RFC 4648 Base32 decoder (case-insensitive, ignores spaces/hyphens/padding).
-pub fn base32_decode(input: str) []u8!io.IoErr in region {
-  out := #alloc([]u8, (input.len * 5) / 8 + 1)
+fn base32_decode_to(out: []u8, input: str) []u8!io.IoErr {
   n: usize = 0
   acc: u32 = 0
   bits: u32 = 0
@@ -360,11 +520,18 @@ pub fn base32_decode(input: str) []u8!io.IoErr in region {
     bits += 5
     if bits >= 8 {
       bits -= 8
+      if n >= out.len { fail .InvalidInput }
       out[n] = (acc >> bits) & 0xFF
       n += 1
     }
   }
   return out[..n]
+}
+
+// RFC 4648 Base32 decoder (case-insensitive, ignores spaces/hyphens/padding).
+pub fn base32_decode(input: str) []u8!io.IoErr in region {
+  out := #alloc([]u8, (input.len * 5) / 8 + 1)
+  return try base32_decode_to(out, input)
 }
 
 // Extracts the Base32 secret from either a raw secret string or an `otpauth://totp/...?secret=XXX` URI.
@@ -390,8 +557,7 @@ pub struct TotpCode {
   period: i64,
 }
 
-// Computes an RFC 6238 6-digit TOTP code at `unix_secs` with 30-second step.
-pub fn totp_at(secret_or_uri: str, unix_secs: i64) TotpCode!io.IoErr in region out {
+fn totp_at_into(buf: *[6]u8, secret_or_uri: str, unix_secs: i64) TotpCode!io.IoErr {
   sec_b32 := extract_totp_secret(secret_or_uri)
   period: i64 = 30
   counter: u64 = #cast(u64, unix_secs / period)
@@ -401,28 +567,43 @@ pub fn totp_at(secret_or_uri: str, unix_secs: i64) TotpCode!io.IoErr in region o
     ctr_bytes[i] = (counter >> shift) & 0xFF
   }
   mac: [20]u8
-  region scratch {
-    key := try base32_decode(sec_b32)
+  max_key := (sec_b32.len * 5) / 8 + 1
+  if max_key <= 128 {
+    key_stack: [128]u8
+    key := try base32_decode_to(key_stack[..], sec_b32)
     if key.len == 0 { fail .InvalidInput }
     hmac_sha1(mac[..], key, ctr_bytes[..])
+  } else {
+    region scratch(block: 64 * 1024) {
+      key := try base32_decode(sec_b32)
+      if key.len == 0 { fail .InvalidInput }
+      hmac_sha1(mac[..], key, ctr_bytes[..])
+    }
   }
   offset: usize = mac[19] & 0x0F
   bin_code: u32 = ((#cast(u32, mac[offset] & 0x7F)) << 24) | (#cast(u32, mac[offset + 1]) << 16) | (#cast(u32, mac[offset + 2]) << 8) | #cast(u32, mac[offset + 3])
   otp := bin_code % 1000000
-  // Zero-pad to 6 digits
-  buf: [6]u8
   v := otp
   for i in 0..6 {
-    buf[5 - i] = #cast(u8, '0' + (v % 10))
+    buf.*[5 - i] = #cast(u8, '0' + (v % 10))
     v /= 10
   }
   rem := period - (unix_secs % period)
-  in out {
-    return .{
-      code: #clone(#cast(str, buf[..])),
-      remaining_secs: rem,
-      period: period,
-    }
+  return .{
+    code: #cast(str, buf.*[..]),
+    remaining_secs: rem,
+    period: period,
+  }
+}
+
+// Computes an RFC 6238 6-digit TOTP code at `unix_secs` with 30-second step.
+pub fn totp_at(secret_or_uri: str, unix_secs: i64) TotpCode!io.IoErr in region {
+  buf: [6]u8
+  tc := try totp_at_into(&buf, secret_or_uri, unix_secs)
+  return .{
+    code: #clone(tc.code),
+    remaining_secs: tc.remaining_secs,
+    period: tc.period,
   }
 }
 
@@ -435,17 +616,31 @@ pub fn token_hash(raw_token: str) str in region {
   return sha256_hex(raw_token)
 }
 
-pub fn mint_bearer_token(key: *const [32]u8, token_id: str, subject: str) str!io.IoErr in region out {
-  region scratch {
-    nonce := try random_hex(12)
-    body := strings.format("dlt1.{}.{}.{}", token_id, subject, nonce)
-    mac: [32]u8
-    _ = hmac.sha256(mac[..], key.*[..], body)
-    mac_hex := hex_encode(mac[..16])
-    in out {
-      return strings.format("{}.{}", body, mac_hex)
-    }
-  }
+pub fn mint_bearer_token(key: *const [32]u8, token_id: str, subject: str) str!io.IoErr in region {
+  nonce_raw: [12]u8
+  random.fill(nonce_raw[..]) catch { fail .InvalidInput }
+  nonce_hex: [24]u8
+  _ = hex_enc.encode_to(nonce_hex[..], nonce_raw[..])
+
+  body_len := 5 + token_id.len + 1 + subject.len + 1 + 24
+  out := #alloc([]u8, body_len + 1 + 32)
+  _ = slice.copy(out[0..5], "dlt1.")
+  p: usize = 5
+  _ = slice.copy(out[p..p + token_id.len], token_id)
+  p += token_id.len
+  out[p] = '.'
+  p += 1
+  _ = slice.copy(out[p..p + subject.len], subject)
+  p += subject.len
+  out[p] = '.'
+  p += 1
+  _ = slice.copy(out[p..p + 24], nonce_hex[..])
+
+  mac: [32]u8
+  _ = hmac.sha256(mac[..], key.*[..], out[..body_len])
+  out[body_len] = '.'
+  _ = hex_enc.encode_to(out[body_len + 1..], mac[..16])
+  return #cast(str, out)
 }
 
 // Parses a version number written canonically: decimal digits only, no sign, no leading

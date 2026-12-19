@@ -3,8 +3,11 @@
 
 use kit "../deps/kit"
 use "core/crypto/hmac"
+use "core/crypto/sha256"
+use "core/fmt"
 use "core/io"
 use "core/slice"
+use hex_enc "heap/encoding/hex"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/net/http"
@@ -118,9 +121,9 @@ fn webhook_worker_main(w: *WebhookWorker) {
     w.count -= 1
     sync.unlock(&w.lock)
 
-    region work {
-      url := #clone(#cast(str, url_buf[..ulen]))
-      body := #clone(#cast(str, body_buf[..blen]))
+    region work(block: 64 * 1024) {
+      url := #cast(str, url_buf[..ulen])
+      body := #cast(str, body_buf[..blen])
       if !roots_loaded && strings.starts_with(url, "https://") {
         in roots_mem {
           http.pool_load_system_roots(&pool) catch {}
@@ -175,36 +178,44 @@ fn emit_audit_webhook(store: *DialStore, subject: str, action: str, path: str, o
   }
   if store.webhook_worker == nil { return }
 
-  region {
-    url := #clone(store.audit_webhook_url)
-    body := strings.format(
-      "{{\"source\":\"dial\",\"subject\":{},\"action\":{},\"path\":{},\"outcome\":{},\"detail\":{},\"entry_hash\":{},\"timestamp\":{}}}",
-      json.write_string(subject),
-      json.write_string(action),
-      json.write_string(path),
-      json.write_string(outcome),
-      json.write_string(detail),
-      json.write_string(entry_hash),
-      ts,
-    )
-    if body.len > WebhookMaxBody { return }
+  body_buf: [WebhookMaxBody]u8
+  w := json.writer(body_buf[..])
+  json.object_begin(&w)
+  json.field(&w, "source", "dial")
+  json.field(&w, "subject", subject)
+  json.field(&w, "action", action)
+  json.field(&w, "path", path)
+  json.field(&w, "outcome", outcome)
+  json.field(&w, "detail", detail)
+  json.field(&w, "entry_hash", entry_hash)
+  json.field(&w, "timestamp", ts)
+  json.object_end(&w)
+  body := json.finish_bytes(&w) catch { return }
+  url_buf: [WebhookMaxUrl]u8
+  ulen: usize = 0
+  in store.mem {
+    ulen = store.audit_webhook_url.len
+    if ulen > 0 && ulen <= WebhookMaxUrl {
+      _ = slice.copy(url_buf[..ulen], store.audit_webhook_url)
+    }
+  }
+  if ulen == 0 || ulen > WebhookMaxUrl { return }
 
-    in store.webhook_mem {
-      w := store.webhook_worker
-      if w != nil {
-        sync.lock(&w.lock)
-        if !w.stopping && w.count < WebhookQueueCap {
-          slot := &w.slots[w.tail]
-          _ = slice.copy(slot.url[..url.len], url)
-          slot.url_len = url.len
-          _ = slice.copy(slot.body[..body.len], body)
-          slot.body_len = body.len
-          w.tail = (w.tail + 1) % WebhookQueueCap
-          w.count += 1
-          sync.condition_signal(&w.cond)
-        }
-        sync.unlock(&w.lock)
+  in store.webhook_mem {
+    worker := store.webhook_worker
+    if worker != nil {
+      sync.lock(&worker.lock)
+      if !worker.stopping && worker.count < WebhookQueueCap {
+        slot := &worker.slots[worker.tail]
+        _ = slice.copy(slot.url[..ulen], url_buf[..ulen])
+        slot.url_len = ulen
+        _ = slice.copy(slot.body[..body.len], body)
+        slot.body_len = body.len
+        worker.tail = (worker.tail + 1) % WebhookQueueCap
+        worker.count += 1
+        sync.condition_signal(&worker.cond)
       }
+      sync.unlock(&worker.lock)
     }
   }
 }
@@ -218,9 +229,10 @@ fn emit_audit_webhook(store: *DialStore, subject: str, action: str, path: str, o
 // still verify by their own rule, but only as a prefix of the chain.
 const AuditV2Prefix: str = "v2:"
 
-fn audit_key(store: *const DialStore) [32]u8 {
-  if store.audit_key_ready { return store.audit_key_cached }
-  return audit_key_of(&store.master_key)
+fn audit_hmac_key_for(store: *const DialStore) hmac.Sha256Key {
+  if store.audit_key_ready { return store.audit_hmac_key }
+  ak := audit_key_of(&store.master_key)
+  return hmac.sha256_key(ak[..])
 }
 
 fn audit_key_of(mk: *const [32]u8) [32]u8 {
@@ -229,49 +241,106 @@ fn audit_key_of(mk: *const [32]u8) [32]u8 {
   return k
 }
 
-fn audit_v2_hash(key: *const [32]u8, id: i64, prev_hash: str, ts: i64, subject: str, action: str, path: str, outcome: str, detail: str) str in region out {
+fn sha256_update_lp(st: *sha256.State, field: []const u8) {
+  lbuf: [24]u8
+  ls := fmt.u64_decimal_to(lbuf[..], field.len)
+  sha256.update(st, ls)
+  colon: [1]u8 = [':']
+  sha256.update(st, colon[..])
+  sha256.update(st, field)
+}
+
+fn sha256_update_lp_i64(st: *sha256.State, v: i64) {
+  vbuf: [24]u8
+  vs := fmt.i64_decimal_to(vbuf[..], v)
+  sha256_update_lp(st, vs)
+}
+
+fn hmac_finish_with(key: *const hmac.Sha256Key, inner: *sha256.State, dst: []u8) {
+  inner_digest: [32]u8
+  _ = sha256.finish(inner, inner_digest[..])
+  outer := key.outer
+  sha256.update(&outer, inner_digest[..])
+  _ = sha256.finish(&outer, dst)
+}
+
+fn audit_v2_hash_into(
+  dst: *[67]u8,
+  key: *const hmac.Sha256Key,
+  id: i64,
+  prev_hash: str,
+  ts: i64,
+  subject: str,
+  action: str,
+  path: str,
+  outcome: str,
+  detail: str,
+) str {
+  inner := key.inner
+  sha256.update(&inner, "dial-audit-v2")
+  sha256_update_lp_i64(&inner, id)
+  sha256_update_lp(&inner, prev_hash)
+  sha256_update_lp_i64(&inner, ts)
+  sha256_update_lp(&inner, subject)
+  sha256_update_lp(&inner, action)
+  sha256_update_lp(&inner, path)
+  sha256_update_lp(&inner, outcome)
+  sha256_update_lp(&inner, detail)
   mac: [32]u8
-  region scratch {
-    b: strings.Builder
-    strings.push(&b, "dial-audit-v2")
-    append_length_prefixed(&b, strings.format("{}", id))
-    append_length_prefixed(&b, prev_hash)
-    append_length_prefixed(&b, strings.format("{}", ts))
-    append_length_prefixed(&b, subject)
-    append_length_prefixed(&b, action)
-    append_length_prefixed(&b, path)
-    append_length_prefixed(&b, outcome)
-    append_length_prefixed(&b, detail)
-    _ = hmac.sha256(mac[..], key.*[..], strings.bytes(&b))
-  }
-  in out {
-    return strings.format("{}{}", AuditV2Prefix, hex_encode(mac[..]))
-  }
+  hmac_finish_with(key, &inner, mac[..])
+  dst.*[0] = 'v'
+  dst.*[1] = '2'
+  dst.*[2] = ':'
+  _ = hex_enc.encode_to(dst.*[3..67], mac[..])
+  return #cast(str, dst.*[..])
+}
+
+fn audit_v2_hash(key: *const [32]u8, id: i64, prev_hash: str, ts: i64, subject: str, action: str, path: str, outcome: str, detail: str) str in region {
+  hk := hmac.sha256_key(key.*[..])
+  buf: [67]u8
+  return #clone(audit_v2_hash_into(&buf, &hk, id, prev_hash, ts, subject, action, path, outcome, detail))
+}
+
+fn audit_legacy_hash_into(dst: *[64]u8, prev_hash: str, ts: i64, subject: str, action: str, path: str, outcome: str, detail: str) str {
+  st := sha256.make()
+  bar: [1]u8 = ['|']
+  ts_buf: [24]u8
+  ts_s := fmt.i64_decimal_to(ts_buf[..], ts)
+  sha256.update(&st, prev_hash)
+  sha256.update(&st, bar[..])
+  sha256.update(&st, ts_s)
+  sha256.update(&st, bar[..])
+  sha256.update(&st, subject)
+  sha256.update(&st, bar[..])
+  sha256.update(&st, action)
+  sha256.update(&st, bar[..])
+  sha256.update(&st, path)
+  sha256.update(&st, bar[..])
+  sha256.update(&st, outcome)
+  sha256.update(&st, bar[..])
+  sha256.update(&st, detail)
+  digest: [32]u8
+  _ = sha256.finish(&st, digest[..])
+  _ = hex_enc.encode_to(dst.*[..], digest[..])
+  return #cast(str, dst.*[..])
 }
 
 // The hash earlier releases wrote; kept so their rows still verify.
-fn audit_legacy_hash(prev_hash: str, ts: i64, subject: str, action: str, path: str, outcome: str, detail: str) str in region out {
-  region scratch {
-    msg := strings.format("{}|{}|{}|{}|{}|{}|{}", prev_hash, ts, subject, action, path, outcome, detail)
-    in out {
-      return sha256_hex(msg)
-    }
-  }
+fn audit_legacy_hash(prev_hash: str, ts: i64, subject: str, action: str, path: str, outcome: str, detail: str) str in region {
+  buf: [64]u8
+  return #clone(audit_legacy_hash_into(&buf, prev_hash, ts, subject, action, path, outcome, detail))
 }
 
-fn audit_head_mac(key: *const [32]u8, last_id: i64, last_hash: str, count: i64) str in region out {
+fn audit_head_mac_into(dst: *[64]u8, key: *const hmac.Sha256Key, last_id: i64, last_hash: str, count: i64) str {
+  inner := key.inner
+  sha256.update(&inner, "dial-audit-head-v2")
+  sha256_update_lp_i64(&inner, last_id)
+  sha256_update_lp(&inner, last_hash)
+  sha256_update_lp_i64(&inner, count)
   mac: [32]u8
-  region scratch {
-    b: strings.Builder
-    strings.push(&b, "dial-audit-head-v2")
-    append_length_prefixed(&b, strings.format("{}", last_id))
-    append_length_prefixed(&b, last_hash)
-    append_length_prefixed(&b, strings.format("{}", count))
-    _ = hmac.sha256(mac[..], key.*[..], strings.bytes(&b))
-  }
-  in out {
-    return hex_encode(mac[..])
-  }
+  hmac_finish_with(key, &inner, mac[..])
+  _ = hex_enc.encode_to(dst.*[..], mac[..])
+  return #cast(str, dst.*[..])
 }
 
 struct AuditHead {
@@ -312,38 +381,77 @@ fn audit_has_v2_rows(store: *const DialStore) bool!io.IoErr {
   return try sq.next(&q.statement)
 }
 
-fn audit_append(store: *DialStore, key: *const [32]u8, subject: str, action: str, path: str, outcome: str, detail: str, ts: i64) str!io.IoErr in region {
-  head := AuditHead{}
+fn audit_append_into(
+  eh_dst: *[67]u8,
+  store: *DialStore,
+  key: *const hmac.Sha256Key,
+  subject: str,
+  action: str,
+  path: str,
+  outcome: str,
+  detail: str,
+  ts: i64,
+) str!io.IoErr {
+  head_found := false
+  head_last_id: i64 = 0
+  head_count: i64 = 0
+  prev_buf: [128]u8
+  prev_hash: str = "genesis"
+  mac_buf: [128]u8
+  head_mac: str = ""
   max_id: i64 = 0
   have_max := false
+
   if store.audit_head_table_known && store.audit_head_table_exists {
     hq := try sq.cached_str(store.stmts, "SELECT last_id, last_hash, entry_count, mac, (SELECT COALESCE(MAX(id), 0) FROM audit_log) FROM audit_head WHERE id = 1")
     sq.done(hq)
     if try sq.next(hq) {
-      head = .{
-        found: true,
-        last_id: sq.integer(hq, 0),
-        last_hash: sq.text_str(hq, 1),
-        count: sq.integer(hq, 2),
-        mac: sq.text_str(hq, 3),
+      head_found = true
+      head_last_id = sq.integer(hq, 0)
+      lh := sq.borrowed_str(hq, 1)
+      if lh.len > prev_buf.len {
+        sq.done(hq)
+        fail .PermissionDenied
       }
+      _ = slice.copy(prev_buf[..lh.len], lh)
+      prev_hash = #cast(str, prev_buf[..lh.len])
+      head_count = sq.integer(hq, 2)
+      hm_s := sq.borrowed_str(hq, 3)
+      if hm_s.len > mac_buf.len {
+        sq.done(hq)
+        fail .PermissionDenied
+      }
+      _ = slice.copy(mac_buf[..hm_s.len], hm_s)
+      head_mac = #cast(str, mac_buf[..hm_s.len])
       max_id = sq.integer(hq, 4)
       have_max = true
     }
     sq.done(hq)
   } else {
-    head = try load_audit_head(store)
+    region scratch(block: 64 * 1024) {
+      head := try load_audit_head(store)
+      if head.found {
+        if head.last_hash.len > prev_buf.len || head.mac.len > mac_buf.len { fail .PermissionDenied }
+        head_found = true
+        head_last_id = head.last_id
+        _ = slice.copy(prev_buf[..head.last_hash.len], head.last_hash)
+        prev_hash = #cast(str, prev_buf[..head.last_hash.len])
+        head_count = head.count
+        _ = slice.copy(mac_buf[..head.mac.len], head.mac)
+        head_mac = #cast(str, mac_buf[..head.mac.len])
+      }
+    }
   }
-  prev_hash: str = "genesis"
+
   next_id: i64 = 1
   count: i64 = 0
-  if head.found {
+  if head_found {
     // Refuse to extend a head that does not carry our MAC: re-MACing it would launder the tamper.
-    want := audit_head_mac(key, head.last_id, head.last_hash, head.count)
-    if !constant_time_equal_str(want, head.mac) { fail .PermissionDenied }
-    prev_hash = head.last_hash
-    next_id = head.last_id + 1
-    count = head.count
+    want_buf: [64]u8
+    want := audit_head_mac_into(&want_buf, key, head_last_id, prev_hash, head_count)
+    if !constant_time_equal_str(want, head_mac) { fail .PermissionDenied }
+    next_id = head_last_id + 1
+    count = head_count
   } else {
     // First keyed entry: a new vault, or a store written by an earlier release, whose
     // legacy rows are adopted as the chain prefix. A missing head is a tamper once the
@@ -355,8 +463,12 @@ fn audit_append(store: *DialStore, key: *const [32]u8, subject: str, action: str
     defer sq.finalize(&lq.statement)
     if try sq.next(&lq.statement) {
       next_id = sq.integer(&lq.statement, 0) + 1
-      ph := sq.text_str(&lq.statement, 1)
-      if ph.len > 0 { prev_hash = ph }
+      ph := sq.borrowed_str(&lq.statement, 1)
+      if ph.len > 0 {
+        if ph.len > prev_buf.len { fail .PermissionDenied }
+        _ = slice.copy(prev_buf[..ph.len], ph)
+        prev_hash = #cast(str, prev_buf[..ph.len])
+      }
     }
     cq := try sq.prepare_str(store.db, "SELECT COUNT(*) FROM audit_log")
     defer sq.finalize(&cq.statement)
@@ -372,7 +484,7 @@ fn audit_append(store: *DialStore, key: *const [32]u8, subject: str, action: str
   }
   if next_id <= max_id { next_id = max_id + 1 }
 
-  eh := audit_v2_hash(key, next_id, prev_hash, ts, subject, action, path, outcome, detail)
+  eh := audit_v2_hash_into(eh_dst, key, next_id, prev_hash, ts, subject, action, path, outcome, detail)
   ins := try sq.cached_str(
     store.stmts,
     "INSERT INTO audit_log (id, subject, action, path, outcome, detail, created_at, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -391,7 +503,8 @@ fn audit_append(store: *DialStore, key: *const [32]u8, subject: str, action: str
   _ = try sq.step(ins)
 
   new_count := count + 1
-  hm := audit_head_mac(key, next_id, eh, new_count)
+  hm_buf: [64]u8
+  hm := audit_head_mac_into(&hm_buf, key, next_id, eh, new_count)
   up := try sq.cached_str(
     store.stmts,
     "INSERT INTO audit_head (id, last_id, last_hash, entry_count, mac) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET last_id=excluded.last_id, last_hash=excluded.last_hash, entry_count=excluded.entry_count, mac=excluded.mac",
@@ -416,48 +529,52 @@ pub fn record_audit(store: *DialStore, subject: str, action: str, path: str, out
     }
     return
   }
-  region {
-    key := audit_key(store)
-    own_tx := !sq.in_transaction(store.db)
-    if own_tx { try sq.begin(store.db, .Immediate) }
-    eh := audit_append(store, &key, subject, action, path, outcome, detail, ts) catch ""
-    if eh.len == 0 {
-      if own_tx {
-        sq.rollback(store.db) catch {}
-      }
-      // The chain refused the entry (its head is missing or forged); the SIEM still hears of it.
-      if store.audit_webhook_url.len > 0 {
-        emit_audit_webhook(store, subject, action, path, outcome, detail, "", ts)
-      }
-      fail .PermissionDenied
+  hk := audit_hmac_key_for(store)
+  own_tx := !sq.in_transaction(store.db)
+  if own_tx { try sq.begin(store.db, .Immediate) }
+  eh_buf: [67]u8
+  eh := audit_append_into(&eh_buf, store, &hk, subject, action, path, outcome, detail, ts) catch ""
+  if eh.len == 0 {
+    if own_tx {
+      sq.rollback(store.db) catch {}
     }
-    if own_tx { try sq.commit(store.db) }
+    // The chain refused the entry (its head is missing or forged); the SIEM still hears of it.
     if store.audit_webhook_url.len > 0 {
-      emit_audit_webhook(store, subject, action, path, outcome, detail, eh, ts)
+      emit_audit_webhook(store, subject, action, path, outcome, detail, "", ts)
     }
+    fail .PermissionDenied
+  }
+  if own_tx { try sq.commit(store.db) }
+  if store.audit_webhook_url.len > 0 {
+    emit_audit_webhook(store, subject, action, path, outcome, detail, eh, ts)
   }
 }
 
 pub fn list_audit(store: *const DialStore, limit: i64) []AuditRecord!io.IoErr in region {
   try require_unsealed(store)
-  prep := try sq.prepare_str(
-    store.db,
+  stmt := try sq.cached_str(
+    store.stmts,
     "SELECT id, subject, action, path, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id DESC LIMIT ?",
   )
-  defer sq.finalize(&prep.statement)
-  try sq.bind_i64(&prep.statement, 1, limit)
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_i64(stmt, 1, limit)
   rows: [..]AuditRecord
-  for try sq.next(&prep.statement) {
+  if limit > 0 {
+    cap: usize = if limit > 256 { 256 } else { #cast(usize, limit) }
+    #reserve(&rows, cap)
+  }
+  for try sq.next(stmt) {
     #push(&rows, .{
-      id: sq.integer(&prep.statement, 0),
-      subject: sq.text_str(&prep.statement, 1),
-      action: sq.text_str(&prep.statement, 2),
-      path: sq.text_str(&prep.statement, 3),
-      outcome: sq.text_str(&prep.statement, 4),
-      detail: sq.text_str(&prep.statement, 5),
-      created_at: sq.integer(&prep.statement, 6),
-      prev_hash: sq.text_str(&prep.statement, 7),
-      entry_hash: sq.text_str(&prep.statement, 8),
+      id: sq.integer(stmt, 0),
+      subject: sq.text_str(stmt, 1),
+      action: sq.text_str(stmt, 2),
+      path: sq.text_str(stmt, 3),
+      outcome: sq.text_str(stmt, 4),
+      detail: sq.text_str(stmt, 5),
+      created_at: sq.integer(stmt, 6),
+      prev_hash: sq.text_str(stmt, 7),
+      entry_hash: sq.text_str(stmt, 8),
     })
   }
   return rows[..]
@@ -471,71 +588,64 @@ fn audit_broken(mode: str, checked: usize, id: i64, msg: str) AuditVerifyResult 
 // MACed head (mode "full"). Sealed, there is no key, so it checks the links, the legacy
 // hashes and that the head matches the last row, but not the MACs (mode "structure"),
 // and says so in `note`.
-pub fn verify_audit_chain(store: *const DialStore) AuditVerifyResult in region out {
+pub fn verify_audit_chain(store: *const DialStore) AuditVerifyResult in region {
   keyed := !store.sealed
   mode := if keyed { "full" } else { "structure" }
-  key: [32]u8
-  if keyed { key = audit_key(store) }
-  prep := sq.prepare_str(
-    store.db,
+  hk: hmac.Sha256Key
+  if keyed { hk = audit_hmac_key_for(store) }
+  stmt := sq.cached_str(
+    store.stmts,
     "SELECT id, subject, action, path, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id ASC",
   ) catch {
     return audit_broken(mode, 0, 0, "failed to query audit_log")
   }
-  defer sq.finalize(&prep.statement)
+  sq.done(stmt)
+  defer sq.done(stmt)
   prev_buf: [128]u8
   expected_prev: str = "genesis"
   checked: usize = 0
   legacy: usize = 0
   seen_v2 := false
   last_id: i64 = 0
+  calc_v2: [67]u8
+  calc_leg: [64]u8
   for {
-    has := sq.next(&prep.statement) catch {
+    has := sq.next(stmt) catch {
       return audit_broken(mode, checked, last_id, strings.format("failed to read audit_log after id {}", last_id))
     }
     if !has { break }
-    id := sq.integer(&prep.statement, 0)
-    subj := sq.borrowed_str(&prep.statement, 1)
-    act := sq.borrowed_str(&prep.statement, 2)
-    path := sq.borrowed_str(&prep.statement, 3)
-    outc := sq.borrowed_str(&prep.statement, 4)
-    det := sq.borrowed_str(&prep.statement, 5)
-    ts := sq.integer(&prep.statement, 6)
-    ph := sq.borrowed_str(&prep.statement, 7)
-    eh := sq.borrowed_str(&prep.statement, 8)
+    id := sq.integer(stmt, 0)
+    subj := sq.borrowed_str(stmt, 1)
+    act := sq.borrowed_str(stmt, 2)
+    path := sq.borrowed_str(stmt, 3)
+    outc := sq.borrowed_str(stmt, 4)
+    det := sq.borrowed_str(stmt, 5)
+    ts := sq.integer(stmt, 6)
+    ph := sq.borrowed_str(stmt, 7)
+    eh := sq.borrowed_str(stmt, 8)
     if ph != expected_prev {
       return audit_broken(mode, checked, id, strings.format("audit chain broken at id {}: prev_hash mismatch", id))
     }
-    region row_mem {
-      if strings.starts_with(eh, AuditV2Prefix) {
-        seen_v2 = true
-        if eh.len != AuditV2Prefix.len + 64 {
-          in out {
-            return audit_broken(mode, checked, id, strings.format("audit entry malformed at id {}", id))
-          }
-        }
-        if keyed {
-          calc := audit_v2_hash(&key, id, ph, ts, subj, act, path, outc, det)
-          if !constant_time_equal_str(calc, eh) {
-            in out {
-              return audit_broken(mode, checked, id, strings.format("audit entry tampered at id {}: entry MAC mismatch", id))
-            }
-          }
-        }
-      } else {
-        if seen_v2 {
-          in out {
-            return audit_broken(mode, checked, id, strings.format("audit entry tampered at id {}: unkeyed entry after keyed entries", id))
-          }
-        }
-        calc := audit_legacy_hash(ph, ts, subj, act, path, outc, det)
-        if calc != eh {
-          in out {
-            return audit_broken(mode, checked, id, strings.format("audit entry tampered at id {}: entry_hash mismatch", id))
-          }
-        }
-        legacy += 1
+    if strings.starts_with(eh, AuditV2Prefix) {
+      seen_v2 = true
+      if eh.len != AuditV2Prefix.len + 64 {
+        return audit_broken(mode, checked, id, strings.format("audit entry malformed at id {}", id))
       }
+      if keyed {
+        calc := audit_v2_hash_into(&calc_v2, &hk, id, ph, ts, subj, act, path, outc, det)
+        if !constant_time_equal_str(calc, eh) {
+          return audit_broken(mode, checked, id, strings.format("audit entry tampered at id {}: entry MAC mismatch", id))
+        }
+      }
+    } else {
+      if seen_v2 {
+        return audit_broken(mode, checked, id, strings.format("audit entry tampered at id {}: unkeyed entry after keyed entries", id))
+      }
+      calc := audit_legacy_hash_into(&calc_leg, ph, ts, subj, act, path, outc, det)
+      if calc != eh {
+        return audit_broken(mode, checked, id, strings.format("audit entry tampered at id {}: entry_hash mismatch", id))
+      }
+      legacy += 1
     }
     if eh.len <= prev_buf.len {
       _ = slice.copy(prev_buf[..eh.len], eh)
@@ -555,13 +665,10 @@ pub fn verify_audit_chain(store: *const DialStore) AuditVerifyResult in region o
   note: str = ""
   if head.found {
     if keyed {
-      region {
-        want := audit_head_mac(&key, head.last_id, head.last_hash, head.count)
-        if !constant_time_equal_str(want, head.mac) {
-          in out {
-            return audit_broken(mode, checked, head.last_id, "audit head tampered: head MAC mismatch")
-          }
-        }
+      want_buf: [64]u8
+      want := audit_head_mac_into(&want_buf, &hk, head.last_id, head.last_hash, head.count)
+      if !constant_time_equal_str(want, head.mac) {
+        return audit_broken(mode, checked, head.last_id, "audit head tampered: head MAC mismatch")
       }
       head_ok = true
     }

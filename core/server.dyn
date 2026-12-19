@@ -10,8 +10,10 @@
 
 use kit "../deps/kit"
 use "core/bytes"
+use "core/fmt"
 use "core/io"
 use "core/parse"
+use "core/slice"
 use json "heap/encoding/json"
 use urls "heap/net/url"
 use "heap/strings"
@@ -19,8 +21,8 @@ use "std/console"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/net/socket"
-use "std/sync"
 use "std/thread/posix"
+use sq "vendor/sqlite"
 
 pub struct DialServerConfig {
   bind_addr: str,
@@ -32,9 +34,11 @@ pub struct DialServerConfig {
 nocopy struct DialServerState {
   store: *DialStore,
   enable_ui: bool,
+  meta_mem: region,
+  suite_json: str,
   unseal_mem: region,
   pending_shares: [..]str,
-  lock: sync.Mutex,
+  gate: sq.Gate,
 }
 
 dial_routes: [32]http.Route<DialServerState> = [
@@ -72,9 +76,9 @@ dial_routes: [32]http.Route<DialServerState> = [
   http.get("/v1/auth/token/lookup-self", h_token_lookup_self),
 ]
 
-fn state_lock(st: *DialServerState) { sync.lock(&st.lock) }
+fn state_lock(st: *DialServerState) { sq.checkout(&st.gate) }
 
-fn state_unlock(st: *DialServerState) { sync.unlock(&st.lock) }
+fn state_unlock(st: *DialServerState) { sq.checkin(&st.gate) }
 
 fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
   try http.respond_str(res, body, .{
@@ -83,8 +87,39 @@ fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
   })
 }
 
+fn send_json_err(res: *http.Response, status: u16, msg: str) !io.IoErr {
+  buf: [512]u8
+  w := json.writer(buf[..])
+  json.object_begin(&w)
+  json.field(&w, "error", msg)
+  json.object_end(&w)
+  body := json.finish(&w) catch {
+    region scratch(block: 64 * 1024) {
+      try send_json(res, status, json_err(msg))
+      return
+    }
+  }
+  try send_json(res, status, body)
+}
+
 fn json_err(msg: str) str in region {
   return strings.format("{{\"error\":{}}}", json.write_string(msg))
+}
+
+fn fmt_ver_into(buf: *[24]u8, ver: i64) str {
+  return fmt.format_to(buf.*[..], "v{}", ver) catch ""
+}
+
+fn transit_path_into(buf: *[520]u8, name: str) str {
+  return fmt.format_to(buf.*[..], "transit/{}", name) catch ""
+}
+
+fn kv_full_path_into(buf: *[1024]u8, ns: str, path: str) str! {
+  return try fmt.format_to(buf.*[..], "{}/{}", ns, path)
+}
+
+fn query_param_into(buf: []u8, req: *const http.Request, name: str, fallback: str) str {
+  return http.query(req, name, buf) catch fallback
 }
 
 fn extract_req_token(req: *const http.Request) str {
@@ -132,6 +167,11 @@ fn json_opt_bool(obj: *const json.Value, key: str) bool!io.IoErr {
 // the same key. A malformed escape ("%zz", a truncated "%4"), an empty result, or a control
 // byte (NUL included) is InvalidInput; so is a decoded '/' unless `allow_slash`.
 pub fn decode_path_name(raw: str, allow_slash: bool) str!io.IoErr in region {
+  pct := strings.find_byte(raw, '%') catch raw.len
+  if pct == raw.len {
+    try validate_path_name(raw, allow_slash)
+    return raw
+  }
   name := urls.percent_decode(raw) catch { fail .InvalidInput }
   try validate_path_name(name, allow_slash)
   return name
@@ -153,30 +193,21 @@ fn transit_name(req: *const http.Request) str!io.IoErr in region {
 
 const BadTransitName: str = "malformed transit key name (bad percent-escape, '/', or control character)"
 
-// Transit resources are authorized as "transit/<key>" so a transit policy prefix cannot
-// collide with any other path.
-fn transit_path(name: str) str in region {
-  return strings.format("transit/{}", name)
-}
-
 fn require_auth_locked(req: *const http.Request, store: *DialStore, cap: str, path: str) TokenRecord!io.IoErr in region {
   raw := extract_req_token(req)
   if raw.len == 0 { fail .PermissionDenied }
-  tok := lookup_token(store, raw) catch { fail .PermissionDenied }
-  if !policy_allows(tok.policies, cap, path) { fail .PermissionDenied }
-  return tok
+  return lookup_token_authorized(store, raw, cap, path) catch { fail .PermissionDenied }
 }
 
 fn require_auth(req: *const http.Request, st: *DialServerState, cap: str, path: str) TokenRecord!io.IoErr in region {
   raw := extract_req_token(req)
   if raw.len == 0 { fail .PermissionDenied }
   state_lock(st)
-  tok := lookup_token(st.store, raw) catch {
+  tok := lookup_token_authorized(st.store, raw, cap, path) catch {
     state_unlock(st)
     fail .PermissionDenied
   }
   state_unlock(st)
-  if !policy_allows(tok.policies, cap, path) { fail .PermissionDenied }
   return tok
 }
 
@@ -200,7 +231,7 @@ fn h_web_ui(res: *http.Response, req: *const http.Request, st: *DialServerState)
     })
     return
   }
-  region {
+  region req_mem(block: 64 * 1024) {
     html := dial_web_ui_html() catch {
       try http.respond_str(res, "failed to decompress embedded Web UI\n", .{ status: 500, content_type: "text/plain" })
       return
@@ -243,40 +274,66 @@ fn h_web_ui_js(res: *http.Response, _req: *const http.Request, st: *DialServerSt
   })
 }
 
-fn h_health(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
-    state_lock(st)
-    init_s := if st.store.initialized { "true" } else { "false" }
-    seal_s := if st.store.sealed { "true" } else { "false" }
-    prog := st.pending_shares.len
-    thr := st.store.threshold_k
-    shn := st.store.shares_n
-    auto_mode := #clone(st.store.auto_unseal_mode)
-    auto_s := if auto_mode.len > 0 { "true" } else { "false" }
-    state_unlock(st)
-    suite_links := kit.suite_links_from_env()
-    suite_j := kit.suite_links_json(&suite_links)
-    try send_json(
-      res,
-      200,
-      strings.format(
-        "{{\"status\":\"ok\",\"version\":{},\"initialized\":{},\"sealed\":{},\"shares\":{},\"threshold\":{},\"unseal_progress\":{},\"auto_unseal\":{},\"auto_unseal_mode\":{},\"suite\":{}}}",
-        json.write_string(dial_version()),
-        init_s,
-        seal_s,
-        shn,
-        thr,
-        prog,
-        auto_s,
-        json.write_string(auto_mode),
-        suite_j,
-      ),
-    )
+fn write_health_json(
+  w: *json.Writer,
+  initialized: bool,
+  sealed: bool,
+  shn: u8,
+  thr: u8,
+  prog: usize,
+  auto_mode: str,
+  st: *DialServerState,
+) {
+  json.object_begin(w)
+  json.field(w, "status", "ok")
+  json.field(w, "version", dial_version())
+  json.field(w, "initialized", initialized)
+  json.field(w, "sealed", sealed)
+  json.field(w, "shares", shn)
+  json.field(w, "threshold", thr)
+  json.field(w, "unseal_progress", prog)
+  json.field(w, "auto_unseal", auto_mode.len > 0)
+  json.field(w, "auto_unseal_mode", auto_mode)
+  json.key(w, "suite")
+  in st.meta_mem {
+    json.raw(w, if st.suite_json.len > 0 { st.suite_json } else { "{}" })
   }
+  json.object_end(w)
+}
+
+fn h_health(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
+  auto_buf: [64]u8
+  auto_len: usize = 0
+  state_lock(st)
+  initialized := st.store.initialized
+  sealed := st.store.sealed
+  prog := st.pending_shares.len
+  thr := st.store.threshold_k
+  shn := st.store.shares_n
+  in st.store.mem {
+    m := st.store.auto_unseal_mode
+    auto_len = if m.len <= auto_buf.len { m.len } else { auto_buf.len }
+    if auto_len > 0 { _ = slice.copy(auto_buf[..auto_len], m[..auto_len]) }
+  }
+  state_unlock(st)
+  auto_mode := #cast(str, auto_buf[..auto_len])
+
+  resp_buf: [2048]u8
+  w := json.writer(resp_buf[..])
+  write_health_json(&w, initialized, sealed, shn, thr, prog, auto_mode, st)
+  body := json.finish(&w) catch {
+    region req_mem(block: 64 * 1024) {
+      rw := json.region_writer(4096)
+      write_health_json(&rw, initialized, sealed, shn, thr, prog, auto_mode, st)
+      try send_json(res, 200, json.finish(&rw) catch "{}")
+      return
+    }
+  }
+  try send_json(res, 200, body)
 }
 
 fn h_init(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     sn: i64 = 5
     tk: i64 = 0
     has_tk := false
@@ -327,14 +384,18 @@ fn h_init(res: *http.Response, req: *const http.Request, st: *DialServerState) !
       return
     }
     state_unlock(st)
-    b := strings.make_builder(res_init.shares.len * 96 + 192)
-    strings.push_format(&b, "{{\"initialized\":true,\"sealed\":false,\"threshold\":{},\"root_token\":{},\"shares\":[", thr_k, json.write_string(res_init.root_token))
-    for i in 0..res_init.shares.len {
-      if i > 0 { strings.push(&b, ",") }
-      strings.push(&b, json.write_string(res_init.shares[i]))
-    }
-    strings.push(&b, "]}")
-    try send_json(res, 200, strings.text(&b))
+    w := json.region_writer(res_init.shares.len * 96 + 192)
+    json.object_begin(&w)
+    json.field(&w, "initialized", true)
+    json.field(&w, "sealed", false)
+    json.field(&w, "threshold", thr_k)
+    json.field(&w, "root_token", res_init.root_token)
+    json.key(&w, "shares")
+    json.array_begin(&w)
+    for sh in res_init.shares { json.text(&w, sh) }
+    json.array_end(&w)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -345,7 +406,7 @@ fn clear_server_unseal(st: *DialServerState) {
 }
 
 fn h_unseal(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, json_err("invalid JSON"))
       return
@@ -417,7 +478,7 @@ fn h_seal(res: *http.Response, req: *const http.Request, st: *DialServerState) !
     try send_json(res, 200, "{\"sealed\":true}")
     return
   }
-  region {
+  region req_mem(block: 64 * 1024) {
     state_lock(st)
     if st.store.sealed {
       state_unlock(st)
@@ -436,153 +497,164 @@ fn h_seal(res: *http.Response, req: *const http.Request, st: *DialServerState) !
 }
 
 fn h_metrics(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
-    state_lock(st)
-    sealed_i: i64 = if st.store.sealed { 1 } else { 0 }
-    kv_n := kv_count(st.store) catch 0
-    tk_n := transit_count_keys(st.store) catch 0
-    cert_n := pki_count_certs(st.store) catch 0
-    state_unlock(st)
-    body := strings.format(
-      "# TYPE dial_sealed gauge\ndial_sealed {}\n# TYPE dial_kv_secrets_total gauge\ndial_kv_secrets_total {}\n# TYPE dial_transit_keys_total gauge\ndial_transit_keys_total {}\n# TYPE dial_pki_certs_total gauge\ndial_pki_certs_total {}\n",
-      sealed_i,
-      kv_n,
-      tk_n,
-      cert_n,
-    )
-    try http.respond_str(res, body, .{ status: 200, content_type: "text/plain; version=0.0.4" })
-  }
+  state_lock(st)
+  sealed_i: i64 = if st.store.sealed { 1 } else { 0 }
+  kv_n := kv_count(st.store) catch 0
+  tk_n := transit_count_keys(st.store) catch 0
+  cert_n := pki_count_certs(st.store) catch 0
+  state_unlock(st)
+  buf: [512]u8
+  body := fmt.format_to(
+    buf[..],
+    "# TYPE dial_sealed gauge\ndial_sealed {}\n# TYPE dial_kv_secrets_total gauge\ndial_kv_secrets_total {}\n# TYPE dial_transit_keys_total gauge\ndial_transit_keys_total {}\n# TYPE dial_pki_certs_total gauge\ndial_pki_certs_total {}\n",
+    sealed_i,
+    kv_n,
+    tk_n,
+    cert_n,
+  ) catch ""
+  try http.respond_str(res, body, .{ status: 200, content_type: "text/plain; version=0.0.4" })
 }
 
 // --- KV Handlers ---
 
-fn query_param(req: *const http.Request, name: str, fallback: str) str in region {
-  buf := #alloc([]u8, 2048)
-  return http.query(req, name, buf) catch fallback
-}
-
 fn h_kv_list(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     // Listing one namespace needs read on "<ns>/"; listing every namespace needs admin.
-    ns := query_param(req, "ns", "")
+    ns_buf: [256]u8
+    ns := query_param_into(ns_buf[..], req, "ns", "")
     list_cap := if ns.len > 0 { "read" } else { "admin" }
-    list_path := if ns.len > 0 { strings.format("{}/", ns) } else { "kv/" }
+    lp_buf: [260]u8
+    list_path: str = "kv/"
+    if ns.len > 0 {
+      _ = slice.copy(lp_buf[..ns.len], ns)
+      lp_buf[ns.len] = '/'
+      list_path = #cast(str, lp_buf[..ns.len + 1])
+    }
     state_lock(st)
     if st.store.sealed {
       state_unlock(st)
-      try send_json(res, 503, json_err("vault is sealed"))
+      try send_json_err(res, 503, "vault is sealed")
       return
     }
     _ = require_auth_locked(req, st.store, list_cap, list_path) catch {
       state_unlock(st)
-      try send_json(res, 401, json_err("unauthorized"))
+      try send_json_err(res, 401, "unauthorized")
       return
     }
     recs := kv_list(st.store, ns) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
-      try send_json(res, status, json_err(store_err_msg(status, "failed to list secrets")))
+      try send_json_err(res, status, store_err_msg(status, "failed to list secrets"))
       return
     }
     state_unlock(st)
-    b := strings.make_builder(recs.len * 160 + 32)
-    strings.push(&b, "{\"secrets\":[")
-    for i in 0..recs.len {
-      if i > 0 { strings.push(&b, ",") }
-      r := &recs[i]
-      strings.push_format(
-        &b,
-        "{{\"namespace\":{},\"path\":{},\"version\":{},\"ttl_secs\":{},\"expires_at\":{},\"created_by\":{},\"created_at\":{}}}",
-        json.write_string(r.namespace),
-        json.write_string(r.path),
-        r.version,
-        r.ttl_secs,
-        r.expires_at,
-        json.write_string(r.created_by),
-        r.created_at,
-      )
+    w := json.region_writer(recs.len * 160 + 32)
+    json.object_begin(&w)
+    json.key(&w, "secrets")
+    json.array_begin(&w)
+    for r in recs {
+      json.object_begin(&w)
+      json.field(&w, "namespace", r.namespace)
+      json.field(&w, "path", r.path)
+      json.field(&w, "version", r.version)
+      json.field(&w, "ttl_secs", r.ttl_secs)
+      json.field(&w, "expires_at", r.expires_at)
+      json.field(&w, "created_by", r.created_by)
+      json.field(&w, "created_at", r.created_at)
+      json.object_end(&w)
     }
-    strings.push(&b, "]}")
-    try send_json(res, 200, strings.text(&b))
+    json.array_end(&w)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
 fn h_kv_get(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
-    ns := query_param(req, "ns", "default")
-    path := query_param(req, "path", "")
-    ver_s := query_param(req, "version", "0")
+  region req_mem(block: 64 * 1024) {
+    ns_buf: [256]u8
+    path_buf: [512]u8
+    ver_buf: [32]u8
+    ns := query_param_into(ns_buf[..], req, "ns", "default")
+    path := query_param_into(path_buf[..], req, "path", "")
+    ver_s := query_param_into(ver_buf[..], req, "version", "0")
     ver := parse.value<i64>(ver_s) catch 0
-    full_p := strings.format("{}/{}", ns, path)
+    fp_buf: [1024]u8
+    full_p := kv_full_path_into(&fp_buf, ns, path) catch strings.format("{}/{}", ns, path)
     state_lock(st)
     if st.store.sealed {
       state_unlock(st)
-      try send_json(res, 503, json_err("vault is sealed"))
+      try send_json_err(res, 503, "vault is sealed")
       return
     }
     tok := require_auth_locked(req, st.store, "read", full_p) catch {
       state_unlock(st)
-      try send_json(res, 401, json_err("unauthorized"))
+      try send_json_err(res, 401, "unauthorized")
       return
     }
     rec := kv_get(st.store, ns, path, ver) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
       msg := if status == 404 { "secret not found" } else { store_err_msg(status, "secret could not be read") }
-      try send_json(res, status, json_err(msg))
+      try send_json_err(res, status, msg)
       return
     }
-    record_audit(st.store, tok.subject, "kv_read", full_p, "ok", strings.format("v{}", rec.version)) catch {}
+    vbuf: [24]u8
+    record_audit(st.store, tok.subject, "kv_read", full_p, "ok", fmt_ver_into(&vbuf, rec.version)) catch {}
     state_unlock(st)
-    try send_json(
-      res,
-      200,
-      strings.format(
-        "{{\"namespace\":{},\"path\":{},\"version\":{},\"value\":{},\"expires_at\":{}}}",
-        json.write_string(rec.namespace),
-        json.write_string(rec.path),
-        rec.version,
-        json.write_string(rec.value),
-        rec.expires_at,
-      ),
-    )
+    w := json.region_writer(512)
+    json.object_begin(&w)
+    json.field(&w, "namespace", rec.namespace)
+    json.field(&w, "path", rec.path)
+    json.field(&w, "version", rec.version)
+    json.field(&w, "value", rec.value)
+    json.field(&w, "expires_at", rec.expires_at)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
 fn h_kv_versions(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
-    ns := query_param(req, "ns", "default")
-    path := query_param(req, "path", "")
-    full_p := strings.format("{}/{}", ns, path)
+  region req_mem(block: 64 * 1024) {
+    ns_buf: [256]u8
+    path_buf: [512]u8
+    ns := query_param_into(ns_buf[..], req, "ns", "default")
+    path := query_param_into(path_buf[..], req, "path", "")
+    fp_buf: [1024]u8
+    full_p := kv_full_path_into(&fp_buf, ns, path) catch strings.format("{}/{}", ns, path)
     state_lock(st)
     _ = require_auth_locked(req, st.store, "read", full_p) catch {
       state_unlock(st)
-      try send_json(res, 401, json_err("unauthorized"))
+      try send_json_err(res, 401, "unauthorized")
       return
     }
     vers := kv_versions(st.store, ns, path) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
-      try send_json(res, status, json_err(store_err_msg(status, "failed to list versions")))
+      try send_json_err(res, status, store_err_msg(status, "failed to list versions"))
       return
     }
     state_unlock(st)
-    b := strings.make_builder(vers.len * 80 + 32)
-    strings.push(&b, "{\"versions\":[")
-    for i in 0..vers.len {
-      if i > 0 { strings.push(&b, ",") }
-      v := &vers[i]
-      strings.push_format(&b, "{{\"version\":{},\"created_by\":{},\"created_at\":{}}}", v.version, json.write_string(v.created_by), v.created_at)
+    w := json.region_writer(vers.len * 80 + 32)
+    json.object_begin(&w)
+    json.key(&w, "versions")
+    json.array_begin(&w)
+    for v in vers {
+      json.object_begin(&w)
+      json.field(&w, "version", v.version)
+      json.field(&w, "created_by", v.created_by)
+      json.field(&w, "created_at", v.created_at)
+      json.object_end(&w)
     }
-    strings.push(&b, "]}")
-    try send_json(res, 200, strings.text(&b))
+    json.array_end(&w)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
 fn h_kv_put(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json(res, 400, json_err("invalid JSON"))
+      try send_json_err(res, 400, "invalid JSON")
       return
     }
     ns := json.get<str>(parsed, "namespace") catch "default"
@@ -594,52 +666,62 @@ fn h_kv_put(res: *http.Response, req: *const http.Request, st: *DialServerState)
       return
     }
     if path.len == 0 {
-      try send_json(res, 400, json_err("missing path"))
+      try send_json_err(res, 400, "missing path")
       return
     }
-    full_p := strings.format("{}/{}", ns, path)
+    fp_buf: [1024]u8
+    full_p := kv_full_path_into(&fp_buf, ns, path) catch strings.format("{}/{}", ns, path)
     state_lock(st)
     if st.store.sealed {
       state_unlock(st)
-      try send_json(res, 503, json_err("vault is sealed"))
+      try send_json_err(res, 503, "vault is sealed")
       return
     }
     tok := require_auth_locked(req, st.store, "write", full_p) catch {
       state_unlock(st)
-      try send_json(res, 401, json_err("unauthorized"))
+      try send_json_err(res, 401, "unauthorized")
       return
     }
     ver := kv_put(st.store, ns, path, val, ttl, tok.subject) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
-      try send_json(res, status, json_err(store_err_msg(status, "failed to store secret")))
+      try send_json_err(res, status, store_err_msg(status, "failed to store secret"))
       return
     }
-    record_audit(st.store, tok.subject, "kv_write", full_p, "ok", strings.format("v{}", ver)) catch {}
+    vbuf: [24]u8
+    record_audit(st.store, tok.subject, "kv_write", full_p, "ok", fmt_ver_into(&vbuf, ver)) catch {}
     state_unlock(st)
-    try send_json(res, 200, strings.format("{{\"ok\":true,\"namespace\":{},\"path\":{},\"version\":{}}}", json.write_string(ns), json.write_string(path), ver))
+    w := json.region_writer(256)
+    json.object_begin(&w)
+    json.field(&w, "ok", true)
+    json.field(&w, "namespace", ns)
+    json.field(&w, "path", path)
+    json.field(&w, "version", ver)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
 fn h_kv_delete(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json(res, 400, json_err("invalid JSON"))
+      try send_json_err(res, 400, "invalid JSON")
       return
     }
     ns := json.get<str>(parsed, "namespace") catch "default"
     path := json.get<str>(parsed, "path") catch ""
-    full_p := strings.format("{}/{}", ns, path)
+    fp_buf: [1024]u8
+    full_p := kv_full_path_into(&fp_buf, ns, path) catch strings.format("{}/{}", ns, path)
     state_lock(st)
     tok := require_auth_locked(req, st.store, "write", full_p) catch {
       state_unlock(st)
-      try send_json(res, 401, json_err("unauthorized"))
+      try send_json_err(res, 401, "unauthorized")
       return
     }
     kv_delete(st.store, ns, path) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
-      try send_json(res, status, json_err(store_err_msg(status, "failed to delete secret")))
+      try send_json_err(res, status, store_err_msg(status, "failed to delete secret"))
       return
     }
     record_audit(st.store, tok.subject, "kv_delete", full_p, "ok", "deleted") catch {}
@@ -651,35 +733,41 @@ fn h_kv_delete(res: *http.Response, req: *const http.Request, st: *DialServerSta
 // --- Tokens Handlers ---
 
 fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     state_lock(st)
     _ = require_auth_locked(req, st.store, "admin", "auth/tokens") catch {
       state_unlock(st)
-      try send_json(res, 401, json_err("unauthorized"))
+      try send_json_err(res, 401, "unauthorized")
       return
     }
     toks := list_tokens(st.store) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
-      try send_json(res, status, json_err(store_err_msg(status, "failed to list tokens")))
+      try send_json_err(res, status, store_err_msg(status, "failed to list tokens"))
       return
     }
     state_unlock(st)
-    b := strings.make_builder(toks.len * 144 + 32)
-    strings.push(&b, "{\"tokens\":[")
-    for i in 0..toks.len {
-      if i > 0 { strings.push(&b, ",") }
-      t := &toks[i]
-      rs := if t.revoked { "true" } else { "false" }
-      strings.push_format(&b, "{{\"id\":{},\"subject\":{},\"policies\":{},\"expires_at\":{},\"revoked\":{}}}", json.write_string(t.id), json.write_string(t.subject), json.write_string(t.policies), t.expires_at, rs)
+    w := json.region_writer(toks.len * 144 + 32)
+    json.object_begin(&w)
+    json.key(&w, "tokens")
+    json.array_begin(&w)
+    for t in toks {
+      json.object_begin(&w)
+      json.field(&w, "id", t.id)
+      json.field(&w, "subject", t.subject)
+      json.field(&w, "policies", t.policies)
+      json.field(&w, "expires_at", t.expires_at)
+      json.field(&w, "revoked", t.revoked)
+      json.object_end(&w)
     }
-    strings.push(&b, "]}")
-    try send_json(res, 200, strings.text(&b))
+    json.array_end(&w)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
 fn h_token_create(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     tok := require_auth(req, st, "admin", "auth/token/create") catch {
       try send_json(res, 401, json_err("unauthorized"))
       return
@@ -740,7 +828,7 @@ fn h_token_create(res: *http.Response, req: *const http.Request, st: *DialServer
 }
 
 fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     tok := require_auth(req, st, "admin", "auth/token/revoke") catch {
       try send_json(res, 401, json_err("unauthorized"))
       return
@@ -765,16 +853,26 @@ fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *DialServer
 
 // Vault-compatible lookup-self: who the presented token is. Any valid token may ask.
 fn h_token_lookup_self(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     raw := extract_req_token(req)
     state_lock(st)
     tok := lookup_token(st.store, raw) catch .{}
     state_unlock(st)
     if tok.id.len == 0 {
-      try send_json(res, 401, json_err("unauthorized"))
+      try send_json_err(res, 401, "unauthorized")
       return
     }
-    try send_json(res, 200, strings.format("{{\"data\":{{\"id\":{},\"subject\":{},\"policies\":{},\"expire_time\":{}}}}}", json.write_string(tok.id), json.write_string(tok.subject), json.write_string(tok.policies), tok.expires_at))
+    w := json.region_writer(256)
+    json.object_begin(&w)
+    json.key(&w, "data")
+    json.object_begin(&w)
+    json.field(&w, "id", tok.id)
+    json.field(&w, "subject", tok.subject)
+    json.field(&w, "policies", tok.policies)
+    json.field(&w, "expire_time", tok.expires_at)
+    json.object_end(&w)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
   }
 }
 
@@ -799,7 +897,7 @@ pub fn audit_verify_json(vr: *const AuditVerifyResult) str in region {
 }
 
 fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region {
+  region req_mem(block: 64 * 1024) {
     p := req.path
 
     // Audit endpoints
@@ -807,32 +905,42 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       state_lock(st)
       _ = require_auth_locked(req, st.store, "audit", "audit") catch {
         state_unlock(st)
-        try send_json(res, 401, json_err("unauthorized"))
+        try send_json_err(res, 401, "unauthorized")
         return
       }
       recs := list_audit(st.store, 100) catch err {
         status := store_err_status(st.store, err)
         state_unlock(st)
-        try send_json(res, status, json_err(store_err_msg(status, "failed to read audit log")))
+        try send_json_err(res, status, store_err_msg(status, "failed to read audit log"))
         return
       }
       state_unlock(st)
-      b := strings.make_builder(recs.len * 224 + 32)
-      strings.push(&b, "{\"audit\":[")
-      for i in 0..recs.len {
-        if i > 0 { strings.push(&b, ",") }
-        a := &recs[i]
-        strings.push_format(&b, "{{\"id\":{},\"subject\":{},\"action\":{},\"path\":{},\"outcome\":{},\"detail\":{},\"created_at\":{},\"entry_hash\":{}}}", a.id, json.write_string(a.subject), json.write_string(a.action), json.write_string(a.path), json.write_string(a.outcome), json.write_string(a.detail), a.created_at, json.write_string(a.entry_hash))
+      w := json.region_writer(recs.len * 224 + 32)
+      json.object_begin(&w)
+      json.key(&w, "audit")
+      json.array_begin(&w)
+      for a in recs {
+        json.object_begin(&w)
+        json.field(&w, "id", a.id)
+        json.field(&w, "subject", a.subject)
+        json.field(&w, "action", a.action)
+        json.field(&w, "path", a.path)
+        json.field(&w, "outcome", a.outcome)
+        json.field(&w, "detail", a.detail)
+        json.field(&w, "created_at", a.created_at)
+        json.field(&w, "entry_hash", a.entry_hash)
+        json.object_end(&w)
       }
-      strings.push(&b, "]}")
-      try send_json(res, 200, strings.text(&b))
+      json.array_end(&w)
+      json.object_end(&w)
+      try send_json(res, 200, json.finish(&w) catch "{}")
       return
     }
     if p == "/v1/audit/verify" && req.method == "GET" {
       state_lock(st)
       _ = require_auth_locked(req, st.store, "audit", "audit") catch {
         state_unlock(st)
-        try send_json(res, 401, json_err("unauthorized"))
+        try send_json_err(res, 401, "unauthorized")
         return
       }
       vr := verify_audit_chain(st.store)
@@ -850,57 +958,57 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       state_lock(st)
       if st.store.sealed {
         state_unlock(st)
-        try send_json(res, 503, json_err("vault is sealed"))
+        try send_json_err(res, 503, "vault is sealed")
         return
       }
       tok := require_auth_locked(req, st.store, "read", "vault") catch {
         state_unlock(st)
-        try send_json(res, 401, json_err("unauthorized"))
+        try send_json_err(res, 401, "unauthorized")
         return
       }
       if tok.subject.len == 0 {
         state_unlock(st)
-        try send_json(res, 403, json_err(NoSubjectVault))
+        try send_json_err(res, 403, NoSubjectVault)
         return
       }
       see_all := policy_allows(tok.policies, "admin", "vault")
       items := vault_list_items(st.store, tok.subject, see_all, false) catch err {
         status := store_err_status(st.store, err)
         state_unlock(st)
-        try send_json(res, status, json_err(store_err_msg(status, "failed to read vault items")))
+        try send_json_err(res, status, store_err_msg(status, "failed to read vault items"))
         return
       }
       state_unlock(st)
-      b := strings.make_builder(items.len * 224 + 32)
-      strings.push(&b, "{\"items\":[")
-      for i in 0..items.len {
-        if i > 0 { strings.push(&b, ",") }
-        it := &items[i]
+      now := now_unix_secs()
+      tcode_buf: [6]u8
+      w := json.region_writer(items.len * 224 + 32)
+      json.object_begin(&w)
+      json.key(&w, "items")
+      json.array_begin(&w)
+      for it in items {
         tcode: str = ""
         trem: i64 = 0
         if it.totp_secret.len > 0 {
-          tc := totp_now(it.totp_secret) catch .{}
+          tc := totp_at_into(&tcode_buf, it.totp_secret, now) catch .{}
           tcode = tc.code
           trem = tc.remaining_secs
         }
-        corrupt_s := if it.corrupt { ",\"corrupt\":true" } else { "" }
-        strings.push_format(
-          &b,
-          "{{\"id\":{},\"owner\":{},\"title\":{},\"username\":{},\"url\":{},\"folder\":{},\"totp_code\":{},\"totp_remaining\":{},\"updated_at\":{}{}}}",
-          json.write_string(it.id),
-          json.write_string(it.owner),
-          json.write_string(it.title),
-          json.write_string(it.username),
-          json.write_string(it.url),
-          json.write_string(it.folder),
-          json.write_string(tcode),
-          trem,
-          it.updated_at,
-          corrupt_s,
-        )
+        json.object_begin(&w)
+        json.field(&w, "id", it.id)
+        json.field(&w, "owner", it.owner)
+        json.field(&w, "title", it.title)
+        json.field(&w, "username", it.username)
+        json.field(&w, "url", it.url)
+        json.field(&w, "folder", it.folder)
+        json.field(&w, "totp_code", tcode)
+        json.field(&w, "totp_remaining", trem)
+        json.field(&w, "updated_at", it.updated_at)
+        if it.corrupt { json.field(&w, "corrupt", true) }
+        json.object_end(&w)
       }
-      strings.push(&b, "]}")
-      try send_json(res, 200, strings.text(&b))
+      json.array_end(&w)
+      json.object_end(&w)
+      try send_json(res, 200, json.finish(&w) catch "{}")
       return
     }
 
@@ -1042,8 +1150,15 @@ pub fn serve_dial(store: *DialStore, cfg: *const DialServerConfig) !io.IoErr {
   st: DialServerState
   st.store = store
   st.enable_ui = cfg.enable_ui
-  st.lock = sync.mutex()
-  defer clear_server_unseal(&st)
+  st.gate = sq.gate()
+  in st.meta_mem {
+    suite_links := kit.suite_links_from_env()
+    st.suite_json = kit.suite_links_json(&suite_links)
+  }
+  defer {
+    clear_server_unseal(&st)
+    #clear(&st.meta_mem)
+  }
 
   spawner := posix.spawner()
   router := http.router(dial_routes[..], &st)
