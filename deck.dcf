@@ -47,7 +47,7 @@ recipes {
     sh = "{{dyn}} fmt ."
   }
 
-  web-ui {
+  "web-ui" {
     doc = "Regenerate pre-gzipped embedded Web UI from core/web_ui.html"
     sh = "gzip -n -9 -c core/web_ui.html > core/web_ui.html.gz"
   }

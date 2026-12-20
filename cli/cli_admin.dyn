@@ -38,6 +38,10 @@ fn cmd_server(args: []const str) i32 in region {
   }
   port := #cast(u16, port_f.value)
   bind_addr := find_flag(args, "--bind", "127.0.0.1")
+  _ = core.parse_bind_ipv4(bind_addr, port) catch {
+    console.eprintln("error: invalid --bind IPv4 address '{}'", bind_addr)
+    return 2
+  }
   state_path := find_flag(args, "--state", ".dial/vault.db")
   dev_mode := has_flag(args, "--dev")
   // Secrets may come from the environment so they stay out of the process arguments.
@@ -45,6 +49,7 @@ fn cmd_server(args: []const str) i32 in region {
   if root_override.len == 0 && dev_mode { root_override = "dial-dev-root" }
   ui_on := dev_mode
   for a in args {
+    if a == "--" { break }
     if a == "--ui" { ui_on = true }
     if a == "--no-ui" { ui_on = false }
   }
@@ -135,21 +140,16 @@ fn cmd_server(args: []const str) i32 in region {
 
 fn cmd_init(args: []const str) i32 in region {
   srv := resolve_server(args)
-  sn_s := find_flag(args, "--shares", "5")
-  sn := parse.value<i64>(sn_s) catch {
-    console.eprintln("error: --shares must be an integer")
-    return 2
+  ca := resolve_cacert(args)
+  sn_f := int_flag(args, "--shares", 5)
+  if !sn_f.ok { return 2 }
+  body := strings.format("{{\"shares\":{}}}", sn_f.value)
+  if has_flag(args, "--threshold") {
+    tk_f := int_flag(args, "--threshold", 0)
+    if !tk_f.ok { return 2 }
+    body = strings.format("{{\"shares\":{},\"threshold\":{}}}", sn_f.value, tk_f.value)
   }
-  body := strings.format("{{\"shares\":{}}}", sn)
-  tk_s := find_flag(args, "--threshold", "")
-  if tk_s.len > 0 {
-    tk := parse.value<i64>(tk_s) catch {
-      console.eprintln("error: --threshold must be an integer")
-      return 2
-    }
-    body = strings.format("{{\"shares\":{},\"threshold\":{}}}", sn, tk)
-  }
-  resp := core.dial_api_request(srv, "", "POST", "/v1/sys/init", body) catch {
+  resp := core.dial_api_request_with_ca(srv, "", ca, "POST", "/v1/sys/init", body) catch {
     console.eprintln("error: cannot reach dial server at {}", srv)
     return 1
   }
@@ -158,15 +158,17 @@ fn cmd_init(args: []const str) i32 in region {
 }
 
 fn cmd_unseal(args: []const str) i32 in region {
-  share := secret_arg(args, 0, "value")
+  pos := positional_args(args)
+  share := secret_arg(args, pos, 0, "value")
   if share.error.len > 0 { return 2 }
   if !share.given {
     console.eprintln("usage: dial unseal <share | --value-env VAR | --value-file F|-> [--server URL]")
     return 2
   }
   srv := resolve_server(args)
+  ca := resolve_cacert(args)
   body := strings.format("{{\"share\":{}}}", json.write_string(strings.trim(share.value)))
-  resp := core.dial_api_request(srv, "", "POST", "/v1/sys/unseal", body) catch {
+  resp := core.dial_api_request_with_ca(srv, "", ca, "POST", "/v1/sys/unseal", body) catch {
     console.eprintln("error: cannot reach dial server at {}", srv)
     return 1
   }
@@ -177,7 +179,8 @@ fn cmd_unseal(args: []const str) i32 in region {
 fn cmd_seal(args: []const str) i32 in region {
   srv := resolve_server(args)
   tok := resolve_token(args)
-  resp := core.dial_api_request(srv, tok, "POST", "/v1/sys/seal", "{}") catch {
+  ca := resolve_cacert(args)
+  resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/sys/seal", "{}") catch {
     console.eprintln("error: cannot reach dial server at {}", srv)
     return 1
   }
@@ -187,7 +190,8 @@ fn cmd_seal(args: []const str) i32 in region {
 
 fn cmd_status(args: []const str) i32 in region {
   srv := resolve_server(args)
-  resp := core.dial_api_request(srv, "", "GET", "/v1/sys/health", "") catch {
+  ca := resolve_cacert(args)
+  resp := core.dial_api_request_with_ca(srv, "", ca, "GET", "/v1/sys/health", "") catch {
     console.eprintln("error: cannot reach dial server at {}", srv)
     return 1
   }
@@ -196,93 +200,297 @@ fn cmd_status(args: []const str) i32 in region {
 }
 
 fn cmd_transit(args: []const str) i32 in region {
-  if args.len < 2 {
-    console.eprintln("usage: dial transit create|encrypt|decrypt|rotate|rewrap <key> [value]")
+  pos := positional_args(args)
+  if pos.len < 1 {
+    console.eprintln("usage: dial transit list | create|encrypt|decrypt|rotate|rewrap|sign|verify|config <key> [value]")
     return 2
   }
-  sub := args[0]
-  key_name := args[1]
+  sub := pos[0]
   srv := resolve_server(args)
   tok := resolve_token(args)
+  ca := resolve_cacert(args)
+  raw_out := has_flag(args, "--raw")
+
+  if sub == "list" {
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/transit/keys", "") catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
+    console.println("{}", resp.body)
+    return if resp.ok { 0 } else { 1 }
+  }
+  if pos.len < 2 {
+    console.eprintln("usage: dial transit {} <key> [value]", sub)
+    return 2
+  }
+  key_name := pos[1]
   if sub == "create" {
     kt := find_flag(args, "--type", "chacha20-poly1305")
     body := strings.format("{{\"type\":{}}}", json.write_string(kt))
-    resp := core.dial_api_request(srv, tok, "POST", strings.format("/v1/transit/keys/{}", enc(key_name)), body) catch { return 1 }
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", strings.format("/v1/transit/keys/{}", enc(key_name)), body) catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "rotate" {
-    resp := core.dial_api_request(srv, tok, "POST", strings.format("/v1/transit/keys/{}/rotate", enc(key_name)), "{}") catch { return 1 }
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", strings.format("/v1/transit/keys/{}/rotate", enc(key_name)), "{}") catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
-  tv := secret_arg(args, 2, "value")
-  if tv.error.len > 0 { return 2 }
-  if !tv.given {
-    console.eprintln("usage: dial transit {} <key> <value | --value-env VAR | --value-file F|->", sub)
-    return 2
-  }
-  val := tv.value
-  if sub == "encrypt" {
-    body := strings.format("{{\"plaintext\":{}}}", json.write_string(core.b64_encode(val)))
-    resp := core.dial_api_request(srv, tok, "POST", strings.format("/v1/transit/encrypt/{}", enc(key_name)), body) catch { return 1 }
+  if sub == "config" {
+    mv_f := int_flag(args, "--min-decryption-version", 0)
+    if !mv_f.ok { return 2 }
+    if mv_f.value < 1 {
+      console.eprintln("usage: dial transit config <key> --min-decryption-version N")
+      return 2
+    }
+    body := strings.format("{{\"min_decryption_version\":{}}}", mv_f.value)
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", strings.format("/v1/transit/keys/{}/config", enc(key_name)), body) catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
-  if sub == "decrypt" || sub == "rewrap" {
+  if sub == "verify" {
+    if pos.len < 4 {
+      console.eprintln("usage: dial transit verify <key> <message> <signature>")
+      return 2
+    }
+    body := strings.format("{{\"input\":{},\"signature\":{}}}", json.write_string(core.b64_encode(pos[2])), json.write_string(pos[3]))
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", strings.format("/v1/transit/verify/{}", enc(key_name)), body) catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
+    console.println("{}", resp.body)
+    return if resp.ok { 0 } else { 1 }
+  }
+  if sub == "encrypt" || sub == "decrypt" || sub == "rewrap" || sub == "sign" {
+    tv := secret_arg(args, pos, 2, "value")
+    if tv.error.len > 0 { return 2 }
+    if !tv.given {
+      console.eprintln("usage: dial transit {} <key> <value | --value-env VAR | --value-file F|->", sub)
+      return 2
+    }
+    val := tv.value
+    if sub == "encrypt" {
+      body := strings.format("{{\"plaintext\":{}}}", json.write_string(core.b64_encode(val)))
+      resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", strings.format("/v1/transit/encrypt/{}", enc(key_name)), body) catch {
+        console.eprintln("error: cannot reach dial server at {}", srv)
+        return 1
+      }
+      if resp.ok && raw_out {
+        parsed := json.parse_borrowed_bytes(resp.body) catch nil
+        if parsed != nil {
+          data := json.object_get(parsed, "data")
+          ct := json.get<str>(data, "ciphertext") catch ""
+          if ct.len > 0 {
+            console.println("{}", ct)
+            return 0
+          }
+        }
+      }
+      console.println("{}", resp.body)
+      return if resp.ok { 0 } else { 1 }
+    }
+    if sub == "sign" {
+      body := strings.format("{{\"input\":{}}}", json.write_string(core.b64_encode(val)))
+      resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", strings.format("/v1/transit/sign/{}", enc(key_name)), body) catch {
+        console.eprintln("error: cannot reach dial server at {}", srv)
+        return 1
+      }
+      if resp.ok && raw_out {
+        parsed := json.parse_borrowed_bytes(resp.body) catch nil
+        if parsed != nil {
+          data := json.object_get(parsed, "data")
+          sig := json.get<str>(data, "signature") catch ""
+          if sig.len > 0 {
+            console.println("{}", sig)
+            return 0
+          }
+        }
+      }
+      console.println("{}", resp.body)
+      return if resp.ok { 0 } else { 1 }
+    }
     body := strings.format("{{\"ciphertext\":{}}}", json.write_string(val))
-    resp := core.dial_api_request(srv, tok, "POST", strings.format("/v1/transit/{}/{}", sub, enc(key_name)), body) catch { return 1 }
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", strings.format("/v1/transit/{}/{}", sub, enc(key_name)), body) catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
+    if resp.ok && raw_out {
+      parsed := json.parse_borrowed_bytes(resp.body) catch nil
+      if parsed != nil {
+        data := json.object_get(parsed, "data")
+        if sub == "decrypt" {
+          pt_b64 := json.get<str>(data, "plaintext") catch ""
+          plain := core.b64_decode(pt_b64) catch []
+          console.println("{}", #cast(str, plain))
+          return 0
+        }
+        ct := json.get<str>(data, "ciphertext") catch ""
+        if ct.len > 0 {
+          console.println("{}", ct)
+          return 0
+        }
+      }
+    }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
+  console.eprintln("error: unknown transit command '{}'; usage: dial transit list|create|encrypt|decrypt|rotate|rewrap|sign|verify|config ...", sub)
   return 2
 }
 
 fn cmd_pki(args: []const str) i32 in region {
-  if args.len < 1 {
-    console.eprintln("usage: dial pki init|ca|issue|certs|revoke ...")
+  pos := positional_args(args)
+  if pos.len < 1 {
+    console.eprintln("usage: dial pki init|ca|issue|access-cert|certs|revoke ...")
     return 2
   }
-  sub := args[0]
+  sub := pos[0]
   srv := resolve_server(args)
   tok := resolve_token(args)
+  ca := resolve_cacert(args)
   if sub == "init" {
     cn := find_flag(args, "--cn", "Dial Internal Root CA")
     force_s := if has_flag(args, "--force") { "true" } else { "false" }
     body := strings.format("{{\"common_name\":{},\"force\":{}}}", json.write_string(cn), force_s)
-    resp := core.dial_api_request(srv, tok, "POST", "/v1/pki/init", body) catch { return 1 }
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/pki/init", body) catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "ca" {
-    resp := core.dial_api_request(srv, tok, "GET", "/v1/pki/ca", "") catch { return 1 }
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/pki/ca", "") catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
+    if resp.ok && has_flag(args, "--raw") {
+      parsed := json.parse_borrowed_bytes(resp.body) catch nil
+      if parsed != nil {
+        pem := json.get<str>(parsed, "cert_pem") catch ""
+        if pem.len > 0 {
+          console.print("{}", pem)
+          return 0
+        }
+      }
+    }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "issue" {
-    if args.len < 2 { return 2 }
-    cn := args[1]
+    if pos.len < 2 {
+      console.eprintln("usage: dial pki issue <common_name> [--ttl SECS] [--sans a,b]")
+      return 2
+    }
+    cn := pos[1]
     ttl_f := int_flag(args, "--ttl", 86400)
     if !ttl_f.ok { return 2 }
-    ttl := ttl_f.value
-    body := strings.format("{{\"common_name\":{},\"ttl_secs\":{}}}", json.write_string(cn), ttl)
-    resp := core.dial_api_request(srv, tok, "POST", "/v1/pki/issue", body) catch { return 1 }
+    sans_raw := find_flag(args, "--sans", "")
+    w := json.region_writer(256)
+    json.object_begin(&w)
+    json.field(&w, "common_name", cn)
+    json.field(&w, "ttl_secs", ttl_f.value)
+    if sans_raw.len > 0 {
+      json.key(&w, "sans")
+      json.array_begin(&w)
+      sp := strings.splitter(sans_raw, ",")
+      for strings.next(&sp) {
+        s := strings.trim(sp.item)
+        if s.len > 0 { json.text(&w, s) }
+      }
+      json.array_end(&w)
+    }
+    json.object_end(&w)
+    body := json.finish(&w) catch "{}"
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/pki/issue", body) catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
+    console.println("{}", resp.body)
+    return if resp.ok { 0 } else { 1 }
+  }
+  if sub == "access-cert" {
+    subj := find_flag(args, "--subject", "")
+    princ := find_flag(args, "--principal", "")
+    targets_raw := find_flag(args, "--targets", "")
+    ttl_f := int_flag(args, "--ttl", 3600)
+    if !ttl_f.ok { return 2 }
+    w := json.region_writer(256)
+    json.object_begin(&w)
+    if subj.len > 0 { json.field(&w, "subject", subj) }
+    if princ.len > 0 { json.field(&w, "principal", princ) }
+    json.field(&w, "ttl_secs", ttl_f.value)
+    if targets_raw.len > 0 {
+      json.key(&w, "targets")
+      json.array_begin(&w)
+      sp := strings.splitter(targets_raw, ",")
+      for strings.next(&sp) {
+        t := strings.trim(sp.item)
+        if t.len > 0 { json.text(&w, t) }
+      }
+      json.array_end(&w)
+    }
+    json.object_end(&w)
+    body := json.finish(&w) catch "{}"
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/pki/access-cert", body) catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "certs" {
-    resp := core.dial_api_request(srv, tok, "GET", "/v1/pki/certs", "") catch { return 1 }
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/pki/certs", "") catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
+  if sub == "revoke" {
+    if pos.len < 2 {
+      console.eprintln("usage: dial pki revoke <serial>")
+      return 2
+    }
+    ser := parse.value<i64>(pos[1]) catch {
+      console.eprintln("error: serial must be a positive integer, got '{}'", pos[1])
+      return 2
+    }
+    if ser <= 0 {
+      console.eprintln("error: serial must be a positive integer, got '{}'", pos[1])
+      return 2
+    }
+    body := strings.format("{{\"serial\":{}}}", ser)
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/pki/revoke", body) catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
+    console.println("{}", resp.body)
+    return if resp.ok { 0 } else { 1 }
+  }
+  console.eprintln("error: unknown pki command '{}'; usage: dial pki init|ca|issue|access-cert|certs|revoke ...", sub)
   return 2
 }
 
 fn cmd_token(args: []const str) i32 in region {
-  if args.len < 1 { return 2 }
-  sub := args[0]
+  pos := positional_args(args)
+  if pos.len < 1 {
+    console.eprintln("usage: dial token create|list|revoke ...")
+    return 2
+  }
+  sub := pos[0]
   srv := resolve_server(args)
   tok := resolve_token(args)
+  ca := resolve_cacert(args)
   if sub == "create" {
     // Without --subject the server gives the token a subject of its own ("tok-<id>").
     subj := find_flag(args, "--subject", "")
@@ -292,28 +500,45 @@ fn cmd_token(args: []const str) i32 in region {
     ttl := ttl_f.value
     shared_s := if has_flag(args, "--shared-subject") { "true" } else { "false" }
     body := strings.format("{{\"subject\":{},\"policies\":{},\"ttl_secs\":{},\"shared_subject\":{}}}", json.write_string(subj), json.write_string(pols), ttl, shared_s)
-    resp := core.dial_api_request(srv, tok, "POST", "/v1/auth/token/create", body) catch { return 1 }
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/auth/token/create", body) catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
   if sub == "list" {
-    resp := core.dial_api_request(srv, tok, "GET", "/v1/auth/tokens", "") catch { return 1 }
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/auth/tokens", "") catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
-  if sub == "revoke" && args.len >= 2 {
-    body := strings.format("{{\"id\":{}}}", json.write_string(args[1]))
-    resp := core.dial_api_request(srv, tok, "POST", "/v1/auth/token/revoke", body) catch { return 1 }
+  if sub == "revoke" {
+    if pos.len < 2 {
+      console.eprintln("usage: dial token revoke <token-id>")
+      return 2
+    }
+    body := strings.format("{{\"id\":{}}}", json.write_string(pos[1]))
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/auth/token/revoke", body) catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
     console.println("{}", resp.body)
     return if resp.ok { 0 } else { 1 }
   }
+  console.eprintln("error: unknown token command '{}'; usage: dial token create|list|revoke ...", sub)
   return 2
 }
 
 fn cmd_audit(args: []const str) i32 in region {
-  // Offline check of a (sealed) database file: links, legacy hashes and head position only.
   state := find_flag(args, "--state", "")
-  if state.len > 0 && has_flag(args, "--verify") {
+  if state.len > 0 {
+    if !has_flag(args, "--verify") {
+      console.eprintln("error: --state can only be used with --verify (offline read-only audit chain verification)")
+      return 2
+    }
     if !fs.exists(state) {
       console.eprintln("error: no dial database at '{}'", state)
       return 1
@@ -330,8 +555,28 @@ fn cmd_audit(args: []const str) i32 in region {
   }
   srv := resolve_server(args)
   tok := resolve_token(args)
-  path := if has_flag(args, "--verify") { "/v1/audit/verify" } else { "/v1/audit" }
-  resp := core.dial_api_request(srv, tok, "GET", path, "") catch { return 1 }
+  ca := resolve_cacert(args)
+  if has_flag(args, "--verify") {
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/audit/verify", "") catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
+    console.println("{}", resp.body)
+    return if resp.ok { 0 } else { 1 }
+  }
+  lim_f := int_flag(args, "--limit", 100)
+  if !lim_f.ok { return 2 }
+  bid_f := int_flag(args, "--before-id", 0)
+  if !bid_f.ok { return 2 }
+  path := if bid_f.value > 0 {
+    strings.format("/v1/audit?limit={}&before_id={}", lim_f.value, bid_f.value)
+  } else {
+    strings.format("/v1/audit?limit={}", lim_f.value)
+  }
+  resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", path, "") catch {
+    console.eprintln("error: cannot reach dial server at {}", srv)
+    return 1
+  }
   console.println("{}", resp.body)
   return if resp.ok { 0 } else { 1 }
 }

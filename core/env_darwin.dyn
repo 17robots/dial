@@ -1,0 +1,42 @@
+#target(kernel: darwin)
+#link("System")
+// Reads the full current process environment via Apple's _NSGetEnviron on macOS.
+// Resolved via dlopen/dlsym because Dyn's declarative libSystem.tbd omits __NSGetEnviron.
+
+use cffi "heap/c"
+use "heap/strings"
+
+extern fn darwin_dlopen "dlopen"(path: *const u8, flags: i32) rawptr
+extern fn darwin_dlsym "dlsym"(handle: rawptr, name: *const u8) rawptr
+extern fn darwin_dlclose "dlclose"(handle: rawptr) i32
+
+pub fn read_process_environ() []str in region {
+  lib_buf: [64]u8
+  lib_path := cffi.string_into(lib_buf[..], "/usr/lib/libSystem.B.dylib") catch { return [] }
+  handle := darwin_dlopen(lib_path, 1)
+  if handle == nil { return [] }
+  defer { _ = darwin_dlclose(handle) }
+  sym_buf: [32]u8
+  sym_name := cffi.string_into(sym_buf[..], "_NSGetEnviron") catch { return [] }
+  raw_sym := darwin_dlsym(handle, sym_name)
+  if raw_sym == nil { return [] }
+  get_environ := #cast(fn() **cffi.string, raw_sym)
+  ep_ptr := get_environ()
+  if ep_ptr == nil { return [] }
+  base := ep_ptr.*
+  if base == nil { return [] }
+  out_list: [..]str
+  idx: usize = 0
+  for {
+    view := cffi.array(base, idx + 1)
+    p := view[idx]
+    if p == nil { break }
+    raw := cffi.bytes_from_string(p, 1024 * 1024) catch []
+    s := #cast(str, raw)
+    if strings.contains(s, "=") {
+      #push(&out_list, #clone(s))
+    }
+    idx += 1
+  }
+  return out_list[..]
+}

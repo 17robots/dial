@@ -75,6 +75,7 @@ pub fn shamir_split(secret: *const [32]u8, shares_n: u8, threshold_k: u8) []str!
   // For k == 1 (homelab single-key split), every share carries the raw key at x=1..n
   if threshold_k == 1 {
     hex_k: [64]u8
+    defer zero_bytes(hex_k[..])
     _ = hex_enc.encode_to(hex_k[..], secret.*[..])
     // Count in usize: with a u8 counter, `shares_n + 1` wraps to 0 at 255 shares.
     for s in 0..n_len {
@@ -87,7 +88,9 @@ pub fn shamir_split(secret: *const [32]u8, shares_n: u8, threshold_k: u8) []str!
   // Build one random degree-(k-1) polynomial per secret byte
   region scratch(block: 64 * 1024) {
     polys := #alloc([]u8, 32 * k_len)
+    defer zero_bytes(polys)
     rand_coeffs := #alloc([]u8, 32 * (k_len - 1))
+    defer zero_bytes(rand_coeffs)
     random.fill(rand_coeffs) catch { fail .InvalidInput }
     for byte_i in 0..32 {
       polys[byte_i * k_len] = secret.*[byte_i]
@@ -97,9 +100,11 @@ pub fn shamir_split(secret: *const [32]u8, shares_n: u8, threshold_k: u8) []str!
     }
 
     y_hex: [64]u8
+    defer zero_bytes(y_hex[..])
     for s in 0..n_len {
       x: u8 = #cast(u8, s + 1)
       y_buf: [32]u8
+      defer zero_bytes(y_buf[..])
       for byte_i in 0..32 {
         coeffs := polys[byte_i * k_len..(byte_i + 1) * k_len]
         y_buf[byte_i] = poly_eval(coeffs, x)
@@ -171,6 +176,9 @@ pub fn shamir_combine(share_strs: []const str) [32]u8!io.IoErr {
   if share_strs.len == 0 { fail .InvalidInput }
   if share_strs.len <= 16 {
     parsed_stack: [16]ParsedShare
+    defer {
+      for i in 0..16 { zero_bytes(parsed_stack[i].y[..]) }
+    }
     weights_stack: [16]u8
     for i in 0..share_strs.len {
       p := try parse_shamir_share(share_strs[i])
@@ -183,6 +191,9 @@ pub fn shamir_combine(share_strs: []const str) [32]u8!io.IoErr {
   }
   region scratch(block: 64 * 1024) {
     parsed := #alloc([]ParsedShare, share_strs.len)
+    defer {
+      for i in 0..parsed.len { zero_bytes(parsed[i].y[..]) }
+    }
     for i in 0..share_strs.len {
       p := try parse_shamir_share(share_strs[i])
       for j in 0..i {

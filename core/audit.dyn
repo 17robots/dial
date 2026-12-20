@@ -7,9 +7,11 @@ use "core/crypto/sha256"
 use "core/fmt"
 use "core/io"
 use "core/slice"
+use atomic "core/sync/atomic"
 use hex_enc "heap/encoding/hex"
 use json "heap/encoding/json"
 use "heap/strings"
+use "std/console"
 use "std/net/http"
 use "std/sync"
 use "std/thread/posix"
@@ -58,6 +60,7 @@ struct WebhookSlot {
 
 struct WebhookWorker {
   thread: *posix.Thread,
+  store: *DialStore,
   lock: sync.Mutex,
   cond: sync.Condition,
   slots: []WebhookSlot,
@@ -65,27 +68,14 @@ struct WebhookWorker {
   tail: usize,
   count: usize,
   stopping: bool,
+  stop_deadline_ns: i64,
 }
 
-fn webhook_post(pool: *http.ClientPool, url: str, body: str) in region {
-  cur_url: str = url
-  cur_method: str = "POST"
-  cur_body: []const u8 = body
-  hop: u32 = 0
-  for {
-    resp := http.client_fetch(pool, cur_url, cur_method, [.{ name: "Content-Type", value: "application/json" }], cur_body, 0) catch { return }
-    is_redir := resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308
-    loc := http.client_header(&resp, "Location") catch ""
-    if !is_redir || loc.len == 0 || hop >= 5 { return }
-    next := kit.resolve_location(cur_url, loc)
-    if kit.is_tls_downgrade(cur_url, next) { return }
-    if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_method == "POST") {
-      cur_method = "GET"
-      cur_body = ""
-    }
-    cur_url = next
-    hop += 1
-  }
+// Single-hop POST for SIEM audit webhooks: does not follow redirects (preventing SSRF
+// redirects and 301/302 POST->GET payload stripping). Returns true on 2xx delivery.
+fn webhook_post(pool: *http.ClientPool, url: str, body: str) bool in region {
+  resp := http.client_fetch(pool, url, "POST", [.{ name: "Content-Type", value: "application/json" }], body, 0) catch { return false }
+  return resp.status >= 200 && resp.status < 300
 }
 
 fn webhook_worker_main(w: *WebhookWorker) {
@@ -108,9 +98,21 @@ fn webhook_worker_main(w: *WebhookWorker) {
     for w.count == 0 && !w.stopping {
       sync.condition_wait(&w.cond, &w.lock)
     }
-    if w.count == 0 && w.stopping {
-      sync.unlock(&w.lock)
-      break
+    if w.stopping {
+      if w.count == 0 {
+        sync.unlock(&w.lock)
+        break
+      }
+      if w.stop_deadline_ns > 0 && time.monotonic_now().seconds * time.Second + time.monotonic_now().nanoseconds >= w.stop_deadline_ns {
+        dropped := #cast(u64, w.count)
+        w.count = 0
+        w.head = w.tail
+        sync.unlock(&w.lock)
+        if w.store != nil {
+          _ = atomic.fetch_add_u64(&w.store.webhook_dropped, dropped, atomic.Relaxed)
+        }
+        break
+      }
     }
     slot := &w.slots[w.head]
     ulen := slot.url_len
@@ -124,13 +126,24 @@ fn webhook_worker_main(w: *WebhookWorker) {
     region work(block: 64 * 1024) {
       url := #cast(str, url_buf[..ulen])
       body := #cast(str, body_buf[..blen])
-      if !roots_loaded && strings.starts_with(url, "https://") {
+      if !roots_loaded && url.len >= 8 && strings.equal_ascii_fold(url[..8], "https://") {
+        loaded := true
         in roots_mem {
-          http.pool_load_system_roots(&pool) catch {}
+          http.pool_load_system_roots(&pool) catch { loaded = false }
         }
-        roots_loaded = true
+        if loaded { roots_loaded = true }
       }
-      webhook_post(&pool, url, body)
+      ok := webhook_post(&pool, url, body)
+      if w.store != nil {
+        if ok {
+          _ = atomic.fetch_add_u64(&w.store.webhook_sent, 1, atomic.Relaxed)
+        } else {
+          n_fail := atomic.fetch_add_u64(&w.store.webhook_failed, 1, atomic.Relaxed) + 1
+          if n_fail == 1 || n_fail % 100 == 0 {
+            console.eprintln("warning: audit webhook delivery failed ({} total failures)", n_fail)
+          }
+        }
+      }
     }
   }
 }
@@ -140,6 +153,7 @@ pub fn audit_webhook_start(store: *DialStore) {
   started := false
   in store.webhook_mem {
     store.webhook_worker = #alloc(WebhookWorker)
+    store.webhook_worker.store = store
     store.webhook_worker.lock = sync.mutex()
     store.webhook_worker.cond = sync.condition()
     store.webhook_worker.slots = #alloc([]WebhookSlot, WebhookQueueCap)
@@ -161,8 +175,11 @@ pub fn audit_webhook_shutdown(store: *DialStore) {
   if store.webhook_worker == nil { return }
   in store.webhook_mem {
     w := store.webhook_worker
+    now_m := time.monotonic_now()
+    deadline := now_m.seconds * time.Second + now_m.nanoseconds + 5 * time.Second
     sync.lock(&w.lock)
     w.stopping = true
+    w.stop_deadline_ns = deadline
     sync.condition_signal(&w.cond)
     sync.unlock(&w.lock)
     posix.join(w.thread) catch {}
@@ -172,11 +189,18 @@ pub fn audit_webhook_shutdown(store: *DialStore) {
 }
 
 fn emit_audit_webhook(store: *DialStore, subject: str, action: str, path: str, outcome: str, detail: str, entry_hash: str, ts: i64) {
-  if store.audit_webhook_url.len == 0 || store.audit_webhook_url.len > WebhookMaxUrl { return }
+  if store.audit_webhook_url.len == 0 { return }
+  if store.audit_webhook_url.len > WebhookMaxUrl {
+    _ = atomic.fetch_add_u64(&store.webhook_dropped, 1, atomic.Relaxed)
+    return
+  }
   if store.webhook_worker == nil {
     audit_webhook_start(store)
   }
-  if store.webhook_worker == nil { return }
+  if store.webhook_worker == nil {
+    _ = atomic.fetch_add_u64(&store.webhook_dropped, 1, atomic.Relaxed)
+    return
+  }
 
   body_buf: [WebhookMaxBody]u8
   w := json.writer(body_buf[..])
@@ -190,7 +214,10 @@ fn emit_audit_webhook(store: *DialStore, subject: str, action: str, path: str, o
   json.field(&w, "entry_hash", entry_hash)
   json.field(&w, "timestamp", ts)
   json.object_end(&w)
-  body := json.finish_bytes(&w) catch { return }
+  body := json.finish_bytes(&w) catch {
+    _ = atomic.fetch_add_u64(&store.webhook_dropped, 1, atomic.Relaxed)
+    return
+  }
   url_buf: [WebhookMaxUrl]u8
   ulen: usize = 0
   in store.mem {
@@ -201,6 +228,7 @@ fn emit_audit_webhook(store: *DialStore, subject: str, action: str, path: str, o
   }
   if ulen == 0 || ulen > WebhookMaxUrl { return }
 
+  enqueued := false
   in store.webhook_mem {
     worker := store.webhook_worker
     if worker != nil {
@@ -213,9 +241,16 @@ fn emit_audit_webhook(store: *DialStore, subject: str, action: str, path: str, o
         slot.body_len = body.len
         worker.tail = (worker.tail + 1) % WebhookQueueCap
         worker.count += 1
+        enqueued = true
         sync.condition_signal(&worker.cond)
       }
       sync.unlock(&worker.lock)
+    }
+  }
+  if !enqueued {
+    n_drop := atomic.fetch_add_u64(&store.webhook_dropped, 1, atomic.Relaxed) + 1
+    if n_drop == 1 || n_drop % 100 == 0 {
+      console.eprintln("warning: audit webhook queue full, dropped {} event(s)", n_drop)
     }
   }
 }
@@ -482,6 +517,10 @@ fn audit_append_into(
     }
     sq.done(mq)
   }
+  if head_found && max_id != head_last_id {
+    // Refuse to extend a log whose tail row does not match the authenticated head.
+    fail .PermissionDenied
+  }
   if next_id <= max_id { next_id = max_id + 1 }
 
   eh := audit_v2_hash_into(eh_dst, key, next_id, prev_hash, ts, subject, action, path, outcome, detail)
@@ -551,19 +590,34 @@ pub fn record_audit(store: *DialStore, subject: str, action: str, path: str, out
 }
 
 pub fn list_audit(store: *const DialStore, limit: i64) []AuditRecord!io.IoErr in region {
+  return try list_audit_page(store, limit, 0)
+}
+
+pub fn list_audit_page(store: *const DialStore, limit: i64, before_id: i64) []AuditRecord!io.IoErr in region {
   try require_unsealed(store)
-  stmt := try sq.cached_str(
-    store.stmts,
-    "SELECT id, subject, action, path, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id DESC LIMIT ?",
-  )
+  eff_limit := if limit <= 0 { 100 } else { limit }
+  stmt := if before_id > 0 {
+    try sq.cached_str(
+      store.stmts,
+      "SELECT id, subject, action, path, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log WHERE id < ? ORDER BY id DESC LIMIT ?",
+    )
+  } else {
+    try sq.cached_str(
+      store.stmts,
+      "SELECT id, subject, action, path, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id DESC LIMIT ?",
+    )
+  }
   sq.done(stmt)
   defer sq.done(stmt)
-  try sq.bind_i64(stmt, 1, limit)
-  rows: [..]AuditRecord
-  if limit > 0 {
-    cap: usize = if limit > 256 { 256 } else { #cast(usize, limit) }
-    #reserve(&rows, cap)
+  if before_id > 0 {
+    try sq.bind_i64(stmt, 1, before_id)
+    try sq.bind_i64(stmt, 2, eff_limit)
+  } else {
+    try sq.bind_i64(stmt, 1, eff_limit)
   }
+  rows: [..]AuditRecord
+  cap: usize = if eff_limit > 256 { 256 } else { #cast(usize, eff_limit) }
+  #reserve(&rows, cap)
   for try sq.next(stmt) {
     #push(&rows, .{
       id: sq.integer(stmt, 0),

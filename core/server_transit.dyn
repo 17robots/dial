@@ -1,7 +1,8 @@
-// `dial server` Transit KMS routes (`/v1/transit/*`): key list, create and rotate, and the
-// Vault-wire-compatible encrypt, decrypt, rewrap, sign and verify. Routing, auth and the
-// seal gate are in server.dyn.
+// `dial server` Transit KMS routes (`/v1/transit/*`): key list, create, config and rotate,
+// and the Vault-wire-compatible encrypt, decrypt, rewrap, sign and verify. Routing, auth
+// and the seal gate are in server.dyn.
 
+use "core/bytes"
 use "core/fmt"
 use "core/io"
 use json "heap/encoding/json"
@@ -19,20 +20,29 @@ fn transit_err_text(err: io.IoErr, fallback: str) str {
 
 fn h_transit_list(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(block: 64 * 1024) {
-    state_lock(st)
-    _ = require_auth_locked(req, st.store, "transit", "transit/") catch {
-      state_unlock(st)
-      try send_json_err(res, 401, "unauthorized")
+    limit := query_opt_i64(req, "limit", 0, 0, 10000) catch {
+      try send_json_err(res, 400, "'limit' must be an integer from 0 to 10000")
       return
     }
-    keys := transit_list_keys(st.store) catch err {
+    offset := query_opt_i64(req, "offset", 0, 0, 10000000) catch {
+      try send_json_err(res, 400, "'offset' must be a non-negative integer")
+      return
+    }
+    state_lock(st)
+    auth := authorize_locked(req, st.store, "transit", "transit/")
+    if auth.status != 200 {
+      state_unlock(st)
+      try send_json_err(res, auth.status, auth.msg)
+      return
+    }
+    keys := transit_list_keys_paged(st.store, limit, offset) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
       try send_json_err(res, status, store_err_msg(status, "failed to list transit keys"))
       return
     }
     state_unlock(st)
-    w := json.region_writer(keys.len * 112 + 32)
+    w := json.region_writer(keys.len * 144 + 32)
     json.object_begin(&w)
     json.key(&w, "keys")
     json.array_begin(&w)
@@ -41,6 +51,7 @@ fn h_transit_list(res: *http.Response, req: *const http.Request, st: *DialServer
       json.field(&w, "name", k.name)
       json.field(&w, "key_type", k.key_type)
       json.field(&w, "latest_version", k.latest_version)
+      json.field(&w, "min_decryption_version", k.min_decryption_version)
       json.field(&w, "rotated_at", k.rotated_at)
       json.object_end(&w)
     }
@@ -59,16 +70,33 @@ fn h_transit_create(res: *http.Response, req: *const http.Request, st: *DialServ
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
     kt: str = ""
-    parsed := json.parse_borrowed_bytes(req.body) catch nil
-    if parsed != nil {
-      kt = json.get<str>(parsed, "type") catch ""
+    trimmed_body := bytes.trim(req.body)
+    if trimmed_body.len > 0 {
+      parsed := json.parse_borrowed_bytes(trimmed_body) catch {
+        try send_json_err(res, 400, "invalid JSON")
+        return
+      }
+      if !json.is_object(parsed) {
+        try send_json_err(res, 400, "expected a JSON object")
+        return
+      }
+      tv := json.object_get(parsed, "type")
+      if !json.is_missing(tv) && !json.is_null(tv) {
+        if !json.is_string(tv) {
+          try send_json_err(res, 400, "'type' must be a string")
+          return
+        }
+        kt = tv.text
+      }
     }
     state_lock(st)
-    tok := require_auth_locked(req, st.store, "transit", tp) catch {
+    auth := authorize_locked(req, st.store, "transit", tp)
+    if auth.status != 200 {
       state_unlock(st)
-      try send_json_err(res, 401, "unauthorized")
+      try send_json_err(res, auth.status, auth.msg)
       return
     }
+    tok := auth.token
     _ = transit_validate_type(kt) catch {
       state_unlock(st)
       try send_json_err(res, 400, "unsupported transit key type (use chacha20-poly1305 or ed25519)")
@@ -88,6 +116,52 @@ fn h_transit_create(res: *http.Response, req: *const http.Request, st: *DialServ
     json.field(&w, "name", rec.name)
     json.field(&w, "key_type", rec.key_type)
     json.field(&w, "latest_version", rec.latest_version)
+    json.field(&w, "min_decryption_version", rec.min_decryption_version)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
+  }
+}
+
+fn h_transit_config(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  region req_mem(block: 64 * 1024) {
+    name := transit_name(req) catch {
+      try send_json_err(res, 400, BadTransitName)
+      return
+    }
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json_err(res, 400, "invalid JSON")
+      return
+    }
+    min_ver := json_opt_i64(parsed, "min_decryption_version", 0) catch -1
+    if min_ver < 1 {
+      try send_json_err(res, 400, "'min_decryption_version' must be a positive integer")
+      return
+    }
+    tp_buf: [520]u8
+    tp := transit_path_into(&tp_buf, name)
+    state_lock(st)
+    auth := authorize_locked(req, st.store, "transit", tp)
+    if auth.status != 200 {
+      state_unlock(st)
+      try send_json_err(res, auth.status, auth.msg)
+      return
+    }
+    tok := auth.token
+    rec := transit_update_min_decryption_version(st.store, name, min_ver) catch err {
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      msg := if status == 404 { "transit key not found" } else { store_err_msg(status, "invalid min_decryption_version (must be <= latest_version)") }
+      try send_json_err(res, status, msg)
+      return
+    }
+    vbuf: [24]u8
+    record_audit(st.store, tok.subject, "transit_config", name, "ok", fmt_ver_into(&vbuf, rec.min_decryption_version)) catch {}
+    state_unlock(st)
+    w := json.region_writer(256)
+    json.object_begin(&w)
+    json.field(&w, "name", rec.name)
+    json.field(&w, "latest_version", rec.latest_version)
+    json.field(&w, "min_decryption_version", rec.min_decryption_version)
     json.object_end(&w)
     try send_json(res, 200, json.finish(&w) catch "{}")
   }
@@ -102,11 +176,13 @@ fn h_transit_rotate(res: *http.Response, req: *const http.Request, st: *DialServ
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
     state_lock(st)
-    tok := require_auth_locked(req, st.store, "transit", tp) catch {
+    auth := authorize_locked(req, st.store, "transit", tp)
+    if auth.status != 200 {
       state_unlock(st)
-      try send_json_err(res, 401, "unauthorized")
+      try send_json_err(res, auth.status, auth.msg)
       return
     }
+    tok := auth.token
     rec := transit_rotate_key(st.store, name) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
@@ -131,39 +207,36 @@ fn h_transit_encrypt(res: *http.Response, req: *const http.Request, st: *DialSer
       try send_json_err(res, 400, BadTransitName)
       return
     }
-    raw_tok := extract_req_token(req)
-    if raw_tok.len == 0 {
-      try send_json_err(res, 401, "unauthorized")
-      return
-    }
     json_ok := true
+    has_pt := false
     pt_b64: str = ""
     parsed := json.parse_borrowed_bytes(req.body) catch {
       json_ok = false
       break nil
     }
     if json_ok && parsed != nil {
-      pt_b64 = json.get<str>(parsed, "plaintext") catch ""
+      pv := json.object_get(parsed, "plaintext")
+      if !json.is_missing(pv) && json.is_string(pv) {
+        has_pt = true
+        pt_b64 = pv.text
+      }
     }
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
     state_lock(st)
-    if st.store.sealed {
+    auth := authorize_locked(req, st.store, "transit", tp)
+    if auth.status != 200 {
       state_unlock(st)
-      try send_json_err(res, 503, "vault is sealed")
+      try send_json_err(res, auth.status, auth.msg)
       return
     }
-    tok := lookup_token_authorized(st.store, raw_tok, "transit", tp) catch {
-      state_unlock(st)
-      try send_json_err(res, 401, "unauthorized")
-      return
-    }
+    tok := auth.token
     if !json_ok {
       state_unlock(st)
       try send_json_err(res, 400, "invalid JSON")
       return
     }
-    if pt_b64.len == 0 {
+    if !has_pt {
       state_unlock(st)
       try send_json_err(res, 400, "missing base64 'plaintext'")
       return
@@ -189,11 +262,6 @@ fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialSer
       try send_json_err(res, 400, BadTransitName)
       return
     }
-    raw_tok := extract_req_token(req)
-    if raw_tok.len == 0 {
-      try send_json_err(res, 401, "unauthorized")
-      return
-    }
     json_ok := true
     ct: str = ""
     parsed := json.parse_borrowed_bytes(req.body) catch {
@@ -206,16 +274,13 @@ fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialSer
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
     state_lock(st)
-    if st.store.sealed {
+    auth := authorize_locked(req, st.store, "transit", tp)
+    if auth.status != 200 {
       state_unlock(st)
-      try send_json_err(res, 503, "vault is sealed")
+      try send_json_err(res, auth.status, auth.msg)
       return
     }
-    tok := lookup_token_authorized(st.store, raw_tok, "transit", tp) catch {
-      state_unlock(st)
-      try send_json_err(res, 401, "unauthorized")
-      return
-    }
+    tok := auth.token
     if !json_ok {
       state_unlock(st)
       try send_json_err(res, 400, "invalid JSON")
@@ -242,11 +307,6 @@ fn h_transit_rewrap(res: *http.Response, req: *const http.Request, st: *DialServ
       try send_json_err(res, 400, BadTransitName)
       return
     }
-    raw_tok := extract_req_token(req)
-    if raw_tok.len == 0 {
-      try send_json_err(res, 401, "unauthorized")
-      return
-    }
     json_ok := true
     ct: str = ""
     parsed := json.parse_borrowed_bytes(req.body) catch {
@@ -259,11 +319,13 @@ fn h_transit_rewrap(res: *http.Response, req: *const http.Request, st: *DialServ
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
     state_lock(st)
-    tok := lookup_token_authorized(st.store, raw_tok, "transit", tp) catch {
+    auth := authorize_locked(req, st.store, "transit", tp)
+    if auth.status != 200 {
       state_unlock(st)
-      try send_json_err(res, 401, "unauthorized")
+      try send_json_err(res, auth.status, auth.msg)
       return
     }
+    tok := auth.token
     if !json_ok {
       state_unlock(st)
       try send_json_err(res, 400, "invalid JSON")
@@ -291,11 +353,6 @@ fn h_transit_sign(res: *http.Response, req: *const http.Request, st: *DialServer
       try send_json_err(res, 400, BadTransitName)
       return
     }
-    raw_tok := extract_req_token(req)
-    if raw_tok.len == 0 {
-      try send_json_err(res, 401, "unauthorized")
-      return
-    }
     json_ok := true
     inp: str = ""
     parsed := json.parse_borrowed_bytes(req.body) catch {
@@ -308,11 +365,13 @@ fn h_transit_sign(res: *http.Response, req: *const http.Request, st: *DialServer
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
     state_lock(st)
-    _ = lookup_token_authorized(st.store, raw_tok, "transit", tp) catch {
+    auth := authorize_locked(req, st.store, "transit", tp)
+    if auth.status != 200 {
       state_unlock(st)
-      try send_json_err(res, 401, "unauthorized")
+      try send_json_err(res, auth.status, auth.msg)
       return
     }
+    tok := auth.token
     if !json_ok {
       state_unlock(st)
       try send_json_err(res, 400, "invalid JSON")
@@ -324,6 +383,7 @@ fn h_transit_sign(res: *http.Response, req: *const http.Request, st: *DialServer
       try send_json_err(res, status, store_err_msg(status, transit_err_text(err, "transit sign failed")))
       return
     }
+    record_audit(st.store, tok.subject, "transit_sign", name, "ok", "ok") catch {}
     state_unlock(st)
     resp_buf: [256]u8
     body := fmt.format_to(resp_buf[..], "{{\"data\":{{\"signature\":\"{}\"}}}}", sig) catch strings.format("{{\"data\":{{\"signature\":{}}}}}", json.write_string(sig))
@@ -335,11 +395,6 @@ fn h_transit_verify(res: *http.Response, req: *const http.Request, st: *DialServ
   region req_mem(block: 64 * 1024) {
     name := transit_name(req) catch {
       try send_json_err(res, 400, BadTransitName)
-      return
-    }
-    raw_tok := extract_req_token(req)
-    if raw_tok.len == 0 {
-      try send_json_err(res, 401, "unauthorized")
       return
     }
     json_ok := true
@@ -356,11 +411,13 @@ fn h_transit_verify(res: *http.Response, req: *const http.Request, st: *DialServ
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
     state_lock(st)
-    _ = lookup_token_authorized(st.store, raw_tok, "transit", tp) catch {
+    auth := authorize_locked(req, st.store, "transit", tp)
+    if auth.status != 200 {
       state_unlock(st)
-      try send_json_err(res, 401, "unauthorized")
+      try send_json_err(res, auth.status, auth.msg)
       return
     }
+    tok := auth.token
     if !json_ok {
       state_unlock(st)
       try send_json_err(res, 400, "invalid JSON")
@@ -372,6 +429,7 @@ fn h_transit_verify(res: *http.Response, req: *const http.Request, st: *DialServ
       try send_json_err(res, status, store_err_msg(status, transit_err_text(err, "transit verify failed")))
       return
     }
+    record_audit(st.store, tok.subject, "transit_verify", name, if valid { "ok" } else { "denied" }, if valid { "valid" } else { "invalid" }) catch {}
     state_unlock(st)
     try send_json(res, 200, if valid { "{\"data\":{\"valid\":true}}" } else { "{\"data\":{\"valid\":false}}" })
   }

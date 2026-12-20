@@ -1,0 +1,35 @@
+#target(kernel: linux)
+// Reads the full current process environment from /proc/self/environ on Linux.
+
+use "heap/strings"
+use "std/fs"
+
+pub fn read_process_environ() []str in region out {
+  out_list: [..]str
+  region scratch(block: 64 * 1024) {
+    raw := fs.read_all("/proc/self/environ", 4 * 1024 * 1024) catch { return [] }
+    start: usize = 0
+    for i in 0..raw.len {
+      if raw[i] == 0 {
+        if i > start {
+          entry := #cast(str, raw[start..i])
+          if strings.contains(entry, "=") {
+            in out {
+              #push(&out_list, #clone(entry))
+            }
+          }
+        }
+        start = i + 1
+      }
+    }
+    if start < raw.len {
+      entry := #cast(str, raw[start..])
+      if strings.contains(entry, "=") {
+        in out {
+          #push(&out_list, #clone(entry))
+        }
+      }
+    }
+  }
+  return out_list[..]
+}

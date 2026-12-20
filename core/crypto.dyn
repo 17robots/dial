@@ -10,14 +10,21 @@ use aead "core/crypto/chacha20poly1305"
 use "core/crypto/hmac"
 use poly "core/crypto/poly1305"
 use "core/crypto/sha256"
+use "core/crypto/sha512"
 use binary "core/encoding/binary"
 use "core/fmt"
 use "core/io"
+use "core/parse"
 use "core/slice"
 use "heap/encoding/base64"
 use hex_enc "heap/encoding/hex"
+use urls "heap/net/url"
 use "heap/strings"
 use "std/crypto/random"
+
+pub fn zero_bytes(buf: []u8) {
+  for i in 0..buf.len { buf[i] = 0 }
+}
 
 pub fn now_unix_secs() i64 { return kit.now_unix_secs() }
 
@@ -272,6 +279,7 @@ fn aead_open_prefixed(key: *const [32]u8, aad: []const u8, rest: str) []u8!io.Io
 
 fn aead_verify_poly1305(key: *const [32]u8, nonce: []const u8, tag: []const u8, aad: []const u8, cipher: []const u8) !io.IoErr {
   first: [64]u8
+  defer zero_bytes(first[..])
   chacha.block(first[..], key.*[..], nonce, 0) catch { fail .InvalidInput }
   state := poly.make(first[..32]) catch { fail .InvalidInput }
   zero: [16]u8
@@ -474,20 +482,24 @@ pub fn sha1_sum(dst: []u8, msg: []const u8) {
 
 pub fn hmac_sha1(dst: []u8, key: []const u8, msg: []const u8) {
   kblk: [64]u8
+  defer zero_bytes(kblk[..])
   if key.len > 64 {
     sha1_sum(kblk[..20], key)
   } else {
     for i in 0..key.len { kblk[i] = key[i] }
   }
   ihash: [20]u8
+  defer zero_bytes(ihash[..])
   if msg.len <= 64 {
     inner_stack: [128]u8
+    defer zero_bytes(inner_stack[..])
     for i in 0..64 { inner_stack[i] = kblk[i] ^ 0x36 }
     for i in 0..msg.len { inner_stack[64 + i] = msg[i] }
     sha1_sum(ihash[..], inner_stack[..64 + msg.len])
   } else {
     region scratch(block: 64 * 1024) {
       inner := #alloc([]u8, 64 + msg.len)
+      defer zero_bytes(inner)
       for i in 0..64 { inner[i] = kblk[i] ^ 0x36 }
       for i in 0..msg.len { inner[64 + i] = msg[i] }
       sha1_sum(ihash[..], inner)
@@ -495,9 +507,39 @@ pub fn hmac_sha1(dst: []u8, key: []const u8, msg: []const u8) {
   }
 
   outer: [84]u8
+  defer zero_bytes(outer[..])
   for i in 0..64 { outer[i] = kblk[i] ^ 0x5C }
   for i in 0..20 { outer[64 + i] = ihash[i] }
   sha1_sum(dst, outer[..])
+}
+
+pub fn hmac_sha512(dst: []u8, key: []const u8, msg: []const u8) {
+  kblk: [128]u8
+  defer zero_bytes(kblk[..])
+  if key.len > 128 {
+    _ = sha512.sum(kblk[..64], key)
+  } else {
+    for i in 0..key.len { kblk[i] = key[i] }
+  }
+  ipad: [128]u8
+  opad: [128]u8
+  defer zero_bytes(ipad[..])
+  defer zero_bytes(opad[..])
+  for i in 0..128 {
+    ipad[i] = kblk[i] ^ 0x36
+    opad[i] = kblk[i] ^ 0x5C
+  }
+  ist := sha512.make()
+  sha512.update(&ist, ipad[..])
+  sha512.update(&ist, msg)
+  ihash: [64]u8
+  defer zero_bytes(ihash[..])
+  _ = sha512.finish(&ist, ihash[..])
+
+  ost := sha512.make()
+  sha512.update(&ost, opad[..])
+  sha512.update(&ost, ihash[..])
+  _ = sha512.finish(&ost, dst)
 }
 
 fn base32_decode_to(out: []u8, input: str) []u8!io.IoErr {
@@ -557,48 +599,114 @@ pub struct TotpCode {
   period: i64,
 }
 
-fn totp_at_into(buf: *[6]u8, secret_or_uri: str, unix_secs: i64) TotpCode!io.IoErr {
-  sec_b32 := extract_totp_secret(secret_or_uri)
-  period: i64 = 30
-  counter: u64 = #cast(u64, unix_secs / period)
+struct TotpParams {
+  secret: str,
+  period: i64,
+  digits: usize,
+  alg: u8, // 1 = SHA1, 2 = SHA256, 3 = SHA512
+}
+
+fn parse_totp_params(raw: str) TotpParams!io.IoErr {
+  t := strings.trim(raw)
+  if !strings.starts_with(t, "otpauth://") {
+    return .{ secret: t, period: 30, digits: 6, alg: 1 }
+  }
+  q := strings.cut(t, "?")
+  if !q.found { fail .InvalidInput }
+  query := strings.cut(q.after, "#").before
+  out := TotpParams{ secret: "", period: 30, digits: 6, alg: 1 }
+  sp := strings.splitter(query, "&")
+  for strings.next(&sp) {
+    kv := strings.cut(sp.item, "=")
+    if !kv.found { continue }
+    if kv.before == "secret" {
+      out.secret = kv.after
+    } else if kv.before == "period" && kv.after.len > 0 {
+      p := parse.value<i64>(kv.after) catch { fail .InvalidInput }
+      if p < 1 || p > 300 { fail .InvalidInput }
+      out.period = p
+    } else if kv.before == "digits" && kv.after.len > 0 {
+      d := parse.value<usize>(kv.after) catch { fail .InvalidInput }
+      if d < 6 || d > 8 { fail .InvalidInput }
+      out.digits = d
+    } else if kv.before == "algorithm" && kv.after.len > 0 {
+      if strings.equal_ascii_fold(kv.after, "SHA1") {
+        out.alg = 1
+      } else if strings.equal_ascii_fold(kv.after, "SHA256") {
+        out.alg = 2
+      } else if strings.equal_ascii_fold(kv.after, "SHA512") {
+        out.alg = 3
+      } else {
+        fail .InvalidInput
+      }
+    }
+  }
+  if out.secret.len == 0 { fail .InvalidInput }
+  return out
+}
+
+fn totp_compute_mac(alg: u8, mac_buf: *[64]u8, key: []const u8, ctr: []const u8) usize {
+  if alg == 2 {
+    _ = hmac.sha256(mac_buf.*[..32], key, ctr)
+    return 32
+  }
+  if alg == 3 {
+    hmac_sha512(mac_buf.*[..64], key, ctr)
+    return 64
+  }
+  hmac_sha1(mac_buf.*[..20], key, ctr)
+  return 20
+}
+
+fn totp_at_into(buf: *[8]u8, secret_or_uri: str, unix_secs: i64) TotpCode!io.IoErr {
+  params := try parse_totp_params(secret_or_uri)
+  period := params.period
+  eff_secs: i64 = if unix_secs < 0 { 0 } else { unix_secs }
+  counter: u64 = #cast(u64, eff_secs / period)
   ctr_bytes: [8]u8
   for i in 0..8 {
     shift := #cast(u64, (7 - i) * 8)
     ctr_bytes[i] = (counter >> shift) & 0xFF
   }
-  mac: [20]u8
-  max_key := (sec_b32.len * 5) / 8 + 1
-  if max_key <= 128 {
+  mac: [64]u8
+  defer zero_bytes(mac[..])
+  mac_len: usize = 20
+  has_pct := (strings.find_byte(params.secret, '%') catch params.secret.len) < params.secret.len
+  if !has_pct && (params.secret.len * 5) / 8 + 1 <= 128 {
     key_stack: [128]u8
-    key := try base32_decode_to(key_stack[..], sec_b32)
+    defer zero_bytes(key_stack[..])
+    key := try base32_decode_to(key_stack[..], params.secret)
     if key.len == 0 { fail .InvalidInput }
-    hmac_sha1(mac[..], key, ctr_bytes[..])
+    mac_len = totp_compute_mac(params.alg, &mac, key, ctr_bytes[..])
   } else {
     region scratch(block: 64 * 1024) {
+      sec_b32 := if has_pct { urls.percent_decode(params.secret) catch { fail .InvalidInput } } else { params.secret }
       key := try base32_decode(sec_b32)
+      defer zero_bytes(key)
       if key.len == 0 { fail .InvalidInput }
-      hmac_sha1(mac[..], key, ctr_bytes[..])
+      mac_len = totp_compute_mac(params.alg, &mac, key, ctr_bytes[..])
     }
   }
-  offset: usize = mac[19] & 0x0F
+  offset: usize = mac[mac_len - 1] & 0x0F
   bin_code: u32 = ((#cast(u32, mac[offset] & 0x7F)) << 24) | (#cast(u32, mac[offset + 1]) << 16) | (#cast(u32, mac[offset + 2]) << 8) | #cast(u32, mac[offset + 3])
-  otp := bin_code % 1000000
+  mod_v: u32 = if params.digits == 8 { 100000000 } else if params.digits == 7 { 10000000 } else { 1000000 }
+  otp := bin_code % mod_v
   v := otp
-  for i in 0..6 {
-    buf.*[5 - i] = #cast(u8, '0' + (v % 10))
+  for i in 0..params.digits {
+    buf.*[params.digits - 1 - i] = #cast(u8, '0' + (v % 10))
     v /= 10
   }
-  rem := period - (unix_secs % period)
+  rem := period - (eff_secs % period)
   return .{
-    code: #cast(str, buf.*[..]),
+    code: #cast(str, buf.*[..params.digits]),
     remaining_secs: rem,
     period: period,
   }
 }
 
-// Computes an RFC 6238 6-digit TOTP code at `unix_secs` with 30-second step.
+// Computes an RFC 6238 TOTP code (6-8 digits, SHA1/SHA256/SHA512, configurable period) at `unix_secs`.
 pub fn totp_at(secret_or_uri: str, unix_secs: i64) TotpCode!io.IoErr in region {
-  buf: [6]u8
+  buf: [8]u8
   tc := try totp_at_into(&buf, secret_or_uri, unix_secs)
   return .{
     code: #clone(tc.code),
@@ -618,8 +726,10 @@ pub fn token_hash(raw_token: str) str in region {
 
 pub fn mint_bearer_token(key: *const [32]u8, token_id: str, subject: str) str!io.IoErr in region {
   nonce_raw: [12]u8
+  defer zero_bytes(nonce_raw[..])
   random.fill(nonce_raw[..]) catch { fail .InvalidInput }
   nonce_hex: [24]u8
+  defer zero_bytes(nonce_hex[..])
   _ = hex_enc.encode_to(nonce_hex[..], nonce_raw[..])
 
   body_len := 5 + token_id.len + 1 + subject.len + 1 + 24

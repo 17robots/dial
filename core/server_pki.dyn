@@ -9,16 +9,15 @@ use json "heap/encoding/json"
 use "heap/strings"
 use "std/net/http"
 
+// Longest TTL a non-admin token may request for a Door access certificate: 24 hours.
+pub const NonAdminMaxAccessCertTtl: i64 = 86400
+
 // --- Internal PKI Handlers ---
 
 // Creating or replacing the root CA needs admin. An existing CA is replaced only when the
 // request says "force": true, since every certificate it issued stops chaining.
 fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(block: 64 * 1024) {
-    tok := require_auth(req, st, "admin", "pki/init") catch {
-      try send_json(res, 401, json_err("unauthorized"))
-      return
-    }
     cn: str = "Dial Internal Root CA"
     days: i64 = 3650
     force := false
@@ -39,7 +38,15 @@ fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerStat
         return
       }
     }
+
     state_lock(st)
+    auth := authorize_locked(req, st.store, "admin", "pki/init")
+    if auth.status != 200 {
+      state_unlock(st)
+      try send_json_err(res, auth.status, auth.msg)
+      return
+    }
+    tok := auth.token
     exists := pki_ca_exists(st.store, "default") catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
@@ -51,9 +58,26 @@ fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerStat
       try send_json(res, 409, json_err("a root CA already exists; send \"force\": true to replace it (certificates it issued will no longer chain)"))
       return
     }
+    state_unlock(st)
+
+    // Generate Ed25519 keypair & X.509 DER outside the global store lock.
     ca := pki_generate_ca("default", cn, days) catch {
-      state_unlock(st)
       try send_json(res, 500, json_err("failed to generate CA"))
+      return
+    }
+    defer zero_bytes(ca.private_key_seed[..])
+
+    state_lock(st)
+    // Re-check auth/existence atomically before saving in case another CA was created concurrently.
+    exists2 := pki_ca_exists(st.store, "default") catch err {
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json(res, status, json_err(store_err_msg(status, "failed to read PKI state")))
+      return
+    }
+    if exists2 && !force {
+      state_unlock(st)
+      try send_json(res, 409, json_err("a root CA already exists; send \"force\": true to replace it (certificates it issued will no longer chain)"))
       return
     }
     pki_save_ca(st.store, &ca) catch err {
@@ -62,7 +86,7 @@ fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerStat
       try send_json(res, status, json_err(store_err_msg(status, "failed to save CA")))
       return
     }
-    act := if exists { "pki_init_replace" } else { "pki_init" }
+    act := if exists2 { "pki_init_replace" } else { "pki_init" }
     record_audit(st.store, tok.subject, act, "default", "ok", ca.fingerprint) catch {}
     state_unlock(st)
     try send_json(res, 200, strings.format("{{\"name\":\"default\",\"common_name\":{},\"fingerprint\":{},\"cert_pem\":{}}}", json.write_string(ca.common_name), json.write_string(ca.fingerprint), json.write_string(ca.cert_pem)))
@@ -72,9 +96,11 @@ fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerStat
 fn h_pki_ca(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(block: 64 * 1024) {
     state_lock(st)
-    ca := pki_load_ca(st.store, "default") catch {
+    ca := pki_load_ca(st.store, "default") catch err {
+      status := store_err_status(st.store, err)
       state_unlock(st)
-      try send_json(res, 404, json_err("PKI CA not initialized"))
+      msg := if status == 404 { "PKI CA not initialized" } else { store_err_msg(status, "failed to load CA") }
+      try send_json(res, status, json_err(msg))
       return
     }
     state_unlock(st)
@@ -84,15 +110,11 @@ fn h_pki_ca(res: *http.Response, _req: *const http.Request, st: *DialServerState
 
 fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(block: 64 * 1024) {
-    tok := require_auth(req, st, "pki", "pki/issue") catch {
-      try send_json(res, 401, json_err("unauthorized"))
-      return
-    }
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, json_err("invalid JSON"))
       return
     }
-    cn := json.get<str>(parsed, "common_name") catch ""
+    cn := strings.trim(json.get<str>(parsed, "common_name") catch "")
     ttl := json_opt_i64(parsed, "ttl_secs", 86400) catch -1
     if ttl < 1 || ttl > MaxTtlSecs {
       try send_json(res, 400, json_err(strings.format("'ttl_secs' must be an integer from 1 to {}", MaxTtlSecs)))
@@ -107,11 +129,22 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
     if json.is_array(sa) {
       si := sa.first
       for si != nil {
-        if json.is_string(si) && si.text.len > 0 { #push(&sans, si.text) }
+        if json.is_string(si) {
+          t := strings.trim(si.text)
+          if t.len > 0 { #push(&sans, t) }
+        }
         si = si.next
       }
     }
+
     state_lock(st)
+    auth := authorize_locked(req, st.store, "pki", "pki/issue")
+    if auth.status != 200 {
+      state_unlock(st)
+      try send_json_err(res, auth.status, auth.msg)
+      return
+    }
+    tok := auth.token
     ca := pki_load_ca(st.store, "default") catch {
       state_unlock(st)
       try send_json(res, 404, json_err("PKI CA not initialized (call POST /v1/pki/init first)"))
@@ -123,15 +156,18 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
       try send_json(res, status, json_err(store_err_msg(status, "CA key could not be decrypted")))
       return
     }
+    defer zero_bytes(ca_seed[..])
     serial := pki_next_serial(st.store, "default") catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
       try send_json(res, status, json_err(store_err_msg(status, "failed to allocate a serial number")))
       return
     }
+    state_unlock(st)
+
+    // Sign leaf certificate outside the global store lock.
     issued := pki_issue_cert(ca.common_name, ca.cert_pem, &ca_seed, serial, cn, sans[..], ttl) catch err {
       status := store_err_status(st.store, err)
-      state_unlock(st)
       try send_json(res, status, json_err(store_err_msg(status, "cert issue failed")))
       return
     }
@@ -151,6 +187,8 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
       revoked: false,
       created_at: now_unix_secs(),
     }
+
+    state_lock(st)
     pki_record_cert(st.store, &rec) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
@@ -199,26 +237,12 @@ pub fn access_cert_identity(tok_subject: str, is_admin: bool, body_subject: str,
 
 fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(block: 64 * 1024) {
-    tok := require_auth(req, st, "pki", "pki/access-cert") catch {
-      try send_json(res, 401, json_err("unauthorized"))
-      return
-    }
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, json_err("invalid JSON"))
       return
     }
     body_subj := json.get<str>(parsed, "subject") catch ""
     body_princ := json.get<str>(parsed, "principal") catch ""
-    is_admin := policy_allows(tok.policies, "admin", "pki/access-cert")
-    ident := access_cert_identity(tok.subject, is_admin, body_subj, body_princ) catch err {
-      case err {
-        .PermissionDenied => { try send_json(res, 403, json_err("a non-admin token may only issue an access certificate for its own subject and principal")) }
-        _ => { try send_json(res, 400, json_err("missing subject")) }
-      }
-      return
-    }
-    subj := ident.subject
-    princ := ident.principal
     ttl := json_opt_i64(parsed, "ttl_secs", 3600) catch -1
     if ttl < 1 || ttl > MaxTtlSecs {
       try send_json(res, 400, json_err(strings.format("'ttl_secs' must be an integer from 1 to {}", MaxTtlSecs)))
@@ -229,11 +253,47 @@ fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialSer
     if json.is_array(ta) {
       ti := ta.first
       for ti != nil {
-        if json.is_string(ti) && ti.text.len > 0 { #push(&targets, ti.text) }
+        if json.is_string(ti) {
+          t := strings.trim(ti.text)
+          if t.len > 0 { #push(&targets, t) }
+        }
         ti = ti.next
       }
     }
+
     state_lock(st)
+    auth := authorize_locked(req, st.store, "pki", "pki/access-cert")
+    if auth.status != 200 {
+      state_unlock(st)
+      try send_json_err(res, auth.status, auth.msg)
+      return
+    }
+    tok := auth.token
+    is_admin := policy_allows(tok.policies, "admin", "pki/access-cert")
+    ident := access_cert_identity(tok.subject, is_admin, body_subj, body_princ) catch err {
+      state_unlock(st)
+      case err {
+        .PermissionDenied => { try send_json(res, 403, json_err("a non-admin token may only issue an access certificate for its own subject and principal")) }
+        _ => { try send_json(res, 400, json_err("missing subject")) }
+      }
+      return
+    }
+    if !is_admin {
+      if ttl > NonAdminMaxAccessCertTtl {
+        state_unlock(st)
+        try send_json(res, 403, json_err(strings.format("non-admin access certificate TTL cannot exceed {}s", NonAdminMaxAccessCertTtl)))
+        return
+      }
+      for tgt in targets {
+        if tgt == "*" || strings.contains(tgt, "*") {
+          state_unlock(st)
+          try send_json(res, 403, json_err("non-admin tokens may not request wildcard targets in access certificates"))
+          return
+        }
+      }
+    }
+    subj := ident.subject
+    princ := ident.principal
     ca := pki_load_ca(st.store, "default") catch {
       state_unlock(st)
       try send_json(res, 404, json_err("PKI CA not initialized"))
@@ -245,13 +305,25 @@ fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialSer
       try send_json(res, status, json_err(store_err_msg(status, "CA key could not be decrypted")))
       return
     }
+    defer zero_bytes(ca_seed[..])
+    state_unlock(st)
+
     cert_json := pki_issue_access_cert(&ca_seed, subj, princ, targets[..], ttl) catch {
-      state_unlock(st)
       try send_json(res, 500, json_err("access certificate signing failed"))
       return
     }
-    tbuf: [32]u8
-    record_audit(st.store, tok.subject, "pki_access_cert", subj, "ok", fmt.format_to(tbuf[..], "ttl={}s", ttl) catch "") catch {}
+
+    state_lock(st)
+    tb: strings.Builder
+    strings.push_format(&tb, "principal={} ttl={}s", princ, ttl)
+    if targets.len > 0 {
+      strings.push(&tb, " targets=")
+      for i in 0..targets.len {
+        if i > 0 { strings.push_byte(&tb, ',') }
+        strings.push(&tb, targets[i])
+      }
+    }
+    record_audit(st.store, tok.subject, "pki_access_cert", subj, "ok", strings.text(&tb)) catch {}
     state_unlock(st)
     try send_json(res, 200, cert_json)
   }
@@ -259,13 +331,22 @@ fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialSer
 
 fn h_pki_certs(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(block: 64 * 1024) {
-    state_lock(st)
-    _ = require_auth_locked(req, st.store, "pki", "pki/certs") catch {
-      state_unlock(st)
-      try send_json_err(res, 401, "unauthorized")
+    limit := query_opt_i64(req, "limit", 0, 0, 10000) catch {
+      try send_json_err(res, 400, "'limit' must be an integer from 0 to 10000")
       return
     }
-    certs := pki_list_certs(st.store) catch err {
+    offset := query_opt_i64(req, "offset", 0, 0, 10000000) catch {
+      try send_json_err(res, 400, "'offset' must be a non-negative integer")
+      return
+    }
+    state_lock(st)
+    auth := authorize_locked(req, st.store, "pki", "pki/certs")
+    if auth.status != 200 {
+      state_unlock(st)
+      try send_json_err(res, auth.status, auth.msg)
+      return
+    }
+    certs := pki_list_certs_paged(st.store, limit, offset) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
       try send_json_err(res, status, store_err_msg(status, "failed to list certificates"))
@@ -294,20 +375,28 @@ fn h_pki_certs(res: *http.Response, req: *const http.Request, st: *DialServerSta
 
 fn h_pki_revoke(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(block: 64 * 1024) {
-    tok := require_auth(req, st, "pki", "pki/revoke") catch {
-      try send_json_err(res, 401, "unauthorized")
-      return
-    }
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json_err(res, 400, "invalid JSON")
       return
     }
-    ser := json.get<i64>(parsed, "serial") catch 0
+    ser := json_opt_i64(parsed, "serial", 0) catch -1
+    if ser <= 0 {
+      try send_json_err(res, 400, "'serial' must be a positive integer")
+      return
+    }
     state_lock(st)
+    auth := authorize_locked(req, st.store, "pki", "pki/revoke")
+    if auth.status != 200 {
+      state_unlock(st)
+      try send_json_err(res, auth.status, auth.msg)
+      return
+    }
+    tok := auth.token
     pki_revoke_cert(st.store, ser) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
-      try send_json_err(res, status, store_err_msg(status, "failed to revoke certificate"))
+      msg := if status == 404 { "certificate not found" } else { store_err_msg(status, "failed to revoke certificate") }
+      try send_json_err(res, status, msg)
       return
     }
     sbuf: [32]u8

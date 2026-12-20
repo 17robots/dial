@@ -22,7 +22,7 @@ fn enc(s: str) str in region {
 }
 
 fn find_flag(args: []const str, flag: str, fallback: str) str {
-  v := kit.find_flag(args, flag)
+  v := core.find_flag_or_eq(args, flag)
   return if v.len > 0 { v } else { fallback }
 }
 
@@ -35,8 +35,12 @@ struct IntFlag {
 }
 
 fn int_flag(args: []const str, flag: str, fallback: i64) IntFlag {
-  raw := find_flag(args, flag, "")
-  if raw.len == 0 { return .{ value: fallback, ok: true } }
+  if !core.has_flag_or_eq(args, flag) { return .{ value: fallback, ok: true } }
+  raw := core.find_flag_or_eq(args, flag)
+  if raw.len == 0 {
+    console.eprintln("error: {} must be an integer", flag)
+    return .{ value: 0, ok: false }
+  }
   v := parse.value<i64>(raw) catch {
     console.eprintln("error: {} must be an integer, got '{}'", flag, raw)
     return .{ value: 0, ok: false }
@@ -45,7 +49,7 @@ fn int_flag(args: []const str, flag: str, fallback: i64) IntFlag {
 }
 
 fn has_flag(args: []const str, flag: str) bool {
-  return kit.has_flag(args, flag)
+  return core.has_flag_or_eq(args, flag)
 }
 
 fn env_or(key: str, fallback: str) str in region {
@@ -61,6 +65,11 @@ fn resolve_server(args: []const str) str in region {
 fn resolve_token(args: []const str) str in region {
   t := find_flag(args, "--token", "")
   return if t.len > 0 { t } else { env_or("DIAL_TOKEN", "") }
+}
+
+fn resolve_cacert(args: []const str) str in region {
+  c := find_flag(args, "--cacert", "")
+  return if c.len > 0 { c } else { env_or("DIAL_CACERT", "") }
 }
 
 // `dial self-update <VERSION>` below 0.3.0 installs a release that cannot unseal a vault
@@ -150,18 +159,18 @@ usage_lines: [19]str = [
   "  dial unseal   <share | --value-env VAR | --value-file F|-> [--server URL]",
   "  dial seal     [--server URL --token TOK]",
   "  dial status   [--server URL]",
-  "  dial kv       set|get|list|rm <ns/path> [value | --value-env VAR | --value-file F|-] [--ttl SECS]",
-  "  dial run      [--ns prod | --file f.dcf --key-file K] -- <cmd...>  Inject secrets into any command",
+  "  dial kv       set|get|list|versions|rm <ns/path> [value | --value-env VAR | --value-file F|-] [--ttl SECS]",
+  "  dial run      [--ns prod | --file f.dcf --key-file K] [--pass-token] -- <cmd...>  Inject secrets into any command",
   "  dial encrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]",
   "  dial decrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]",
-  "  dial transit  create|encrypt|decrypt|rotate|rewrap <key> [value | --value-env VAR | --value-file F|-]",
-  "  dial pki      init [--cn NAME] [--force] | ca | issue | certs | revoke ...",
+  "  dial transit  list | create|encrypt|decrypt|rotate|rewrap|sign|verify|config <key> [value | --value-env VAR | --value-file F|-] [--raw]",
+  "  dial pki      init [--cn NAME] [--force] | ca [--raw] | issue <cn> [--ttl S] [--sans a,b] | access-cert | certs | revoke <serial>",
   "  dial vault    list|add|get|rm ...                  Personal Passwords + 2FA TOTP",
   "  dial vault    add <title> <password | --value-env VAR | --value-file F|-> [--user U] [--url URL] [--totp S | --totp-env VAR | --totp-file F]",
-  "  dial totp     <secret | --value-env VAR | --value-file F|->  Compute live 6-digit RFC 6238 TOTP",
+  "  dial totp     <secret | --value-env VAR | --value-file F|->  Compute live 6-8 digit RFC 6238 TOTP",
   "  dial gen      [length] [--no-symbols] [--hex]      Generate CSPRNG password or hex key",
   "  dial token    create [--subject S] [--shared-subject] [--policies P] [--ttl SECS] | list | revoke <id>",
-  "  dial audit    [--verify [--state PATH]]",
+  "  dial audit    [--verify [--state PATH]] [--limit N]",
   "  dial self-update [VERSION] [--check] [--force]   Upgrade this dial binary to the latest release",
   "  dial completions <bash|zsh|fish>                 Print shell tab-completion script",
 ]
@@ -173,7 +182,7 @@ fn print_usage() {
   for line in usage_lines { console.println("{}", line) }
   console.println("")
   console.println("Dev mode: `dial server --dev` starts an auto-unsealed vault and enables the Web UI at /ui (pass --no-ui to disable).")
-  console.println("Flags: -h, --help (show help), -V, --version (show version).")
+  console.println("Global flags: --server URL (DIAL_ADDR), --token TOK (DIAL_TOKEN), --cacert PEM (DIAL_CACERT), -h/--help, -V/--version.")
   console.println("Secret values can stay out of the process arguments: --value-env VAR reads a variable,")
   console.println("--value-file F reads a file and --value-file - reads stdin (one trailing newline is dropped).")
 }
@@ -209,21 +218,71 @@ fn print_command_usage(cmd: str) bool {
   return found
 }
 
-// A flag the dial CLI parses, as opposed to a positional value that happens to follow.
-fn is_cli_flag(a: str) bool {
-  if core.is_secret_input_flag(a) { return true }
-  known: [10]str = ["--server", "--token", "--ttl", "--json", "--user", "--url", "--totp", "--type", "--version", "--ns"]
+// Value-taking flags the dial CLI parses (matching either `--flag VAL` or `--flag=VAL`).
+fn is_value_flag(a: str) bool {
+  name := strings.cut(a, "=").before
+  if core.is_secret_input_flag(name) { return true }
+  known: [25]str = [
+    "--server", "--token", "--cacert", "--ttl", "--user", "--url", "--totp", "--type",
+    "--version", "--ns", "--key", "--key-file", "--file", "--cn", "--sans", "--subject",
+    "--principal", "--targets", "--policies", "--state", "--limit", "--before-id",
+    "--shares", "--threshold", "--min-decryption-version",
+  ]
+  for k in known {
+    if name == k { return true }
+  }
+  return false
+}
+
+// Boolean flags the dial CLI parses.
+fn is_bool_flag(a: str) bool {
+  known: [11]str = [
+    "--json", "--raw", "--force", "--no-symbols", "--hex", "-i",
+    "--shared-subject", "--verify", "--pass-token", "--favorite", "--check",
+  ]
   for k in known {
     if a == k { return true }
   }
   return false
 }
 
-// The secret at positional index `idx`, or from --<name>-env / --<name>-file. Prints the error and
-// returns `given: false` with a non-empty error when the input is unusable.
-fn secret_arg(args: []const str, idx: usize, name: str) core.SecretInput in region {
-  has_pos := idx < args.len && !is_cli_flag(args[idx])
-  pos := if has_pos { args[idx] } else { "" }
+// A flag the dial CLI parses, as opposed to a positional value that happens to follow.
+fn is_cli_flag(a: str) bool {
+  return is_value_flag(a) || is_bool_flag(a)
+}
+
+// Extracts positional arguments from `args` (stopping at `--`), skipping known flags and
+// their values so flags may appear either before or after positional arguments.
+fn positional_args(args: []const str) []str in region {
+  out: [..]str
+  #reserve(&out, args.len)
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--" { break }
+    if is_value_flag(a) {
+      if !strings.contains(a, "=") && i + 1 < args.len {
+        i += 2
+      } else {
+        i += 1
+      }
+      continue
+    }
+    if is_bool_flag(a) {
+      i += 1
+      continue
+    }
+    #push(&out, a)
+    i += 1
+  }
+  return out[..]
+}
+
+// The secret at positional index `idx` (within `pos_args`), or from --<name>-env / --<name>-file.
+// Prints the error and returns `given: false` with a non-empty error when the input is unusable.
+fn secret_arg(args: []const str, pos_args: []const str, idx: usize, name: str) core.SecretInput in region {
+  has_pos := idx < pos_args.len
+  pos := if has_pos { pos_args[idx] } else { "" }
   si := core.read_secret_input(args, name, pos, has_pos)
   if si.error.len > 0 { console.eprintln("error: {}", si.error) }
   return si
@@ -236,14 +295,14 @@ fn cmd_completions(args: []const str) i32 {
     .{ name: "unseal", desc: "Submit a Shamir share to unseal the vault" },
     .{ name: "seal", desc: "Seal the vault and zero the master key" },
     .{ name: "status", desc: "Show vault health and seal status" },
-    .{ name: "kv", desc: "Manage versioned KV v2 secrets (set, get, list, rm)" },
+    .{ name: "kv", desc: "Manage versioned KV v2 secrets (set, get, list, versions, rm)" },
     .{ name: "run", desc: "Inject secrets into a child process environment" },
     .{ name: "encrypt", desc: "Encrypt values in a .dcf file in SOPS style" },
     .{ name: "decrypt", desc: "Decrypt values in an encrypted .dcf file" },
     .{ name: "transit", desc: "Vault-compatible Transit KMS operations" },
     .{ name: "pki", desc: "Manage internal Ed25519 PKI CA and certificates" },
     .{ name: "vault", desc: "Manage personal password and 2FA TOTP vault items" },
-    .{ name: "totp", desc: "Compute a live 6-digit RFC 6238 TOTP code" },
+    .{ name: "totp", desc: "Compute a live 6-8 digit RFC 6238 TOTP code" },
     .{ name: "gen", desc: "Generate a CSPRNG password or hex key" },
     .{ name: "token", desc: "Create, list, and revoke path-scoped tokens" },
     .{ name: "audit", desc: "Inspect or verify the tamper-evident audit chain" },
@@ -252,13 +311,14 @@ fn cmd_completions(args: []const str) i32 {
     .{ name: "version", desc: "Show dial version" },
     .{ name: "help", desc: "Show help for dial or a subcommand" },
   ]
-  flags: [39]str = [
-    "--server", "--token", "--port", "--bind", "--dev", "--state", "--ui", "--no-ui",
+  flags: [47]str = [
+    "--server", "--token", "--cacert", "--port", "--bind", "--dev", "--state", "--ui", "--no-ui",
     "--root-token", "--audit-webhook", "--auto-unseal-keyfile", "--auto-unseal-tpm", "--tpm-handle",
-    "--shares", "--threshold", "--ns", "--ttl", "--json", "--file", "--key", "--key-file", "-i",
-    "--value-env", "--value-file", "--totp", "--totp-env", "--totp-file", "--type", "--cn", "--force",
-    "--user", "--url", "--no-symbols", "--hex", "--subject", "--shared-subject", "--policies",
-    "--verify", "--check",
+    "--shares", "--threshold", "--ns", "--ttl", "--json", "--raw", "--file", "--key", "--key-file", "-i",
+    "--value-env", "--value-file", "--totp", "--totp-env", "--totp-file", "--type", "--cn", "--sans",
+    "--principal", "--targets", "--force", "--user", "--url", "--no-symbols", "--hex", "--subject",
+    "--shared-subject", "--policies", "--verify", "--limit", "--check", "--pass-token",
+    "--min-decryption-version",
   ]
   spec := kit.CompletionSpec{
     tool: "dial",

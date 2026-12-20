@@ -10,13 +10,13 @@ Dial implements HashiCorp Vault's `/v1/transit/*` API (`vault:v1:...`, `vault:v2
 # Create a named Transit key
 dial transit create desk-root
 
-# Encrypt & decrypt arbitrary payloads
-CT=$(dial transit encrypt desk-root "my-secret-dek")
-dial transit decrypt desk-root "$CT"
+# Encrypt & decrypt arbitrary payloads (`--raw` prints bare ciphertext/plaintext)
+CT=$(dial transit encrypt desk-root "my-secret-dek" --raw)
+dial transit decrypt desk-root "$CT" --raw
 
 # Rotate key to v2 and rewrap existing v1 ciphertexts without exposing plaintext
 dial transit rotate desk-root
-dial transit rewrap desk-root "$CT"
+dial transit rewrap desk-root "$CT" --raw
 ```
 
 ### Key types
@@ -51,7 +51,7 @@ Initialize a self-hosted Ed25519 Root CA for internal HTTPS (`*.home.arpa`), mTL
 dial pki init --cn "17robots-homelab-root-ca"
 
 # Export the Root CA PEM certificate (safe to trust on your PC / commit to pki/)
-dial pki ca > pki/homelab-ca.crt
+dial pki ca --raw > pki/homelab-ca.crt
 
 # Issue a short-lived X.509 v3 TLS leaf certificate
 dial pki issue trackr.home.arpa --ttl 86400

@@ -45,7 +45,8 @@ dial run --ns prod -- env
 
 # Or encrypt a 1-line SOPS-style .dcf file in Git (no server required)
 #   db_pass = "super-secret"
-dial encrypt secrets.dcf --key "$(openssl rand -hex 32)" -i
+dial gen --hex > ~/.dial-sops.key && chmod 600 ~/.dial-sops.key
+dial encrypt secrets.dcf --key-file ~/.dial-sops.key -i
 
 # Generate a live 2FA code or 24-char password
 dial totp "otpauth://totp/GitHub:me?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
