@@ -6,6 +6,7 @@
 | :--- | :--- | :--- |
 | `DIAL_ADDR` | `http://127.0.0.1:8200` | Dial server base URL |
 | `DIAL_TOKEN` | *(none)* | Authentication token (sent via `X-Vault-Token` / `Authorization: Bearer`) |
+| `DIAL_CACERT` | *(none)* | PEM CA certificate bundle trusted by the `dial` CLI for HTTPS servers |
 | `DIAL_AUTO_UNSEAL_KEYFILE` | *(none)* | Path to 0600 keyfile for unattended reboot auto-unseal |
 | `DIAL_AUTO_UNSEAL_TPM` | *(none)* | Set to `1` to auto-unseal via Linux TPM 2.0 (`/dev/tpmrm0`) |
 | `DIAL_TPM_HANDLE` | `0x81000001` | `dial server` TPM persistent handle when `--tpm-handle` is not given |
@@ -22,12 +23,12 @@ dial init     [--shares 5] [--threshold min(3,shares)] [--server URL]
 dial unseal   <share | --value-env VAR | --value-file F|-> [--server URL]
 dial seal     [--server URL --token TOK]
 dial status   [--server URL]
-dial kv       set|get|list|rm <ns/path> [value | --value-env VAR | --value-file F|-] [--ttl SECS]   (list: [--ns NS])
-dial run      [--ns prod | --file f.dcf --key-file K] -- <cmd...>
+dial kv       set|get|list|versions|rm <ns/path> [value | --value-env VAR | --value-file F|-] [--ttl SECS]   (list: [NS | --ns NS])
+dial run      [--ns prod | --file f.dcf --key-file K] [--pass-token] -- <cmd...>
 dial encrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]
 dial decrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]
-dial transit  create|encrypt|decrypt|rotate|rewrap <key> [value | --value-env VAR | --value-file F|-]
-dial pki      init [--cn NAME] [--force] | ca | issue | certs | revoke ...
+dial transit  list | create|encrypt|decrypt|rotate|rewrap|sign|verify|config <key> [value | --value-env VAR | --value-file F|-] [--raw]
+dial pki      init [--cn NAME] [--force] | ca [--raw] | issue <cn> [--ttl S] [--sans a,b] | access-cert | certs | revoke <serial>
 dial vault    list|add|get|rm ...
 dial vault    add <title> <password | --value-env VAR | --value-file F|-> [--user U] [--url URL] [--totp S | --totp-env VAR | --totp-file F]
 dial totp     <base32-or-otpauth-uri | --value-env VAR | --value-file F|->

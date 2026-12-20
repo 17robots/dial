@@ -346,6 +346,7 @@ pub fn transit_create_key(store: *DialStore, name: str, key_type: str) TransitKe
     return transit_record_from_cached(store, existing)
   }
   k := try generate_key32()
+  defer zero_bytes(k[..])
   kb64_buf: [44]u8
   _ = base64.encode_to(kb64_buf[..], k[..])
   vjson_buf: [64]u8
@@ -370,6 +371,11 @@ pub fn transit_create_key(store: *DialStore, name: str, key_type: str) TransitKe
   if sq.changes(store.db) == 0 {
     transit_cache_invalidate(store, name)
     reloaded := try transit_get_cached(store, name)
+    reloaded_signing := false
+    in store.transit_mem {
+      reloaded_signing = store.transit_cache.entries[reloaded].is_signing
+    }
+    if key_type.len > 0 && reloaded_signing != (kt == TransitTypeEd25519) { fail .AlreadyExists }
     return transit_record_from_cached(store, reloaded)
   }
   v1 := TransitCachedVersion{ version: 1, key: k }
@@ -408,10 +414,22 @@ pub fn transit_count_keys(store: *DialStore) i64!io.IoErr {
 }
 
 pub fn transit_list_keys(store: *const DialStore) []TransitKeyRecord!io.IoErr in region {
+  return try transit_list_keys_paged(store, 0, 0)
+}
+
+pub fn transit_list_keys_paged(store: *const DialStore, limit: i64, offset: i64) []TransitKeyRecord!io.IoErr in region {
   try require_unsealed(store)
-  stmt := try sq.cached_str(store.stmts, "SELECT name, key_type, latest_version, min_decryption_version, created_at, rotated_at FROM transit_keys ORDER BY name")
+  stmt := if limit > 0 {
+    try sq.cached_str(store.stmts, "SELECT name, key_type, latest_version, min_decryption_version, created_at, rotated_at FROM transit_keys ORDER BY name LIMIT ? OFFSET ?")
+  } else {
+    try sq.cached_str(store.stmts, "SELECT name, key_type, latest_version, min_decryption_version, created_at, rotated_at FROM transit_keys ORDER BY name")
+  }
   sq.done(stmt)
   defer sq.done(stmt)
+  if limit > 0 {
+    try sq.bind_i64(stmt, 1, limit)
+    try sq.bind_i64(stmt, 2, if offset > 0 { offset } else { 0 })
+  }
   rows: [..]TransitKeyRecord
   #reserve(&rows, 16)
   for try sq.next(stmt) {
@@ -425,6 +443,28 @@ pub fn transit_list_keys(store: *const DialStore) []TransitKeyRecord!io.IoErr in
     })
   }
   return rows[..]
+}
+
+pub fn transit_update_min_decryption_version(store: *DialStore, name: str, min_ver: i64) TransitKeyRecord!io.IoErr in region {
+  try require_unsealed(store)
+  if min_ver < 1 { fail .InvalidInput }
+  slot := try transit_get_cached(store, name)
+  latest: i64 = 0
+  in store.transit_mem {
+    latest = store.transit_cache.entries[slot].latest_version
+  }
+  if min_ver > latest { fail .InvalidInput }
+  stmt := try sq.cached_str(store.stmts, "UPDATE transit_keys SET min_decryption_version = ? WHERE name = ?")
+  sq.done(stmt)
+  defer sq.done(stmt)
+  try sq.bind_i64(stmt, 1, min_ver)
+  try sq.bind_str(stmt, 2, name)
+  _ = try sq.step(stmt)
+  if sq.changes(store.db) == 0 { fail .NotFound }
+  in store.transit_mem {
+    store.transit_cache.entries[slot].min_decryption_version = min_ver
+  }
+  return transit_record_from_cached(store, slot)
 }
 
 pub fn transit_rotate_key(store: *DialStore, name: str) TransitKeyRecord!io.IoErr in region out {
@@ -465,6 +505,7 @@ pub fn transit_rotate_key(store: *DialStore, name: str) TransitKeyRecord!io.IoEr
     }
 
     nk := try generate_key32()
+    defer zero_bytes(nk[..])
     kb64: [44]u8
     vbuf: [24]u8
 

@@ -1,123 +1,276 @@
 // SOPS-style Git-safe in-place DCF file encryption (`dial encrypt` / `dial decrypt`).
 // Encrypts quoted string values in any `.dcf` file into `"ENC[dial-v1:<nonce>:<tag>:<ct>]"`
-// while keeping keys, structure, and comments readable & diffable in Git!
+// while preserving keys, nested blocks, arrays, inline comments, and formatting!
+//
+// Each encrypted value's AEAD AAD binds its full hierarchical DCF path (e.g., `sops:dcf:db.password`
+// inside `db { password = "..." }`, or `sops:dcf:db_pass` at top level, and `sops:dcf:keys[0]` for
+// list elements), preventing ciphertext swapping across sections while keeping top-level keys
+// 100% compatible with files encrypted by earlier releases.
 
 use "core/fmt"
 use "core/io"
 use "heap/strings"
 
-// Encrypts every double-quoted string value after `=` in a `.dcf` file in-place using `key`.
-// Leaves already-encrypted `ENC[dial-v1:...]` values untouched so re-running is idempotent.
-pub fn sops_encrypt_dcf(key: *const [32]u8, src: str) str!io.IoErr in region out {
-  b := strings.make_builder(src.len * 2 + 64)
-  pos: usize = 0
-  aad_buf: [256]u8
-  env_buf: [1536]u8
-  for pos < src.len {
-    nl := pos
-    for nl < src.len && src[nl] != '\n' { nl += 1 }
-    line := src[pos..nl]
-    has_nl := nl < src.len && src[nl] == '\n'
-    pos = nl + 1
+fn sops_is_ident_char(c: u8) bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+}
 
-    trimmed := strings.trim(line)
-    if trimmed.len == 0 || strings.starts_with(trimmed, "//") || strings.starts_with(trimmed, "#") {
-      strings.push(&b, line)
-      if has_nl { strings.push_byte(&b, '\n') }
+fn sops_skip_ws_inline(src: str, pos: usize) usize {
+  i := pos
+  for i < src.len && (src[i] == ' ' || src[i] == '\t') { i += 1 }
+  return i
+}
+
+// Advances from the opening `"` at `start` to the index immediately after the closing `"`.
+// Returns `src.len + 1` if unterminated.
+fn sops_scan_quoted(src: str, start: usize) usize {
+  if start >= src.len || src[start] != '"' { return src.len + 1 }
+  i := start + 1
+  for i < src.len {
+    c := src[i]
+    if c == '\\' {
+      if i + 1 >= src.len { return src.len + 1 }
+      i += 2
       continue
     }
+    if c == '"' { return i + 1 }
+    if c == '\n' { return src.len + 1 }
+    i += 1
+  }
+  return src.len + 1
+}
 
-    eq := strings.find_byte(line, '=') catch line.len
-    if eq >= line.len {
-      strings.push(&b, line)
-      if has_nl { strings.push_byte(&b, '\n') }
-      continue
-    }
-    key_name := strings.trim(line[..eq])
-    val_part := strings.trim(line[eq + 1..])
-    if val_part.len >= 2 && val_part[0] == '"' && val_part[val_part.len - 1] == '"' {
-      inner := val_part[1..val_part.len - 1]
-      if !strings.starts_with(inner, "ENC[dial-v1:") {
-        lead := line[..eq + 1]
-        env_len := aead_envelope_len(8, inner.len)
-        if 9 + key_name.len <= aad_buf.len && env_len <= env_buf.len {
-          aad := fmt.format_to(aad_buf[..], "sops:dcf:{}", key_name) catch ""
-          env := try aead_seal_prefixed_to(env_buf[..env_len], "dial-v1:", key, aad, inner)
-          strings.push(&b, lead)
-          strings.push(&b, " \"ENC[")
-          strings.push(&b, env)
-          strings.push(&b, "]\"")
-          if has_nl { strings.push_byte(&b, '\n') }
-        } else {
-          region scratch(block: 64 * 1024) {
-            aad := strings.format("sops:dcf:{}", key_name)
-            env := try aead_seal_str(key, aad, inner)
-            in out {
-              strings.push(&b, lead)
-              strings.push(&b, " \"ENC[")
-              strings.push(&b, env)
-              strings.push(&b, "]\"")
-              if has_nl { strings.push_byte(&b, '\n') }
-            }
-          }
-        }
-        continue
-      }
-    }
-    strings.push(&b, line)
-    if has_nl { strings.push_byte(&b, '\n') }
+// Formats the hierarchical key path: `stack[0].stack[1]...leaf` (or `leaf` if stack empty),
+// plus optional `[idx]` when `list_idx >= 0`.
+fn sops_build_aad(stack: []const str, leaf: str, list_idx: i64) str in region {
+  b := strings.make_builder(64)
+  strings.push(&b, "sops:dcf:")
+  for s in stack {
+    strings.push(&b, s)
+    strings.push_byte(&b, '.')
+  }
+  strings.push(&b, leaf)
+  if list_idx >= 0 {
+    ibuf: [24]u8
+    strings.push_byte(&b, '[')
+    strings.push_bytes(&b, fmt.i64_decimal_to(ibuf[..], list_idx))
+    strings.push_byte(&b, ']')
   }
   return strings.text(&b)
 }
 
-// Decrypts every `"ENC[dial-v1:...]"` value in a `.dcf` file in-place using `key`.
-pub fn sops_decrypt_dcf(key: *const [32]u8, src: str) str!io.IoErr in region out {
-  b := strings.make_builder(src.len)
-  pos: usize = 0
-  aad_buf: [256]u8
-  plain_buf: [1536]u8
-  for pos < src.len {
-    nl := pos
-    for nl < src.len && src[nl] != '\n' { nl += 1 }
-    line := src[pos..nl]
-    has_nl := nl < src.len && src[nl] == '\n'
-    pos = nl + 1
+fn sops_scan_triple_quoted(src: str, start: usize) usize {
+  if start + 3 > src.len || src[start] != '"' || src[start + 1] != '"' || src[start + 2] != '"' { return src.len + 1 }
+  i := start + 3
+  for i + 2 < src.len {
+    if src[i] == '"' && src[i + 1] == '"' && src[i + 2] == '"' { return i + 3 }
+    i += 1
+  }
+  return src.len + 1
+}
 
-    eq := strings.find_byte(line, '=') catch line.len
-    if eq >= line.len {
-      strings.push(&b, line)
-      if has_nl { strings.push_byte(&b, '\n') }
+fn sops_transform_string(
+  b: *strings.Builder,
+  key: *const [32]u8,
+  aad: str,
+  inner: str,
+  quote: str,
+  is_encrypt: bool,
+) !io.IoErr in region {
+  if is_encrypt {
+    if strings.starts_with(inner, "ENC[dial-v1:") && strings.ends_with(inner, "]") {
+      strings.push(b, quote)
+      strings.push(b, inner)
+      strings.push(b, quote)
+      return
+    }
+    env := try aead_seal_str(key, aad, inner)
+    strings.push(b, quote)
+    strings.push(b, "ENC[")
+    strings.push(b, env)
+    strings.push(b, "]")
+    strings.push(b, quote)
+    return
+  }
+  if strings.starts_with(inner, "ENC[dial-v1:") && strings.ends_with(inner, "]") {
+    env := inner[4..inner.len - 1]
+    plain := try aead_open_str(key, aad, env)
+    strings.push(b, quote)
+    strings.push_bytes(b, plain)
+    strings.push(b, quote)
+    return
+  }
+  strings.push(b, quote)
+  strings.push(b, inner)
+  strings.push(b, quote)
+}
+
+fn sops_transform_dcf(key: *const [32]u8, src: str, is_encrypt: bool) str!io.IoErr in region out {
+  b := strings.make_builder(if is_encrypt { src.len * 2 + 64 } else { src.len + 64 })
+  blocks: [128]str
+  depth: usize = 0
+  pos: usize = 0
+  last_ident: str = ""
+  expect_val := false
+  val_key: str = ""
+  in_list := false
+  list_idx: i64 = 0
+
+  for pos < src.len {
+    c := src[pos]
+
+    // Comments: `//` or `#` run to end of line; copy verbatim without touching contents.
+    if c == '#' || (c == '/' && pos + 1 < src.len && src[pos + 1] == '/') {
+      start := pos
+      for pos < src.len && src[pos] != '\n' { pos += 1 }
+      strings.push(&b, src[start..pos])
       continue
     }
-    key_name := strings.trim(line[..eq])
-    val_part := strings.trim(line[eq + 1..])
-    if val_part.len > 15 && strings.starts_with(val_part, "\"ENC[dial-v1:") && strings.ends_with(val_part, "]\"") {
-      env := val_part[5..val_part.len - 2]
-      if 9 + key_name.len <= aad_buf.len && env.len <= 1536 {
-        aad := fmt.format_to(aad_buf[..], "sops:dcf:{}", key_name) catch ""
-        plain := try aead_open_prefixed_to(plain_buf[..], key, aad, env[8..])
-        strings.push(&b, line[..eq + 1])
-        strings.push(&b, " \"")
-        strings.push_bytes(&b, plain)
-        strings.push_byte(&b, '"')
-        if has_nl { strings.push_byte(&b, '\n') }
+
+    // Whitespace
+    if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+      if c == '\n' && !in_list {
+        expect_val = false
+      }
+      strings.push_byte(&b, c)
+      pos += 1
+      continue
+    }
+
+    // Block open/close
+    if c == '{' {
+      bname: str = ""
+      if expect_val && val_key.len > 0 {
+        bname = val_key
+        expect_val = false
+        val_key = ""
+      } else if last_ident.len > 0 {
+        bname = last_ident
+      }
+      if depth < 128 {
+        blocks[depth] = bname
+        depth += 1
+      }
+      last_ident = ""
+      strings.push_byte(&b, c)
+      pos += 1
+      continue
+    }
+    if c == '}' {
+      if depth > 0 {
+        depth -= 1
+      }
+      expect_val = false
+      val_key = ""
+      last_ident = ""
+      strings.push_byte(&b, c)
+      pos += 1
+      continue
+    }
+
+    // Assignment operator
+    if c == '=' {
+      if last_ident.len > 0 {
+        val_key = last_ident
+        expect_val = true
+      }
+      strings.push_byte(&b, c)
+      pos += 1
+      continue
+    }
+
+    // List open/close when expecting a value
+    if c == '[' && expect_val {
+      in_list = true
+      list_idx = 0
+      strings.push_byte(&b, c)
+      pos += 1
+      continue
+    }
+    if c == ']' && in_list {
+      in_list = false
+      expect_val = false
+      val_key = ""
+      strings.push_byte(&b, c)
+      pos += 1
+      continue
+    }
+    if c == ',' {
+      if in_list {
+        list_idx += 1
       } else {
+        expect_val = false
+      }
+      strings.push_byte(&b, c)
+      pos += 1
+      continue
+    }
+
+    // Quoted string literal (single-line `"..."` or multiline `"""..."""`)
+    if c == '"' {
+      is_triple := pos + 2 < src.len && src[pos + 1] == '"' && src[pos + 2] == '"'
+      end := if is_triple { sops_scan_triple_quoted(src, pos) } else { sops_scan_quoted(src, pos) }
+      if end > src.len {
+        // Unterminated string: copy rest verbatim.
+        strings.push(&b, src[pos..])
+        break
+      }
+      qlen: usize = if is_triple { 3 } else { 1 }
+      quote := if is_triple { "\"\"\"" } else { "\"" }
+      inner := src[pos + qlen..end - qlen]
+      // Check if this quoted string is actually a quoted key (followed by `=` or `{`)
+      after := sops_skip_ws_inline(src, end)
+      if !is_triple && !expect_val && !in_list && after < src.len && (src[after] == '=' || src[after] == '{') {
+        last_ident = inner
+        strings.push(&b, src[pos..end])
+        pos = end
+        continue
+      }
+      if (expect_val || in_list) && val_key.len > 0 {
         region scratch(block: 64 * 1024) {
-          aad := strings.format("sops:dcf:{}", key_name)
-          plain := try aead_open_str(key, aad, env)
+          aad := sops_build_aad(blocks[..depth], val_key, if in_list { list_idx } else { -1 })
           in out {
-            strings.push(&b, line[..eq + 1])
-            strings.push(&b, " \"")
-            strings.push_bytes(&b, plain)
-            strings.push_byte(&b, '"')
-            if has_nl { strings.push_byte(&b, '\n') }
+            try sops_transform_string(&b, key, aad, inner, quote, is_encrypt)
           }
         }
+        if !in_list { expect_val = false }
+        pos = end
+        continue
       }
+      strings.push(&b, src[pos..end])
+      pos = end
       continue
     }
-    strings.push(&b, line)
-    if has_nl { strings.push_byte(&b, '\n') }
+
+    // Identifier / bare key or value token
+    if sops_is_ident_char(c) {
+      start := pos
+      for pos < src.len && sops_is_ident_char(src[pos]) { pos += 1 }
+      tok := src[start..pos]
+      if !expect_val && !in_list {
+        last_ident = tok
+      }
+      strings.push(&b, tok)
+      continue
+    }
+
+    // Any other punctuation (operators, parens, etc.)
+    if !in_list { expect_val = false }
+    strings.push_byte(&b, c)
+    pos += 1
   }
+
   return strings.text(&b)
+}
+
+// Encrypts every double-quoted string value after `=` (including inside nested blocks, arrays,
+// or with inline comments) in a `.dcf` file in-place using `key`.
+// Leaves already-encrypted `ENC[dial-v1:...]` values untouched so re-running is idempotent.
+pub fn sops_encrypt_dcf(key: *const [32]u8, src: str) str!io.IoErr in region {
+  return try sops_transform_dcf(key, src, true)
+}
+
+// Decrypts every `"ENC[dial-v1:...]"` value in a `.dcf` file in-place using `key`.
+pub fn sops_decrypt_dcf(key: *const [32]u8, src: str) str!io.IoErr in region {
+  return try sops_transform_dcf(key, src, false)
 }

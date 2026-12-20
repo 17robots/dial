@@ -7,7 +7,7 @@
 | Secret & Key Encryption | ChaCha20-Poly1305 AEAD (unique 96-bit CSPRNG nonce + AAD) | RFC 8439 |
 | Master Key Splitting | Shamir's Secret Sharing over GF(256) (poly `0x11B`) | Shamir (1979) |
 | Internal PKI & Signing | Ed25519 X.509 v3 DER/PEM | RFC 8032 / RFC 8410 / RFC 5280 |
-| 2FA TOTP | HMAC-SHA1 / Base32 6-digit 30s TOTP | RFC 6238 / RFC 4648 |
+| 2FA TOTP | HMAC-SHA1 / SHA-256 / SHA-512 Base32 6–8 digit TOTP | RFC 6238 / RFC 4648 |
 | Audit Log Integrity | HMAC-SHA256 keyed hash chain over length-prefixed fields + MACed head (`v2:`); SHA-256 for rows from earlier releases | RFC 2104 / FIPS 180-4 |
 | Bearer Tokens | HMAC-SHA256 revocable tokens (`dlt1...`) | RFC 2104 |
 
@@ -28,7 +28,9 @@ Formats on disk carry a version, so data written by an earlier release keeps wor
 - **Seal gate.** While sealed, every route except `/v1/sys/health`, `/v1/sys/init`, `/v1/sys/unseal`, `/v1/sys/seal` and the static `/ui` page answers `503`. That covers `/metrics`, the audit log and token creation. The store layer refuses as well.
 - **Policies.** See [docs/cli.md](docs/cli.md#tokens--policies). A prefix matches only on a `/` boundary.
 - **Personal vault items** belong to the token subject that created them. Other tokens do not see them in a listing, get `404` on reveal or delete and `403` on overwrite. Only `admin` sees and edits every item, and an admin edit keeps the original owner. Tokens that share a subject share its items ([how tokens get subjects](docs/cli.md#tokens--policies)). A token with an empty subject gets `403` on every personal vault route; it is never treated as `root`.
-- **Door access certificates.** `/v1/pki/access-cert` needs `pki`. Without `admin`, the certificate's `subject` and `principal` must both be the caller's own token subject (they default to it); naming anyone else answers `403`. `admin` may issue for any subject.
+- **Authentication vs Authorization.** Missing, invalid, revoked, or expired tokens answer `401`. Valid tokens lacking the required capability or path policy answer `403`. Both are recorded in the audit log.
+- **Metrics.** `/metrics` requires a valid `admin`, `audit`, or `read` token (and answers `503` while sealed).
+- **Door access certificates.** `/v1/pki/access-cert` needs `pki`. Without `admin`, the certificate's `subject` and `principal` must both be the caller's own token subject (they default to it), wildcard targets are refused, and TTL is capped at 24 hours; violating any of these answers `403`. `admin` may issue for any subject.
 - **Audit log.** `/v1/audit` and `/v1/audit/verify` need `admin` or the `audit` capability.
 - **PKI root CA.** `/v1/pki/init` needs `admin`. It replaces an existing CA only when the request has `"force": true`.
 

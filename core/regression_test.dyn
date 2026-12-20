@@ -945,3 +945,167 @@ fn test_write_private_file_refuses_a_symlink() {
     testing.expect(refused && got == "original", "write_private_file does not follow a symlink")
   }
 }
+
+fn test_http_strip_sensitive_headers_strips_vault_token() {
+  region {
+    filtered := strip_sensitive_headers([
+      .{ name: "Accept", value: "application/json" },
+      .{ name: "Authorization", value: "Bearer secret" },
+      .{ name: "x-vault-token", value: "dlt1.secret" },
+      .{ name: "Cookie", value: "sid=1" },
+      .{ name: "Content-Type", value: "application/json" },
+    ])
+    testing.expect(filtered.len == 2, "strips Authorization, X-Vault-Token, and Cookie")
+    testing.expect(filtered[0].name == "Accept" && filtered[1].name == "Content-Type", "preserves non-auth headers")
+  }
+}
+
+fn test_sops_comments_nested_blocks_arrays_and_swap_protection() {
+  region {
+    k := generate_key32() catch {
+      testing.expect(false, "key")
+      return
+    }
+    src := "// comment with = \"not-a-secret\"\ndb_pass = \"top-secret\" // inline comment\nitems = [\"one\", \"two\"]\nstaging {\n  password = \"stg-pw\"\n}\nprod {\n  password = \"prod-pw\"\n}\n"
+    enc := sops_encrypt_dcf(&k, src) catch {
+      testing.expect(false, "sops_encrypt_dcf")
+      return
+    }
+    testing.expect(!strings.contains(enc, "top-secret"), "inline-comment secret encrypted")
+    testing.expect(!strings.contains(enc, "stg-pw") && !strings.contains(enc, "prod-pw"), "nested secrets encrypted")
+    testing.expect(!strings.contains(enc, "\"one\"") && !strings.contains(enc, "\"two\""), "array strings encrypted")
+    testing.expect(strings.contains(enc, "// inline comment"), "inline comment preserved")
+    testing.expect(strings.contains(enc, "// comment with = \"not-a-secret\""), "comment untouched")
+
+    dec := sops_decrypt_dcf(&k, enc) catch {
+      testing.expect(false, "sops_decrypt_dcf")
+      return
+    }
+    testing.expect(dec == src, "exact round-trip with comments, arrays, and nested blocks")
+
+    // Idempotent re-encrypt
+    enc2 := sops_encrypt_dcf(&k, enc) catch ""
+    testing.expect(enc2 == enc, "re-encrypting is idempotent")
+
+    // Cross-section ciphertext swap must fail AEAD verification.
+    stg_idx := strings.find(enc, "staging {") catch 0
+    prod_idx := strings.find(enc, "prod {") catch 0
+    stg_part := enc[stg_idx..prod_idx]
+    prod_part := enc[prod_idx..]
+    stg_enc_s := strings.cut(stg_part, "\"ENC[").after
+    stg_tok := strings.cut(stg_enc_s, "]\"").before
+    prod_enc_s := strings.cut(prod_part, "\"ENC[").after
+    prod_tok := strings.cut(prod_enc_s, "]\"").before
+    swapped := strings.format("staging {{\n  password = \"ENC[{}]\"\n}}\nprod {{\n  password = \"ENC[{}]\"\n}}\n", prod_tok, stg_tok)
+    swap_failed := false
+    _ = sops_decrypt_dcf(&k, swapped) catch {
+      swap_failed = true
+      break ""
+    }
+    testing.expect(swap_failed, "swapping ciphertexts between staging.password and prod.password fails authentication")
+  }
+}
+
+fn test_pki_ip_sans_extensions_and_unique_ca_serials() {
+  region {
+    ca1 := pki_generate_ca("default", "Test CA", 365) catch {
+      testing.expect(false, "ca1")
+      return
+    }
+    ca2 := pki_generate_ca("default", "Test CA", 365) catch {
+      testing.expect(false, "ca2")
+      return
+    }
+    testing.expect(!bytes.equal(ca1.cert_der, ca2.cert_der), "distinct CAs generated")
+
+    leaf := pki_issue_cert(ca1.common_name, ca1.cert_pem, &ca1.private_key_seed, 2, "api.local", ["api.local", "127.0.0.1", "::1"], 3600) catch {
+      testing.expect(false, "leaf with IP SANs")
+      return
+    }
+    // IPv4 iPAddress GeneralName: 0x87 0x04 127 0 0 1
+    testing.expect(bytes.contains(leaf.cert_der, [0x87, 0x04, 127, 0, 0, 1]), "IPv4 SAN encoded as iPAddress tag 0x87")
+    // IPv6 ::1 iPAddress GeneralName: 0x87 0x10 0...0 1
+    testing.expect(bytes.contains(leaf.cert_der, [0x87, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), "IPv6 SAN encoded as iPAddress tag 0x87")
+    // Extended Key Usage OID 2.5.29.37 (55 1D 25)
+    testing.expect(bytes.contains(leaf.cert_der, [0x06, 0x03, 0x55, 0x1D, 0x25]), "leaf includes Extended Key Usage")
+    now := now_unix_secs()
+    testing.expect(pki_verify_leaf_der(leaf.cert_der, ca1.cert_der, "api.local", now), "leaf with SKI/AKI/EKU/IP-SAN validates")
+  }
+}
+
+fn test_totp_otpauth_algorithms_digits_period_and_pct_decode() {
+  region {
+    // RFC 6238 SHA-256 test vector: key = "12345678901234567890123456789012" -> Base32
+    // "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA===="; t = 59s -> 8-digit "46119246"
+    uri256 := "otpauth://totp/Test:sha256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA%3D%3D%3D%3D&algorithm=SHA256&digits=8&period=30"
+    tc256 := totp_at(uri256, 59) catch {
+      testing.expect(false, "totp SHA256 failed")
+      return
+    }
+    testing.expect(tc256.code == "46119246" && tc256.period == 30, tc256.code)
+
+    // Custom period=60
+    tc60 := totp_at("otpauth://totp/Test:p60?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&period=60", 119) catch {
+      testing.expect(false, "totp period=60 failed")
+      return
+    }
+    testing.expect(tc60.period == 60 && tc60.remaining_secs == 1 && tc60.code == "287082", tc60.code)
+  }
+}
+
+fn test_secret_input_equals_syntax_and_bind_ipv4_and_auth_check() {
+  region {
+    r := read_secret_input(["set", "prod/x", "--value-env=PATH"], "value", "", false)
+    testing.expect(r.given && r.value.len > 0 && r.error.len == 0, r.error)
+    testing.expect(is_secret_input_flag("--value-env=FOO") && is_secret_input_flag("--value-file=/tmp/x"), "recognises --flag=value")
+
+    a1 := parse_bind_ipv4("10.20.30.40", 8200) catch {
+      testing.expect(false, "parse_bind_ipv4 10.20.30.40")
+      return
+    }
+    testing.expect(a1.bytes[4] == 10 && a1.bytes[5] == 20 && a1.bytes[6] == 30 && a1.bytes[7] == 40, "exact bind IPv4 octets")
+    bad_bind := false
+    _ = parse_bind_ipv4("not-an-ip", 8200) catch {
+      bad_bind = true
+      break a1
+    }
+    testing.expect(bad_bind, "invalid bind IP rejected")
+
+    bad_kv := false
+    validate_kv_path("/leading-slash") catch { bad_kv = true }
+    testing.expect(bad_kv, "leading slash KV path rejected")
+
+    store := fresh_store()
+    defer close_store(&store)
+    _ = create_token_raw(&store, "t-ro", "reader", "read:prod", "raw-ro-tok", 0) catch .{}
+    c401 := check_token_authorized(&store, "bogus", "read", "prod/x") catch .{}
+    c403 := check_token_authorized(&store, "raw-ro-tok", "write", "prod/x") catch .{}
+    c200 := check_token_authorized(&store, "raw-ro-tok", "read", "prod/x") catch .{}
+    testing.expect(!c401.authenticated && !c401.authorized, "bad token is unauthenticated (401)")
+    testing.expect(c403.authenticated && !c403.authorized, "valid token lacking policy is forbidden (403)")
+    testing.expect(c200.authenticated && c200.authorized, "valid token with policy succeeds")
+
+    // Deleting/revoking nonexistent records returns NotFound.
+    kv_nf := false
+    kv_delete(&store, "prod", "does-not-exist") catch err { if err == .NotFound { kv_nf = true } }
+    tok_nf := false
+    revoke_token_by_id(&store, "tok_missing") catch err { if err == .NotFound { tok_nf = true } }
+    cert_nf := false
+    pki_revoke_cert(&store, 99999) catch err { if err == .NotFound { cert_nf = true } }
+    testing.expect(kv_nf && tok_nf && cert_nf, "missing delete/revoke returns NotFound")
+
+    // Transit empty plaintext + min_decryption_version enforcement.
+    _ = transit_create_key(&store, "k-min", TransitTypeAead) catch .{}
+    e_empty := transit_encrypt(&store, "k-min", "") catch .{}
+    d_empty := transit_decrypt(&store, "k-min", e_empty.ciphertext) catch "ERR"
+    testing.expect(e_empty.ciphertext.len > 0 && d_empty == "", "transit encrypts and decrypts empty plaintext")
+    _ = transit_rotate_key(&store, "k-min") catch .{}
+    _ = transit_update_min_decryption_version(&store, "k-min", 2) catch .{}
+    blocked := false
+    _ = transit_decrypt(&store, "k-min", e_empty.ciphertext) catch err {
+      if err == .PermissionDenied { blocked = true }
+      break ""
+    }
+    testing.expect(blocked, "min_decryption_version blocks decrypting v1 ciphertext")
+  }
+}

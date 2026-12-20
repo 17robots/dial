@@ -41,8 +41,11 @@ pub nocopy struct DialStore {
   sealed: bool,
   sealed_flag: atomic.AtomicU32,
   initialized: bool,
+  init_flag: atomic.AtomicU32,
   shares_n: u8,
+  shares_n_atomic: atomic.AtomicU32,
   threshold_k: u8,
+  threshold_k_atomic: atomic.AtomicU32,
   auto_unseal_mode: str,
   master_key: [32]u8,
   // Derived from master_key on unseal, zeroed on seal/close.
@@ -55,6 +58,9 @@ pub nocopy struct DialStore {
   audit_head_table_exists: bool,
   audit_webhook_url: str,
   webhook_worker: *WebhookWorker,
+  webhook_sent: atomic.AtomicU64,
+  webhook_failed: atomic.AtomicU64,
+  webhook_dropped: atomic.AtomicU64,
   // Cached prepared SQLite statements for hot paths (closed before db in close_store).
   stmts: *sq.Cache,
   // In-memory cache of decrypted transit key versions (and derived Ed25519 pubkeys),
@@ -176,22 +182,44 @@ fn parent_dir_of(path: str) str {
 // Makes the database and its journal files owner-only. A new database is created 0600
 // before SQLite opens it; one left world-readable by an earlier release is tightened.
 // SQLite creates -journal, -wal and -shm files with the database's own permissions.
-fn make_store_files_private(db_path: str) {
+fn make_store_files_private(db_path: str) !io.IoErr {
   if db_path == ":memory:" || db_path.len == 0 { return }
-  if !fs.exists(db_path) {
-    f := fs.create_private(db_path) catch { return }
+  has_db := true
+  db_info := fs.link_metadata(db_path) catch err {
+    case err {
+      .NotFound => {
+        has_db = false
+        break fs.Metadata{}
+      }
+      _ => { fail err }
+    }
+  }
+  if !has_db {
+    f := try fs.create_private(db_path)
     fs.close(&f)
+  } else if fs.is_symbolic_link(db_info) || !fs.is_file(db_info) {
+    fail .PermissionDenied
   }
   suffixes: [4]str = ["", "-journal", "-wal", "-shm"]
   for sfx in suffixes {
     region {
       p := strings.format("{}{}", db_path, sfx)
-      if !fs.exists(p) { continue }
-      info := fs.metadata(p) catch { continue }
+      has_p := true
+      info := fs.link_metadata(p) catch err {
+        case err {
+          .NotFound => {
+            has_p = false
+            break fs.Metadata{}
+          }
+          _ => { fail err }
+        }
+      }
+      if !has_p { continue }
+      if fs.is_symbolic_link(info) || !fs.is_file(info) { fail .PermissionDenied }
       if (info.mode & 0o077) == 0 { continue }
-      f := fs.open(p) catch { continue }
-      fs.set_permissions(&f, 0o600) catch {}
-      fs.close(&f)
+      f := try fs.open(p)
+      defer fs.close(&f)
+      try fs.set_permissions(&f, 0o600)
     }
   }
 }
@@ -201,7 +229,7 @@ pub fn open_store(db_path: str) DialStore!io.IoErr {
   if dir != ":memory:" && dir != "." {
     try fs.make_directory_all(dir)
   }
-  make_store_files_private(db_path)
+  try make_store_files_private(db_path)
   db := try sq.open_str(db_path)
   sq.busy_timeout(db, 5000) catch {}
   sq.execute_str(db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;") catch {}
@@ -225,8 +253,11 @@ pub fn open_store(db_path: str) DialStore!io.IoErr {
   store.sealed = true
   store.sealed_flag = atomic.atomic_u32(1)
   store.initialized = initd
+  store.init_flag = atomic.atomic_u32(if initd { 1 } else { 0 })
   store.shares_n = sn
+  store.shares_n_atomic = atomic.atomic_u32(sn)
   store.threshold_k = tk
+  store.threshold_k_atomic = atomic.atomic_u32(tk)
   store.audit_head_table_known = true
   store.audit_head_table_exists = true
   store.open = true
@@ -332,8 +363,11 @@ pub fn open_store_read_only(db_path: str) DialStore!io.IoErr {
   store.sealed = true
   store.sealed_flag = atomic.atomic_u32(1)
   store.initialized = initd
+  store.init_flag = atomic.atomic_u32(if initd { 1 } else { 0 })
   store.shares_n = sn
+  store.shares_n_atomic = atomic.atomic_u32(sn)
   store.threshold_k = tk
+  store.threshold_k_atomic = atomic.atomic_u32(tk)
   store.open = true
   store.audit_pinned = pinned
   in store.mem {
@@ -371,30 +405,82 @@ pub fn init_vault(store: *DialStore, shares_n: u8, threshold_k: u8, override_roo
   if store.initialized { fail .AlreadyExists }
   if shares_n < 1 || threshold_k < 1 || threshold_k > shares_n { fail .InvalidInput }
   mk := try generate_key32()
+  defer zero_bytes(mk[..])
   shares := try shamir_split(&mk, shares_n, threshold_k)
   // Never record a seal configuration the operator was not given shares for.
   want: usize = shares_n
   if shares.len != want { fail .InvalidInput }
   canary := try seal_canary_v2(&mk)
+  root_tok := if override_root.len > 0 { override_root } else { try mint_bearer_token(&mk, "root", "root") }
+  th := token_hash(root_tok)
+  now := now_unix_secs()
 
-  prep := try sq.prepare_str(
-    store.db,
-    "INSERT INTO seal_meta (id, canary_enc, shares_n, threshold_k, created_at) VALUES (1, ?, ?, ?, ?)",
-  )
-  defer sq.finalize(&prep.statement)
-  try sq.bind_str(&prep.statement, 1, canary)
-  try sq.bind_i64(&prep.statement, 2, shares_n)
-  try sq.bind_i64(&prep.statement, 3, threshold_k)
-  try sq.bind_i64(&prep.statement, 4, now_unix_secs())
-  _ = try sq.step(&prep.statement)
+  try sq.begin(store.db, .Immediate)
+  {
+    prep := sq.prepare_str(
+      store.db,
+      "INSERT INTO seal_meta (id, canary_enc, shares_n, threshold_k, created_at) VALUES (1, ?, ?, ?, ?)",
+    ) catch err {
+      sq.rollback(store.db) catch {}
+      fail err
+    }
+    defer sq.finalize(&prep.statement)
+    sq.bind_str(&prep.statement, 1, canary) catch err {
+      sq.rollback(store.db) catch {}
+      fail err
+    }
+    sq.bind_i64(&prep.statement, 2, shares_n) catch err {
+      sq.rollback(store.db) catch {}
+      fail err
+    }
+    sq.bind_i64(&prep.statement, 3, threshold_k) catch err {
+      sq.rollback(store.db) catch {}
+      fail err
+    }
+    sq.bind_i64(&prep.statement, 4, now) catch err {
+      sq.rollback(store.db) catch {}
+      fail err
+    }
+    _ = sq.step(&prep.statement) catch err {
+      sq.rollback(store.db) catch {}
+      fail err
+    }
+  }
+  {
+    tp := sq.prepare_str(
+      store.db,
+      "INSERT INTO tokens (id, subject, policies, token_hash, expires_at, revoked, created_at) VALUES ('root', 'root', 'admin', ?, 0, 0, ?)",
+    ) catch err {
+      sq.rollback(store.db) catch {}
+      fail err
+    }
+    defer sq.finalize(&tp.statement)
+    sq.bind_str(&tp.statement, 1, th) catch err {
+      sq.rollback(store.db) catch {}
+      fail err
+    }
+    sq.bind_i64(&tp.statement, 2, now) catch err {
+      sq.rollback(store.db) catch {}
+      fail err
+    }
+    _ = sq.step(&tp.statement) catch err {
+      sq.rollback(store.db) catch {}
+      fail err
+    }
+  }
+  sq.commit(store.db) catch err {
+    sq.rollback(store.db) catch {}
+    fail err
+  }
 
   store_activate_key(store, &mk)
   store.initialized = true
+  atomic.store_u32(&store.init_flag, 1, atomic.Release)
   store.shares_n = shares_n
+  atomic.store_u32(&store.shares_n_atomic, shares_n, atomic.Release)
   store.threshold_k = threshold_k
+  atomic.store_u32(&store.threshold_k_atomic, threshold_k, atomic.Release)
 
-  root_tok := if override_root.len > 0 { override_root } else { try mint_bearer_token(&mk, "root", "root") }
-  _ = try create_token_raw(store, "root", "root", "admin", root_tok, 0)
   record_audit(store, "system", "vault_init", "sys/init", "ok", strings.format("shares={} threshold={}", shares_n, threshold_k)) catch {}
   store.audit_pinned = true
   return .{ shares: shares, root_token: root_tok }
@@ -405,6 +491,7 @@ pub fn init_vault(store: *DialStore, shares_n: u8, threshold_k: u8, override_roo
 pub fn unseal_vault_with_shares(store: *DialStore, shares: []const str) bool!io.IoErr {
   if !store.initialized { fail .NotFound }
   cand := try shamir_combine(shares)
+  defer zero_bytes(cand[..])
   return try unseal_vault_with_key(store, &cand)
 }
 
@@ -469,7 +556,9 @@ pub fn unseal_vault_with_key(store: *DialStore, key: *const [32]u8) bool!io.IoEr
     }
     upgraded := try seal_canary_v2(key)
     ak := audit_key_of(key)
+    defer zero_bytes(ak[..])
     hk := hmac.sha256_key(ak[..])
+    defer { hk = hmac.Sha256Key{} }
     ts := now_unix_secs()
     try sq.begin(store.db, .Immediate)
     set_canary(store, upgraded) catch err {
@@ -477,16 +566,11 @@ pub fn unseal_vault_with_key(store: *DialStore, key: *const [32]u8) bool!io.IoEr
       fail err
     }
     // This first keyed entry adopts the legacy rows as the chain's prefix.
+    // Never upgrade the canary without establishing an authenticated audit head.
     eh_buf: [67]u8
-    eh := audit_append_into(&eh_buf, store, &hk, "system", "vault_unseal", "sys/unseal", "ok", "unsealed", ts) catch ""
-    if eh.len == 0 {
-      // The chain refused the entry; upgrade the canary anyway, without a partial entry.
+    eh := audit_append_into(&eh_buf, store, &hk, "system", "vault_unseal", "sys/unseal", "ok", "unsealed", ts) catch err {
       sq.rollback(store.db) catch {}
-      try sq.begin(store.db, .Immediate)
-      set_canary(store, upgraded) catch err {
-        sq.rollback(store.db) catch {}
-        fail err
-      }
+      fail err
     }
     sq.commit(store.db) catch err {
       sq.rollback(store.db) catch {}
@@ -544,6 +628,7 @@ pub fn enable_auto_unseal_key(store: *DialStore, mode: str, wrap_key: *const [32
 pub fn auto_unseal_with_key(store: *DialStore, mode: str, wrap_key: *const [32]u8) bool!io.IoErr {
   if !store.initialized { fail .NotFound }
   mk: [32]u8
+  defer zero_bytes(mk[..])
   region {
     q := try sq.prepare_str(store.db, "SELECT wrapped_mk FROM seal_auto WHERE id = 1")
     defer sq.finalize(&q.statement)
@@ -553,7 +638,9 @@ pub fn auto_unseal_with_key(store: *DialStore, mode: str, wrap_key: *const [32]u
       record_audit(store, "system", "auto_unseal", "sys/auto-unseal", "denied", "unwrap failed") catch {}
       return false
     }
+    defer zero_bytes(mk_b64)
     mk_raw := base64.decode(mk_b64) catch { return false }
+    defer zero_bytes(mk_raw)
     if mk_raw.len != 32 { return false }
     for i in 0..32 { mk[i] = mk_raw[i] }
   }
@@ -636,9 +723,15 @@ pub fn lookup_token(store: *DialStore, raw_token: str) TokenRecord!io.IoErr in r
   }
 }
 
-fn lookup_token_authorized(store: *DialStore, raw_token: str, cap: str, path: str) TokenRecord!io.IoErr in region {
+pub struct AuthCheck {
+  authenticated: bool,
+  authorized: bool,
+  token: TokenRecord,
+}
+
+pub fn check_token_authorized(store: *DialStore, raw_token: str, cap: str, path: str) AuthCheck!io.IoErr in region {
   try require_unsealed(store)
-  if raw_token.len == 0 { fail .PermissionDenied }
+  if raw_token.len == 0 { return .{} }
   th_buf: [64]u8
   th := sha256_hex_into(&th_buf, raw_token)
   stmt := try sq.cached_str(
@@ -648,14 +741,13 @@ fn lookup_token_authorized(store: *DialStore, raw_token: str, cap: str, path: st
   sq.done(stmt)
   defer sq.done(stmt)
   try sq.bind_str(stmt, 1, th)
-  if !(try sq.next(stmt)) { fail .PermissionDenied }
+  if !(try sq.next(stmt)) { return .{} }
   exp := sq.integer(stmt, 3)
   rev := sq.integer(stmt, 4) != 0
-  if rev { fail .PermissionDenied }
-  if exp > 0 && now_unix_secs() > exp { fail .PermissionDenied }
+  if rev { return .{} }
+  if exp > 0 && now_unix_secs() > exp { return .{} }
   pols := sq.borrowed_str(stmt, 2)
-  if !policy_allows(pols, cap, path) { fail .PermissionDenied }
-  return .{
+  tok := TokenRecord{
     id: sq.text_str(stmt, 0),
     subject: sq.text_str(stmt, 1),
     policies: #clone(pols),
@@ -663,13 +755,36 @@ fn lookup_token_authorized(store: *DialStore, raw_token: str, cap: str, path: st
     revoked: false,
     created_at: sq.integer(stmt, 5),
   }
+  return .{
+    authenticated: true,
+    authorized: policy_allows(tok.policies, cap, path),
+    token: tok,
+  }
+}
+
+fn lookup_token_authorized(store: *DialStore, raw_token: str, cap: str, path: str) TokenRecord!io.IoErr in region {
+  chk := try check_token_authorized(store, raw_token, cap, path)
+  if !chk.authenticated || !chk.authorized { fail .PermissionDenied }
+  return chk.token
 }
 
 pub fn list_tokens(store: *const DialStore) []TokenRecord!io.IoErr in region {
+  return try list_tokens_paged(store, 0, 0)
+}
+
+pub fn list_tokens_paged(store: *const DialStore, limit: i64, offset: i64) []TokenRecord!io.IoErr in region {
   try require_unsealed(store)
-  stmt := try sq.cached_str(store.stmts, "SELECT id, subject, policies, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC")
+  stmt := if limit > 0 {
+    try sq.cached_str(store.stmts, "SELECT id, subject, policies, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC LIMIT ? OFFSET ?")
+  } else {
+    try sq.cached_str(store.stmts, "SELECT id, subject, policies, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC")
+  }
   sq.done(stmt)
   defer sq.done(stmt)
+  if limit > 0 {
+    try sq.bind_i64(stmt, 1, limit)
+    try sq.bind_i64(stmt, 2, if offset > 0 { offset } else { 0 })
+  }
   rows: [..]TokenRecord
   #reserve(&rows, 16)
   for try sq.next(stmt) {
@@ -688,11 +803,13 @@ pub fn list_tokens(store: *const DialStore) []TokenRecord!io.IoErr in region {
 
 pub fn revoke_token_by_id(store: *DialStore, id: str) !io.IoErr {
   try require_unsealed(store)
+  if id.len == 0 { fail .InvalidInput }
   stmt := try sq.cached_str(store.stmts, "UPDATE tokens SET revoked = 1 WHERE id = ?")
   sq.done(stmt)
   defer sq.done(stmt)
   try sq.bind_str(stmt, 1, id)
   _ = try sq.step(stmt)
+  if sq.changes(store.db) == 0 { fail .NotFound }
 }
 
 // Whether a policy prefix covers `path`. The match must end on a path boundary:
@@ -747,12 +864,29 @@ pub fn kv_put(store: *DialStore, ns: str, path: str, value: str, ttl_secs: i64, 
   try require_unsealed(store)
   now := now_unix_secs()
   exp := try expiry_from_ttl(now, ttl_secs)
+  own_tx := !sq.in_transaction(store.db)
+  if own_tx { try sq.begin(store.db, .Immediate) }
   next_ver: i64 = 1
-  vq := try sq.cached_str(store.stmts, "SELECT COALESCE(MAX(version), 0) FROM kv_secrets WHERE namespace = ? AND path = ?")
+  vq := sq.cached_str(store.stmts, "SELECT COALESCE(MAX(version), 0) FROM kv_secrets WHERE namespace = ? AND path = ?") catch err {
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
   sq.done(vq)
-  try sq.bind_str(vq, 1, ns)
-  try sq.bind_str(vq, 2, path)
-  if try sq.next(vq) {
+  sq.bind_str(vq, 1, ns) catch err {
+    sq.done(vq)
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
+  sq.bind_str(vq, 2, path) catch err {
+    sq.done(vq)
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
+  if (sq.next(vq) catch err {
+    sq.done(vq)
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }) {
     next_ver = sq.integer(vq, 0) + 1
   }
   sq.done(vq)
@@ -761,35 +895,92 @@ pub fn kv_put(store: *DialStore, ns: str, path: str, value: str, ttl_secs: i64, 
   ver_s := #cast(str, fmt.i64_decimal_to(vbuf[..], next_ver))
   env_len := aead_envelope_len(8, value.len)
 
-  ins := try sq.cached_str(
+  ins := sq.cached_str(
     store.stmts,
     "INSERT INTO kv_secrets (namespace, path, version, value_enc, ttl_secs, expires_at, deleted, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
-  )
+  ) catch err {
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
   sq.done(ins)
   defer sq.done(ins)
-  try sq.bind_str(ins, 1, ns)
-  try sq.bind_str(ins, 2, path)
-  try sq.bind_i64(ins, 3, next_ver)
-  try sq.bind_i64(ins, 5, ttl_secs)
-  try sq.bind_i64(ins, 6, exp)
-  try sq.bind_str(ins, 7, actor)
-  try sq.bind_i64(ins, 8, now)
+  sq.bind_str(ins, 1, ns) catch err {
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
+  sq.bind_str(ins, 2, path) catch err {
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
+  sq.bind_i64(ins, 3, next_ver) catch err {
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
+  sq.bind_i64(ins, 5, ttl_secs) catch err {
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
+  sq.bind_i64(ins, 6, exp) catch err {
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
+  sq.bind_str(ins, 7, actor) catch err {
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
+  sq.bind_i64(ins, 8, now) catch err {
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
 
   if env_len <= 384 {
     ebuf: [384]u8
-    enc := try aead_seal_bound_to(ebuf[..env_len], &store.master_key, "kv", [ns, path, ver_s], value)
-    try sq.bind_str(ins, 4, enc)
-    _ = try sq.step(ins)
+    enc := aead_seal_bound_to(ebuf[..env_len], &store.master_key, "kv", [ns, path, ver_s], value) catch err {
+      if own_tx { sq.rollback(store.db) catch {} }
+      fail err
+    }
+    sq.bind_str(ins, 4, enc) catch err {
+      if own_tx { sq.rollback(store.db) catch {} }
+      fail err
+    }
+    _ = sq.step(ins) catch err {
+      if own_tx { sq.rollback(store.db) catch {} }
+      fail err
+    }
   } else if env_len <= 1536 {
     ebuf: [1536]u8
-    enc := try aead_seal_bound_to(ebuf[..env_len], &store.master_key, "kv", [ns, path, ver_s], value)
-    try sq.bind_str(ins, 4, enc)
-    _ = try sq.step(ins)
+    enc := aead_seal_bound_to(ebuf[..env_len], &store.master_key, "kv", [ns, path, ver_s], value) catch err {
+      if own_tx { sq.rollback(store.db) catch {} }
+      fail err
+    }
+    sq.bind_str(ins, 4, enc) catch err {
+      if own_tx { sq.rollback(store.db) catch {} }
+      fail err
+    }
+    _ = sq.step(ins) catch err {
+      if own_tx { sq.rollback(store.db) catch {} }
+      fail err
+    }
   } else {
     region scratch(block: 64 * 1024) {
-      enc := try aead_seal_bound(&store.master_key, "kv", [ns, path, ver_s], value)
-      try sq.bind_str(ins, 4, enc)
-      _ = try sq.step(ins)
+      enc := aead_seal_bound(&store.master_key, "kv", [ns, path, ver_s], value) catch err {
+        if own_tx { sq.rollback(store.db) catch {} }
+        fail err
+      }
+      sq.bind_str(ins, 4, enc) catch err {
+        if own_tx { sq.rollback(store.db) catch {} }
+        fail err
+      }
+      _ = sq.step(ins) catch err {
+        if own_tx { sq.rollback(store.db) catch {} }
+        fail err
+      }
+    }
+  }
+  if own_tx {
+    sq.commit(store.db) catch err {
+      sq.rollback(store.db) catch {}
+      fail err
     }
   }
   return next_ver
@@ -850,12 +1041,27 @@ pub fn kv_count(store: *DialStore) i64!io.IoErr {
 }
 
 pub fn kv_list(store: *const DialStore, ns_filter: str) []KvRecord!io.IoErr in region {
+  return try kv_list_paged(store, ns_filter, 0, 0)
+}
+
+pub fn kv_list_paged(store: *const DialStore, ns_filter: str, limit: i64, offset: i64) []KvRecord!io.IoErr in region {
   try require_unsealed(store)
   now := now_unix_secs()
-  stmt := if ns_filter.len > 0 {
+  off := if offset > 0 { offset } else { 0 }
+  stmt := if ns_filter.len > 0 && limit > 0 {
+    try sq.cached_str(
+      store.stmts,
+      "SELECT namespace, path, MAX(version), ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets WHERE namespace = ? GROUP BY namespace, path HAVING deleted = 0 AND (expires_at = 0 OR expires_at >= ?) ORDER BY namespace, path LIMIT ? OFFSET ?",
+    )
+  } else if ns_filter.len > 0 {
     try sq.cached_str(
       store.stmts,
       "SELECT namespace, path, MAX(version), ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets WHERE namespace = ? GROUP BY namespace, path HAVING deleted = 0 AND (expires_at = 0 OR expires_at >= ?) ORDER BY namespace, path",
+    )
+  } else if limit > 0 {
+    try sq.cached_str(
+      store.stmts,
+      "SELECT namespace, path, MAX(version), ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets GROUP BY namespace, path HAVING deleted = 0 AND (expires_at = 0 OR expires_at >= ?) ORDER BY namespace, path LIMIT ? OFFSET ?",
     )
   } else {
     try sq.cached_str(
@@ -868,8 +1074,16 @@ pub fn kv_list(store: *const DialStore, ns_filter: str) []KvRecord!io.IoErr in r
   if ns_filter.len > 0 {
     try sq.bind_str(stmt, 1, ns_filter)
     try sq.bind_i64(stmt, 2, now)
+    if limit > 0 {
+      try sq.bind_i64(stmt, 3, limit)
+      try sq.bind_i64(stmt, 4, off)
+    }
   } else {
     try sq.bind_i64(stmt, 1, now)
+    if limit > 0 {
+      try sq.bind_i64(stmt, 2, limit)
+      try sq.bind_i64(stmt, 3, off)
+    }
   }
   rows: [..]KvRecord
   #reserve(&rows, 32)
@@ -917,12 +1131,13 @@ pub fn kv_versions(store: *const DialStore, ns: str, path: str) []KvRecord!io.Io
 
 pub fn kv_delete(store: *DialStore, ns: str, path: str) !io.IoErr {
   try require_unsealed(store)
-  stmt := try sq.cached_str(store.stmts, "UPDATE kv_secrets SET deleted = 1 WHERE namespace = ? AND path = ?")
+  stmt := try sq.cached_str(store.stmts, "UPDATE kv_secrets SET deleted = 1 WHERE namespace = ? AND path = ? AND deleted = 0")
   sq.done(stmt)
   defer sq.done(stmt)
   try sq.bind_str(stmt, 1, ns)
   try sq.bind_str(stmt, 2, path)
   _ = try sq.step(stmt)
+  if sq.changes(store.db) == 0 { fail .NotFound }
 }
 
 // --- Internal PKI Storage ---
@@ -942,7 +1157,7 @@ pub fn pki_save_ca(store: *const DialStore, ca: *const PkiCaBundle) !io.IoErr {
     seed_enc := try aead_seal_bound(&store.master_key, "pki-ca", [ca.name], ca.private_key_seed[..])
     stmt := try sq.cached_str(
       store.stmts,
-      "INSERT INTO pki_ca (name, common_name, cert_pem, cert_der_b64, key_seed_enc, pub_key_b64, fingerprint, serial_seq, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?) ON CONFLICT(name) DO UPDATE SET common_name=excluded.common_name, cert_pem=excluded.cert_pem, cert_der_b64=excluded.cert_der_b64, key_seed_enc=excluded.key_seed_enc, pub_key_b64=excluded.pub_key_b64, fingerprint=excluded.fingerprint",
+      "INSERT INTO pki_ca (name, common_name, cert_pem, cert_der_b64, key_seed_enc, pub_key_b64, fingerprint, serial_seq, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?) ON CONFLICT(name) DO UPDATE SET common_name=excluded.common_name, cert_pem=excluded.cert_pem, cert_der_b64=excluded.cert_der_b64, key_seed_enc=excluded.key_seed_enc, pub_key_b64=excluded.pub_key_b64, fingerprint=excluded.fingerprint, created_at=excluded.created_at",
     )
     sq.done(stmt)
     defer sq.done(stmt)
@@ -999,17 +1214,49 @@ pub fn pki_decrypt_ca_seed(store: *const DialStore, ca: *const PkiCaRecord) [32]
 
 pub fn pki_next_serial(store: *const DialStore, ca_name: str) i64!io.IoErr {
   try require_unsealed(store)
-  upd := try sq.cached_str(store.stmts, "UPDATE pki_ca SET serial_seq = serial_seq + 1 WHERE name = ?")
+  own_tx := !sq.in_transaction(store.db)
+  if own_tx { try sq.begin(store.db, .Immediate) }
+  upd := sq.cached_str(store.stmts, "UPDATE pki_ca SET serial_seq = serial_seq + 1 WHERE name = ?") catch err {
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
   sq.done(upd)
-  try sq.bind_str(upd, 1, ca_name)
-  _ = try sq.step(upd)
+  sq.bind_str(upd, 1, ca_name) catch err {
+    sq.done(upd)
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
+  _ = sq.step(upd) catch err {
+    sq.done(upd)
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
   sq.done(upd)
-  q := try sq.cached_str(store.stmts, "SELECT serial_seq FROM pki_ca WHERE name = ?")
+  q := sq.cached_str(store.stmts, "SELECT serial_seq FROM pki_ca WHERE name = ?") catch err {
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
   sq.done(q)
   defer sq.done(q)
-  try sq.bind_str(q, 1, ca_name)
-  if !(try sq.next(q)) { fail .NotFound }
-  return sq.integer(q, 0)
+  sq.bind_str(q, 1, ca_name) catch err {
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }
+  if !(sq.next(q) catch err {
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail err
+  }) {
+    if own_tx { sq.rollback(store.db) catch {} }
+    fail .NotFound
+  }
+  ser := sq.integer(q, 0)
+  if own_tx {
+    sq.commit(store.db) catch err {
+      sq.rollback(store.db) catch {}
+      fail err
+    }
+  }
+  return ser
 }
 
 pub fn pki_record_cert(store: *const DialStore, rec: *const PkiCertRecord) !io.IoErr {
@@ -1041,10 +1288,22 @@ pub fn pki_count_certs(store: *DialStore) i64!io.IoErr {
 }
 
 pub fn pki_list_certs(store: *const DialStore) []PkiCertRecord!io.IoErr in region {
+  return try pki_list_certs_paged(store, 0, 0)
+}
+
+pub fn pki_list_certs_paged(store: *const DialStore, limit: i64, offset: i64) []PkiCertRecord!io.IoErr in region {
   try require_unsealed(store)
-  stmt := try sq.cached_str(store.stmts, "SELECT serial, ca_name, common_name, sans, fingerprint, not_before, not_after, revoked, created_at FROM pki_certs ORDER BY serial DESC")
+  stmt := if limit > 0 {
+    try sq.cached_str(store.stmts, "SELECT serial, ca_name, common_name, sans, fingerprint, not_before, not_after, revoked, created_at FROM pki_certs ORDER BY serial DESC LIMIT ? OFFSET ?")
+  } else {
+    try sq.cached_str(store.stmts, "SELECT serial, ca_name, common_name, sans, fingerprint, not_before, not_after, revoked, created_at FROM pki_certs ORDER BY serial DESC")
+  }
   sq.done(stmt)
   defer sq.done(stmt)
+  if limit > 0 {
+    try sq.bind_i64(stmt, 1, limit)
+    try sq.bind_i64(stmt, 2, if offset > 0 { offset } else { 0 })
+  }
   rows: [..]PkiCertRecord
   #reserve(&rows, 16)
   for try sq.next(stmt) {
@@ -1065,11 +1324,13 @@ pub fn pki_list_certs(store: *const DialStore) []PkiCertRecord!io.IoErr in regio
 
 pub fn pki_revoke_cert(store: *const DialStore, serial: i64) !io.IoErr {
   try require_unsealed(store)
+  if serial <= 0 { fail .InvalidInput }
   stmt := try sq.cached_str(store.stmts, "UPDATE pki_certs SET revoked = 1 WHERE serial = ?")
   sq.done(stmt)
   defer sq.done(stmt)
   try sq.bind_i64(stmt, 1, serial)
   _ = try sq.step(stmt)
+  if sq.changes(store.db) == 0 { fail .NotFound }
 }
 
 // --- Personal Password & 2FA TOTP Vault (Vaultwarden-style) ---
@@ -1222,18 +1483,50 @@ fn vault_row(store: *const DialStore, st: *const sq.Statement, reveal: bool) Per
 }
 
 // Lists the items `owner` holds, or every item when `see_all`.
+// Uses two distinct SQL queries so SQLite uses `idx_personal_items_owner` for non-admin lookups.
 pub fn vault_list_items(store: *const DialStore, owner: str, see_all: bool, reveal: bool) []PersonalItemRecord!io.IoErr in region {
+  return try vault_list_items_paged(store, owner, see_all, reveal, 0, 0)
+}
+
+pub fn vault_list_items_paged(store: *const DialStore, owner: str, see_all: bool, reveal: bool, limit: i64, offset: i64) []PersonalItemRecord!io.IoErr in region {
   try require_unsealed(store)
   if owner.len == 0 { fail .PermissionDenied }
-  all_i: i64 = if see_all { 1 } else { 0 }
-  stmt := try sq.cached_str(
-    store.stmts,
-    "SELECT id, owner, title, username, url, folder, secret_enc, totp_enc, notes_enc, favorite, updated_at FROM personal_items WHERE owner = ? OR ? = 1 ORDER BY favorite DESC, title ASC",
-  )
+  off := if offset > 0 { offset } else { 0 }
+  stmt := if see_all && limit > 0 {
+    try sq.cached_str(
+      store.stmts,
+      "SELECT id, owner, title, username, url, folder, secret_enc, totp_enc, notes_enc, favorite, updated_at FROM personal_items ORDER BY favorite DESC, title ASC LIMIT ? OFFSET ?",
+    )
+  } else if see_all {
+    try sq.cached_str(
+      store.stmts,
+      "SELECT id, owner, title, username, url, folder, secret_enc, totp_enc, notes_enc, favorite, updated_at FROM personal_items ORDER BY favorite DESC, title ASC",
+    )
+  } else if limit > 0 {
+    try sq.cached_str(
+      store.stmts,
+      "SELECT id, owner, title, username, url, folder, secret_enc, totp_enc, notes_enc, favorite, updated_at FROM personal_items WHERE owner = ? ORDER BY favorite DESC, title ASC LIMIT ? OFFSET ?",
+    )
+  } else {
+    try sq.cached_str(
+      store.stmts,
+      "SELECT id, owner, title, username, url, folder, secret_enc, totp_enc, notes_enc, favorite, updated_at FROM personal_items WHERE owner = ? ORDER BY favorite DESC, title ASC",
+    )
+  }
   sq.done(stmt)
   defer sq.done(stmt)
-  try sq.bind_str(stmt, 1, owner)
-  try sq.bind_i64(stmt, 2, all_i)
+  if see_all {
+    if limit > 0 {
+      try sq.bind_i64(stmt, 1, limit)
+      try sq.bind_i64(stmt, 2, off)
+    }
+  } else {
+    try sq.bind_str(stmt, 1, owner)
+    if limit > 0 {
+      try sq.bind_i64(stmt, 2, limit)
+      try sq.bind_i64(stmt, 3, off)
+    }
+  }
   rows: [..]PersonalItemRecord
   #reserve(&rows, 32)
   for try sq.next(stmt) {

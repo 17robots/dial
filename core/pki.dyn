@@ -13,6 +13,7 @@ use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/crypto/random"
+use "std/net/dns"
 use "std/time"
 
 pub struct PkiCaBundle {
@@ -123,7 +124,30 @@ const DerExtBasicConstraintsCa: [17]u8 = [0x30, 0x0F, 0x06, 0x03, 0x55, 0x1D, 0x
 const DerExtBasicConstraintsLeaf: [14]u8 = [0x30, 0x0C, 0x06, 0x03, 0x55, 0x1D, 0x13, 0x01, 0x01, 0xFF, 0x04, 0x02, 0x30, 0x00]
 const DerExtKeyUsageCa: [16]u8 = [0x30, 0x0E, 0x06, 0x03, 0x55, 0x1D, 0x0F, 0x01, 0x01, 0xFF, 0x04, 0x04, 0x03, 0x02, 0x01, 0x06]
 const DerExtKeyUsageLeaf: [16]u8 = [0x30, 0x0E, 0x06, 0x03, 0x55, 0x1D, 0x0F, 0x01, 0x01, 0xFF, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80]
+const DerExtEkuLeaf: [31]u8 = [
+  0x30, 0x1D, 0x06, 0x03, 0x55, 0x1D, 0x25, 0x04, 0x16, 0x30, 0x14,
+  0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+  0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02,
+]
+const DerExtSkiPrefix: [11]u8 = [0x30, 0x1D, 0x06, 0x03, 0x55, 0x1D, 0x0E, 0x04, 0x16, 0x04, 0x14]
+const DerExtAkiPrefix: [13]u8 = [0x30, 0x1F, 0x06, 0x03, 0x55, 0x1D, 0x23, 0x04, 0x18, 0x30, 0x16, 0x80, 0x14]
 const DerSpkiEd25519Prefix: [12]u8 = [0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00]
+
+fn der_ext_ski_into(dst: *[31]u8, pub_key: *const [32]u8) []const u8 {
+  digest: [32]u8
+  _ = sha256.sum(digest[..], pub_key.*[..])
+  _ = slice.copy(dst.*[..11], DerExtSkiPrefix[..])
+  _ = slice.copy(dst.*[11..31], digest[..20])
+  return dst.*[..]
+}
+
+fn der_ext_aki_into(dst: *[33]u8, issuer_pub: *const [32]u8) []const u8 {
+  digest: [32]u8
+  _ = sha256.sum(digest[..], issuer_pub.*[..])
+  _ = slice.copy(dst.*[..13], DerExtAkiPrefix[..])
+  _ = slice.copy(dst.*[13..33], digest[..20])
+  return dst.*[..]
+}
 const DerPkcs8Ed25519Prefix: [16]u8 = [0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]
 
 fn der_cn_name(cn: str) []const u8 in region {
@@ -184,21 +208,64 @@ fn der_pkcs8_ed25519_into(dst: *[48]u8, seed: *const [32]u8) []const u8 {
   return dst.*[..]
 }
 
-fn der_ext_san_dns(sans: []const str) []const u8 in region {
+fn der_ext_san(sans: []const str) []const u8 in region {
   // OID 2.5.29.17: 06 03 55 1D 11
   oid: [5]u8 = [0x06, 0x03, 0x55, 0x1D, 0x11]
   total: usize = 0
+  entries: usize = 0
   for s in sans {
-    if s.len == 0 { continue }
-    total += 1 + der_len_size(s.len) + s.len
+    t := strings.trim(s)
+    if t.len == 0 { continue }
+    entries += 1
+    ip4_ok := true
+    _ = dns.parse_ipv4_literal(t) catch {
+      ip4_ok = false
+      break dns.Ipv4{}
+    }
+    if ip4_ok {
+      total += 6
+      continue
+    }
+    ip6_ok := true
+    _ = dns.parse_ipv6_literal(t) catch {
+      ip6_ok = false
+      break dns.Ipv6{}
+    }
+    if ip6_ok {
+      total += 18
+      continue
+    }
+    total += 1 + der_len_size(t.len) + t.len
   }
+  if entries == 0 { return [] }
   b := strings.make_builder(total)
   for s in sans {
-    if s.len == 0 { continue }
+    t := strings.trim(s)
+    if t.len == 0 { continue }
+    ip4_ok := true
+    ip4 := dns.parse_ipv4_literal(t) catch {
+      ip4_ok = false
+      break dns.Ipv4{}
+    }
+    if ip4_ok {
+      // GeneralName iPAddress [7] IMPLICIT OCTET STRING -> tag 0x87
+      strings.push_bytes(&b, [0x87, 0x04, ip4.a, ip4.b, ip4.c, ip4.d])
+      continue
+    }
+    ip6_ok := true
+    ip6 := dns.parse_ipv6_literal(t) catch {
+      ip6_ok = false
+      break dns.Ipv6{}
+    }
+    if ip6_ok {
+      strings.push_bytes(&b, [0x87, 0x10])
+      strings.push_bytes(&b, ip6.bytes[..])
+      continue
+    }
     // GeneralName dNSName [2] IMPLICIT IA5String -> tag 0x82
     strings.push_byte(&b, 0x82)
-    der_push_len(&b, s.len)
-    strings.push(&b, s)
+    der_push_len(&b, t.len)
+    strings.push(&b, t)
   }
   san_seq := der_tlv(0x30, strings.bytes(&b))
   oct := der_tlv(0x04, san_seq)
@@ -263,15 +330,30 @@ fn sign_x509_ed25519_in_region(
   spki_buf: [44]u8
   spki := der_spki_ed25519_into(&spki_buf, subject_pub)
 
-  exts: [3][]const u8
+  exts: [6][]const u8
   en: usize = 0
   exts[en] = if is_ca { DerExtBasicConstraintsCa[..] } else { DerExtBasicConstraintsLeaf[..] }
   en += 1
   exts[en] = if is_ca { DerExtKeyUsageCa[..] } else { DerExtKeyUsageLeaf[..] }
   en += 1
-  if !is_ca && sans.len > 0 {
-    exts[en] = der_ext_san_dns(sans)
+  ski_buf: [31]u8
+  exts[en] = der_ext_ski_into(&ski_buf, subject_pub)
+  en += 1
+  aki_buf: [33]u8
+  if !is_ca {
+    issuer_pub: [32]u8
+    ed25519.public_key(issuer_pub[..], signer_seed.*[..]) catch { fail .InvalidInput }
+    exts[en] = der_ext_aki_into(&aki_buf, &issuer_pub)
     en += 1
+    exts[en] = DerExtEkuLeaf[..]
+    en += 1
+    if sans.len > 0 {
+      san_ext := der_ext_san(sans)
+      if san_ext.len > 0 {
+        exts[en] = san_ext
+        en += 1
+      }
+    }
   }
   exts_seq := der_seq(exts[..en])
   exts_wrap := der_tlv(0xA3, exts_seq)
@@ -320,6 +402,16 @@ fn sign_x509_ed25519(
   }
 }
 
+fn random_ca_serial() i64!io.IoErr {
+  raw: [8]u8
+  random.fill(raw[..]) catch { fail .InvalidInput }
+  v: u64 = 0
+  for b in raw { v = (v << 8) | b }
+  // Positive 63-bit serial, never 0.
+  s: i64 = v & 0x7FFFFFFFFFFFFFFF
+  return if s == 0 { 1 } else { s }
+}
+
 // Generates a new self-signed Ed25519 Root Certificate Authority valid for `ttl_days`
 // (0 means 3650 days / 10 years; negative or past PkiMaxCaDays fails with InvalidInput).
 pub fn pki_generate_ca(name: str, common_name: str, ttl_days: i64) PkiCaBundle!io.IoErr in region {
@@ -331,7 +423,8 @@ pub fn pki_generate_ca(name: str, common_name: str, ttl_days: i64) PkiCaBundle!i
   if ttl_days < 0 || ttl_days > PkiMaxCaDays { fail .InvalidInput }
   now := now_unix_secs()
   days := if ttl_days == 0 { 3650 } else { ttl_days }
-  der := try sign_x509_ed25519(1, common_name, common_name, &pub_k, &seed, now - 60, now + days * 86400, true, [])
+  ca_serial := try random_ca_serial()
+  der := try sign_x509_ed25519(ca_serial, common_name, common_name, &pub_k, &seed, now - 60, now + days * 86400, true, [])
   fp_bytes: [32]u8
   _ = sha256.sum(fp_bytes[..], der)
   return .{
@@ -356,6 +449,7 @@ pub fn pki_issue_cert(
   ttl_secs: i64,
 ) PkiIssuedCert!io.IoErr in region {
   leaf_seed: [32]u8
+  defer zero_bytes(leaf_seed[..])
   random.fill(leaf_seed[..]) catch { fail .InvalidInput }
   leaf_pub: [32]u8
   ed25519.public_key(leaf_pub[..], leaf_seed[..]) catch { fail .InvalidInput }

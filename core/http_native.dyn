@@ -1,15 +1,180 @@
 // Pure-Dyn native HTTP/HTTPS client for dial (zero `curl` subprocess dependency).
+// Strips sensitive auth headers (`Authorization`, `X-Vault-Token`, `Cookie`) across
+// cross-origin redirects, refuses `https://` -> `http://` TLS downgrades, supports
+// keep-alive connection pooling (`DialHttpClient`), and trusts custom PEM CA bundles
+// via `--cacert` or `DIAL_CACERT`.
 
 use kit "../deps/kit"
 use "core/io"
 use "heap/strings"
+use "std/fs"
 use "std/net/http"
+use "std/net/tls13"
+use "std/time"
 
 pub struct NativeHttpResp {
   status: u16,
   raw: []u8,
   body: []u8,
   ok: bool,
+}
+
+pub nocopy struct DialHttpClient {
+  pool: http.ClientPool,
+  roots_mem: region,
+  roots_loaded: bool,
+}
+
+pub fn dial_client_make(cacert_path: str, timeout_secs: i64) DialHttpClient!io.IoErr {
+  t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
+  c: DialHttpClient
+  c.pool.tls_insecure_skip_verify = false
+  c.pool.timeout_ns = t_ns
+  ca := strings.trim(cacert_path)
+  if ca.len == 0 {
+    region scratch {
+      env_ca := kit.env_or("DIAL_CACERT", "")
+      if env_ca.len > 0 {
+        raw := fs.read_all(env_ca, 4 * 1024 * 1024) catch { fail .NotFound }
+        in c.roots_mem {
+          anchors := tls13.load_pem_roots(raw) catch { fail .InvalidInput }
+          if anchors.len == 0 { fail .InvalidInput }
+          c.pool.tls_anchors = anchors
+          c.roots_loaded = true
+        }
+      }
+    }
+  } else {
+    region scratch {
+      raw := fs.read_all(ca, 4 * 1024 * 1024) catch { fail .NotFound }
+      in c.roots_mem {
+        anchors := tls13.load_pem_roots(raw) catch { fail .InvalidInput }
+        if anchors.len == 0 { fail .InvalidInput }
+        c.pool.tls_anchors = anchors
+        c.roots_loaded = true
+      }
+    }
+  }
+  return #take(&c)
+}
+
+pub fn dial_client_close(client: *DialHttpClient) {
+  http.pool_close(&client.pool)
+  client.pool.tls_anchors = []
+  client.roots_loaded = false
+  #clear(&client.roots_mem)
+}
+
+fn is_sensitive_auth_header(name: str) bool {
+  return strings.equal_ascii_fold(name, "Authorization") ||
+    strings.equal_ascii_fold(name, "X-Vault-Token") ||
+    strings.equal_ascii_fold(name, "Cookie")
+}
+
+pub fn strip_sensitive_headers(headers: []const http.Header) []const http.Header in region {
+  keep: usize = 0
+  for h in headers {
+    if !is_sensitive_auth_header(h.name) { keep += 1 }
+  }
+  if keep == headers.len { return headers }
+  if keep == 0 { return [] }
+  out := #alloc([]http.Header, keep)
+  idx: usize = 0
+  for h in headers {
+    if !is_sensitive_auth_header(h.name) {
+      out[idx] = h
+      idx += 1
+    }
+  }
+  return out
+}
+
+fn is_redir_status(status: u16) bool {
+  return status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+fn wrap_client_resp(resp: http.ClientResponse) NativeHttpResp {
+  return .{
+    status: resp.status,
+    raw: resp.raw,
+    body: resp.body,
+    ok: resp.status >= 200 && resp.status < 300,
+  }
+}
+
+fn clone_client_resp(resp: *const http.ClientResponse) NativeHttpResp in region {
+  raw := #clone(resp.raw)
+  head_len := if resp.raw.len >= resp.body.len { resp.raw.len - resp.body.len } else { resp.raw.len }
+  return .{
+    status: resp.status,
+    raw: raw,
+    body: raw[head_len..],
+    ok: resp.status >= 200 && resp.status < 300,
+  }
+}
+
+fn fetch_with_safe_redirects(
+  pool: *http.ClientPool,
+  method: str,
+  url: str,
+  headers: []const http.Header,
+  body: []const u8,
+) NativeHttpResp!io.IoErr in region out {
+  first := try http.client_fetch(pool, url, method, headers, body, 0)
+  if !is_redir_status(first.status) { return wrap_client_resp(first) }
+  first_loc := http.client_header(&first, "Location") catch ""
+  if first_loc.len == 0 { return wrap_client_resp(first) }
+
+  req_buf: [2048]u8
+  region req_mem(req_buf[..]) {
+    cur_url: str = url
+    cur_method: str = method
+    cur_body: []const u8 = body
+    cur_hdrs: []const http.Header = headers
+
+    next := kit.resolve_location(cur_url, first_loc)
+    if kit.is_tls_downgrade(cur_url, next) { return wrap_client_resp(first) }
+    if !kit.same_origin(cur_url, next) {
+      cur_hdrs = strip_sensitive_headers(cur_hdrs)
+    }
+    if first.status == 303 || ((first.status == 301 || first.status == 302) && cur_method == "POST") {
+      cur_method = "GET"
+      cur_body = []
+    }
+    cur_url = next
+
+    hop: u32 = 1
+    for {
+      region hop_mem {
+        resp := try http.client_fetch(pool, cur_url, cur_method, cur_hdrs, cur_body, 0)
+        if !is_redir_status(resp.status) || hop >= 5 {
+          in out { return clone_client_resp(&resp) }
+        }
+        loc := http.client_header(&resp, "Location") catch ""
+        if loc.len == 0 {
+          in out { return clone_client_resp(&resp) }
+        }
+        next_url: str = ""
+        in req_mem {
+          next_url = kit.resolve_location(cur_url, loc)
+        }
+        if kit.is_tls_downgrade(cur_url, next_url) {
+          in out { return clone_client_resp(&resp) }
+        }
+        if !kit.same_origin(cur_url, next_url) {
+          in req_mem {
+            cur_hdrs = strip_sensitive_headers(cur_hdrs)
+          }
+        }
+        if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_method == "POST") {
+          cur_method = "GET"
+          cur_body = []
+        }
+        cur_url = next_url
+        hop += 1
+      }
+    }
+  }
 }
 
 pub fn native_http_do(
@@ -20,16 +185,17 @@ pub fn native_http_do(
   tls_verify: bool,
   timeout_secs: i64,
 ) NativeHttpResp!io.IoErr in region {
-  resp := try kit.http_do(method, url, headers, body, tls_verify, timeout_secs)
-  return .{
-    status: resp.status,
-    raw: resp.raw,
-    body: resp.body,
-    ok: resp.ok,
+  t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
+  pool := http.ClientPool{
+    tls_insecure_skip_verify: !tls_verify,
+    timeout_ns: t_ns,
   }
+  defer http.pool_close(&pool)
+  return try fetch_with_safe_redirects(&pool, method, url, headers, body)
 }
 
-pub fn dial_api_request(
+pub fn dial_client_api_request(
+  client: *DialHttpClient,
   server_url: str,
   token: str,
   method: str,
@@ -39,6 +205,14 @@ pub fn dial_api_request(
   base := strings.trim(server_url)
   for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
   url := strings.format("{}{}", base, path)
+  if !client.roots_loaded && !client.pool.tls_insecure_skip_verify &&
+    url.len >= 8 && strings.equal_ascii_fold(url[..8], "https://") {
+    in client.roots_mem {
+      loaded := true
+      http.pool_load_system_roots(&client.pool) catch { loaded = false }
+      if loaded { client.roots_loaded = true }
+    }
+  }
   hdrs: [3]http.Header
   hn: usize = 0
   if token.len > 0 {
@@ -51,5 +225,28 @@ pub fn dial_api_request(
     hdrs[hn] = .{ name: "Content-Type", value: "application/json" }
     hn += 1
   }
-  return try native_http_do(method, url, hdrs[..hn], body, true, 30)
+  return try fetch_with_safe_redirects(&client.pool, method, url, hdrs[..hn], body)
+}
+
+pub fn dial_api_request_with_ca(
+  server_url: str,
+  token: str,
+  cacert_path: str,
+  method: str,
+  path: str,
+  body: str,
+) NativeHttpResp!io.IoErr in region {
+  client := try dial_client_make(cacert_path, 30)
+  defer dial_client_close(&client)
+  return try dial_client_api_request(&client, server_url, token, method, path, body)
+}
+
+pub fn dial_api_request(
+  server_url: str,
+  token: str,
+  method: str,
+  path: str,
+  body: str,
+) NativeHttpResp!io.IoErr in region {
+  return try dial_api_request_with_ca(server_url, token, "", method, path, body)
 }

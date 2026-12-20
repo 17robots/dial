@@ -93,8 +93,11 @@ pass "Shamir 5-of-3 init -> seal -> unseal (argv, --value-env, --value-file -)"
 
 "$DIAL_BIN" kv set prod/api_secret "top-secret-42" >/dev/null
 [[ "$("$DIAL_BIN" kv get prod/api_secret)" == "top-secret-42" ]] || fail "kv get"
-"$DIAL_BIN" run --ns prod -- env | grep 'API_SECRET=top-secret-42' >/dev/null
-pass "KV v2 + dial run env injection"
+CUSTOM_INHERITED_VAR="kept-42" "$DIAL_BIN" run --ns prod -- env > "$TMP_DIR/run.env"
+grep '^API_SECRET=top-secret-42$' "$TMP_DIR/run.env" >/dev/null || fail "dial run missing injected secret"
+grep '^CUSTOM_INHERITED_VAR=kept-42$' "$TMP_DIR/run.env" >/dev/null || fail "dial run dropped parent env var"
+if grep '^DIAL_TOKEN=' "$TMP_DIR/run.env" >/dev/null; then fail "dial run leaked DIAL_TOKEN into child"; fi
+pass "KV v2 + dial run env injection (inherits user env, strips DIAL_TOKEN)"
 
 # --- secret values outside argv: --value-env, --value-file, --value-file - ---
 
@@ -117,6 +120,11 @@ VADD="$(SMOKE_TOTP="GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" "$DIAL_BIN" vault add "Arg
 VREV="$("$DIAL_BIN" vault get "$(jpath "$VADD" id)")"
 python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["secret"]=="vault-pw-42", d; assert len(d["totp_code"])==6, d' "$VREV" || fail "vault add --value-file/--totp-env: $VREV"
 SMOKE_TOTP="GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" "$DIAL_BIN" totp --value-env SMOKE_TOTP | grep '^[0-9]\{6\} ' >/dev/null || fail "totp --value-env"
+# --value-env=VAR (= syntax) reads the env var rather than treating the flag as a literal secret.
+TOTP_EQ="$(SMOKE_TOTP="GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" "$DIAL_BIN" totp --value-env=SMOKE_TOTP | awk '{print $1}')"
+TOTP_SP="$(SMOKE_TOTP="GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" "$DIAL_BIN" totp --value-env SMOKE_TOTP | awk '{print $1}')"
+[[ "$TOTP_EQ" == "$TOTP_SP" ]] || fail "totp --value-env=VAR ($TOTP_EQ) != --value-env VAR ($TOTP_SP)"
+[[ "$(printf '%s' "$("$DIAL_BIN" gen --no-symbols 32)" | wc -c | tr -d ' ')" == "32" ]] || fail "dial gen --no-symbols 32"
 pass "kv/transit/vault/totp secrets via --value-env and --value-file (file and stdin)"
 
 # --- help ------------------------------------------------------------------
@@ -151,6 +159,8 @@ pass "every subcommand prints usage on --help/-h without side effects"
 # Vault-compatible encrypt -> rotate -> rewrap -> decrypt.
 "$DIAL_BIN" transit create desk-kek >/dev/null
 CT1="$(jpath "$("$DIAL_BIN" transit encrypt desk-kek "hello-kms")" data ciphertext)"
+CT_RAW="$("$DIAL_BIN" transit encrypt desk-kek "hello-raw" --raw)"
+[[ "$("$DIAL_BIN" transit decrypt desk-kek "$CT_RAW" --raw)" == "hello-raw" ]] || fail "transit --raw round trip"
 "$DIAL_BIN" transit rotate desk-kek >/dev/null
 CT2="$(jpath "$("$DIAL_BIN" transit rewrap desk-kek "$CT1")" data ciphertext)"
 echo "$CT2" | grep '^vault:v2:' >/dev/null
@@ -160,7 +170,11 @@ pass "Vault-compatible Transit KMS encrypt/rotate/rewrap/decrypt"
 # --- PKI, personal vault, TOTP, audit, SOPS (CLI) --------------------------
 
 "$DIAL_BIN" pki init --cn "Smoke Root CA" >/dev/null
-"$DIAL_BIN" pki issue api.home.arpa --ttl 3600 | grep "BEGIN CERTIFICATE" >/dev/null
+"$DIAL_BIN" pki ca --raw | grep '^-----BEGIN CERTIFICATE-----' >/dev/null || fail "pki ca --raw"
+ISSUED_JSON="$("$DIAL_BIN" pki issue api.home.arpa --ttl 3600 --sans api.home.arpa,127.0.0.1)"
+echo "$ISSUED_JSON" | grep "BEGIN CERTIFICATE" >/dev/null
+ISSUED_SER="$(jpath "$ISSUED_JSON" serial)"
+"$DIAL_BIN" pki revoke "$ISSUED_SER" | grep '"ok":true' >/dev/null || fail "dial pki revoke"
 "$DIAL_BIN" vault add "GitHub" "super-pass" --user "alice" --totp "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" >/dev/null
 "$DIAL_BIN" vault list | grep '"totp_code"' >/dev/null
 "$DIAL_BIN" audit --verify | grep '"ok":true' >/dev/null
@@ -185,17 +199,21 @@ pass "SOPS-style Git-safe DCF encrypt/decrypt; --key, DIAL_KEY and DIAL_KEY_FILE
 # Prefixes stop at path boundaries; KV list is scoped to the namespace asked for.
 "$DIAL_BIN" kv set production-billing/stripe "sk-billing" >/dev/null
 PROD_TOK="$(mint prod-reader 'read:prod')"
+expect_code 401 GET '/v1/kv/get?ns=prod&path=api_secret' ""
+expect_code 401 GET '/v1/kv/get?ns=prod&path=api_secret' "dlt1.invalid"
+expect_code 401 GET /metrics ""
+expect_code 200 GET /metrics "$DIAL_TOKEN"
 expect_code 200 GET '/v1/kv/get?ns=prod&path=api_secret' "$PROD_TOK"
-expect_code 401 GET '/v1/kv/get?ns=production-billing&path=stripe' "$PROD_TOK"
-expect_code 401 GET '/v1/kv/list' "$PROD_TOK"
-expect_code 401 GET '/v1/kv/list?ns=production-billing' "$PROD_TOK"
+expect_code 403 GET '/v1/kv/get?ns=production-billing&path=stripe' "$PROD_TOK"
+expect_code 403 GET '/v1/kv/list' "$PROD_TOK"
+expect_code 403 GET '/v1/kv/list?ns=production-billing' "$PROD_TOK"
 DIAL_TOKEN="$(mint prod-runner 'read:prod/')" "$DIAL_BIN" run --ns prod -- env | grep 'API_SECRET=top-secret-42' >/dev/null
 "$DIAL_BIN" transit create app >/dev/null
 "$DIAL_BIN" transit create app-admin-kek >/dev/null
 APP_TOK="$(mint app 'transit:app')"
 expect_code 200 POST /v1/transit/encrypt/app "$APP_TOK" '{"plaintext":"aGk="}'
-expect_code 401 POST /v1/transit/encrypt/app-admin-kek "$APP_TOK" '{"plaintext":"aGk="}'
-pass "policy prefixes end at '/' boundaries; transit paths are namespaced; KV list scoped"
+expect_code 403 POST /v1/transit/encrypt/app-admin-kek "$APP_TOK" '{"plaintext":"aGk="}'
+pass "policy prefixes end at '/' boundaries; transit paths are namespaced; KV list scoped (401 vs 403)"
 
 # Personal vault items belong to their owner; the audit log needs the audit capability.
 ALICE="$(mint alice 'read,write')"
@@ -209,8 +227,8 @@ code GET /v1/vault/items "$BOB" >/dev/null
 if grep "$ITEM" "$TMP_DIR/resp" >/dev/null; then fail "bob's list shows alice's item"; fi
 expect_code 200 GET "/v1/vault/items/$ITEM/reveal" "$ALICE"
 jget secret | grep '^alice-pw$' >/dev/null
-expect_code 401 GET /v1/audit "$BOB"
-expect_code 401 GET /v1/audit/verify "$BOB"
+expect_code 403 GET /v1/audit "$BOB"
+expect_code 403 GET /v1/audit/verify "$BOB"
 AUD_TOK="$(mint auditor 'audit')"
 expect_code 200 GET /v1/audit "$AUD_TOK"
 expect_code 200 GET /v1/audit/verify "$AUD_TOK"
@@ -238,7 +256,7 @@ pass "token subjects are unique unless shared_subject; an empty subject owns not
 
 # PKI init needs admin and an explicit force to replace a CA; far-future dates are valid DER.
 PKI_TOK="$(mint pki-only 'pki')"
-expect_code 401 POST /v1/pki/init "$PKI_TOK" '{"common_name":"Evil CA","force":true}'
+expect_code 403 POST /v1/pki/init "$PKI_TOK" '{"common_name":"Evil CA","force":true}'
 expect_code 409 POST /v1/pki/init "$DIAL_TOKEN" '{"common_name":"Second CA"}'
 expect_code 400 POST /v1/pki/init "$DIAL_TOKEN" '{"common_name":"Bad","ttl_days":-1,"force":true}'
 expect_code 200 POST /v1/pki/init "$DIAL_TOKEN" '{"common_name":"Long Root CA","ttl_days":14600,"force":true}'
@@ -258,6 +276,8 @@ pass "PKI init needs admin + force; notAfter >= 2050 is GeneralizedTime and veri
 # A pki token issues Door access certs only for its own subject and principal; admin for anyone.
 expect_code 403 POST /v1/pki/access-cert "$PKI_TOK" '{"subject":"root"}'
 expect_code 403 POST /v1/pki/access-cert "$PKI_TOK" '{"principal":"root"}'
+expect_code 403 POST /v1/pki/access-cert "$PKI_TOK" '{"targets":["*"]}'
+expect_code 403 POST /v1/pki/access-cert "$PKI_TOK" '{"ttl_secs":172800}'
 expect_code 200 POST /v1/pki/access-cert "$PKI_TOK" '{}'
 expect_code 200 POST /v1/pki/access-cert "$PKI_TOK" '{"subject":"pki-only","principal":"pki-only"}'
 expect_code 200 POST /v1/pki/access-cert "$DIAL_TOKEN" '{"subject":"root","principal":"deploy"}'
@@ -269,6 +289,8 @@ pass "access certs: non-admin tokens may only name themselves"
 expect_code 400 POST /v1/auth/token/create "$DIAL_TOKEN" '{"subject":"x","policies":"read","ttl_secs":-1}'
 expect_code 400 POST /v1/auth/token/create "$DIAL_TOKEN" '{"subject":"x","policies":"read","ttl_secs":9223372036854775807}'
 expect_code 400 POST /v1/kv "$DIAL_TOKEN" '{"namespace":"prod","path":"t","value":"v","ttl_secs":-1}'
+expect_code 400 POST /v1/kv "$DIAL_TOKEN" '{"namespace":"prod/sub","path":"t","value":"v"}'
+expect_code 400 POST /v1/kv "$DIAL_TOKEN" '{"namespace":"prod","path":"t","value":123}'
 expect_code 400 POST /v1/transit/keys/rsa "$DIAL_TOKEN" '{"type":"rsa-4096"}'
 expect_code 200 POST /v1/transit/keys/signer "$DIAL_TOKEN" '{"type":"ed25519"}'
 expect_code 400 POST /v1/transit/encrypt/signer "$DIAL_TOKEN" '{"plaintext":"aGk="}'

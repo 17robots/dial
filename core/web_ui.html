@@ -299,6 +299,10 @@
               </label>
             </div>
             <div class="row" style="justify-content:space-between;">
+              <label class="check-lbl">
+                <input id="v-fav" type="checkbox" />
+                Favorite (pin to top)
+              </label>
               <div id="v-form-err" class="inline-err"></div>
               <div class="row">
                 <button id="v-cancel-edit" class="btn sm ghost hidden" type="button">Cancel Edit</button>
@@ -869,10 +873,13 @@
   let vaultFolderFilter = "";
   let vaultEditingId = "";
   let vaultFetchedAt = 0;
+  let vaultRevealedId = "";
+  let totpRefreshing = false;
   let kvSecrets = [];
   let kvError = "";
   let kvNsFilter = "";
   let kvScopeTimer = null;
+  let kvInspectedKey = "";
   let transitKeys = [];
   let lastCaPem = "";
   let lastIssuedCert = null;
@@ -918,13 +925,86 @@
     setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
   }
 
+  // Unbiased CSPRNG password generator using rejection sampling (matches core/crypto.dyn).
   function genPassword(len) {
+    const n = len || 24;
     const chars = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_=+";
-    const arr = new Uint8Array(len || 24);
-    crypto.getRandomValues(arr);
+    const limit = 256 - (256 % chars.length);
+    const buf = new Uint8Array(64);
     let out = "";
-    for (let i = 0; i < arr.length; i++) out += chars[arr[i] % chars.length];
+    while (out.length < n) {
+      crypto.getRandomValues(buf);
+      for (let i = 0; i < buf.length && out.length < n; i++) {
+        if (buf[i] >= limit) continue;
+        out += chars[buf[i] % chars.length];
+      }
+    }
     return out;
+  }
+
+  function parseStrictInt(raw, fallback, min, max, label) {
+    const t = String(raw ?? "").trim();
+    if (!t) return { ok: true, value: fallback };
+    if (!/^-?\d+$/.test(t)) return { ok: false, error: label + " must be a whole number." };
+    const v = Number(t);
+    if (!Number.isSafeInteger(v) || v < min || v > max) {
+      return { ok: false, error: label + " must be between " + min + " and " + max + "." };
+    }
+    return { ok: true, value: v };
+  }
+
+  function setPwVisible(inp, visible) {
+    if (!inp) return;
+    inp.type = visible ? "text" : "password";
+    const btn = document.querySelector('[data-action="toggle-pw"][data-target="' + inp.id + '"]');
+    if (btn) btn.textContent = visible ? "Hide" : "Show";
+  }
+
+  function clearSensitiveDom() {
+    vaultItems = [];
+    kvSecrets = [];
+    transitKeys = [];
+    lastCaPem = "";
+    lastIssuedCert = null;
+    vaultRevealedId = "";
+    kvInspectedKey = "";
+    clearVaultForm();
+    $("vault-reveal-card").classList.add("hidden");
+    $("vr-body").innerHTML = "";
+    $("kv-inspector").classList.add("hidden");
+    $("kv-insp-val-wrap").classList.add("hidden");
+    $("kv-insp-vers-wrap").classList.add("hidden");
+    $("kv-insp-val").textContent = "";
+    $("kv-insp-copy").dataset.copy = "";
+    $("kv-val").value = "";
+    setPwVisible($("kv-val"), false);
+    $("cert-result").classList.add("hidden");
+    $("cert-out").textContent = "";
+    $("ac-result").classList.add("hidden");
+    $("ac-out").textContent = "";
+    $("tok-banner").classList.add("hidden");
+    $("tok-banner-val").textContent = "";
+    $("tr-in").value = "";
+    $("tr-out").textContent = "(output appears here)";
+    $("ts-in").value = "";
+    $("ts-sig").value = "";
+    $("ts-out").textContent = "(signature or verification result appears here)";
+    $("tbl-vault").innerHTML = "";
+    $("tbl-kv").innerHTML = "";
+    $("tbl-transit").innerHTML = "";
+    $("tbl-certs").innerHTML = "";
+    $("tbl-tokens").innerHTML = "";
+    $("tbl-audit").innerHTML = "";
+  }
+
+  function hasPolicyCap(cap) {
+    if (!selfInfo || !selfInfo.policies) return false;
+    const parts = selfInfo.policies.split(",").map(function (s) { return s.trim(); });
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (p === "admin" || p === "*" || p === cap || p.startsWith(cap + ":")) return true;
+    }
+    return false;
   }
 
   function errRow(cols, msg) {
@@ -985,6 +1065,8 @@
       }
     },
     onEscape: function () {
+      vaultRevealedId = "";
+      kvInspectedKey = "";
       $("vault-reveal-card").classList.add("hidden");
       $("kv-inspector").classList.add("hidden");
       $("kv-insp-val-wrap").classList.add("hidden");
@@ -992,8 +1074,16 @@
     },
   });
 
+  window.addEventListener("beforeunload", function (e) {
+    if (lastInitData && !$("init-output").classList.contains("hidden")) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+
   /* --- Simple / Full UI Mode --- */
-  function applyUiMode(mode) {
+  function applyUiMode(mode, shouldRefresh) {
+    const prev = uiMode;
     uiMode = mode === "full" ? "full" : "simple";
     try { localStorage.setItem("dial_ui_mode", uiMode); } catch (_) {}
     const isSimple = uiMode === "simple";
@@ -1007,6 +1097,9 @@
     }
     if (isSimple && ADVANCED_TABS[currentTab]) {
       switchTab("vault");
+    }
+    if (shouldRefresh && prev !== uiMode && uiMode === "full" && token) {
+      refreshAll();
     }
   }
 
@@ -1104,7 +1197,8 @@
     selfInfo = d || null;
     if (!d) return;
     const sub = d.subject || d.id || "authenticated";
-    selfIsAdmin = /(^|,)\s*admin(\s|,|:|$)/.test(d.policies || "");
+    const polList = (d.policies || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+    selfIsAdmin = polList.indexOf("admin") !== -1 || polList.indexOf("*") !== -1;
     const role = selfIsAdmin ? "admin" : "scoped";
     const userLine = $("sb-user-line");
     userLine.textContent = sub + " · " + role;
@@ -1158,6 +1252,19 @@
       await checkHealth();
     } catch (e) {
       $("unseal-err").textContent = e.message;
+      // Sync progress bar in case the server reset progress after a failed K-th share.
+      try {
+        const h = await api("GET", "/v1/sys/health");
+        if (h && h.sealed) {
+          const prog = h.unseal_progress || 0;
+          const thr = h.threshold || 1;
+          const pct = Math.min(100, Math.round((prog / thr) * 100));
+          $("unseal-badge").textContent = "SEALED (" + prog + "/" + thr + ")";
+          $("unseal-msg").textContent = "Vault is sealed. Progress: " + prog + " of " + thr + " Shamir shares submitted.";
+          $("unseal-prog-text").textContent = prog + " / " + thr;
+          $("unseal-bar").style.width = pct + "%";
+        }
+      } catch (_) {}
     }
   }
 
@@ -1166,6 +1273,7 @@
       try {
         await api("POST", "/v1/sys/seal", {});
         stopTimers();
+        clearSensitiveDom();
         toast("Vault sealed");
         await checkHealth();
       } catch (e) {
@@ -1197,6 +1305,7 @@
     token = "";
     selfInfo = null;
     selfIsAdmin = false;
+    clearSensitiveDom();
     showView("login");
   }
 
@@ -1225,9 +1334,10 @@
     $("v-url").value = "";
     $("v-folder").value = "General";
     $("v-pass").value = "";
-    $("v-pass").type = "password";
+    setPwVisible($("v-pass"), false);
     $("v-totp").value = "";
     $("v-notes").value = "";
+    $("v-fav").checked = false;
   }
 
   async function saveVaultItem() {
@@ -1240,6 +1350,7 @@
       secret: $("v-pass").value,
       totp_secret: $("v-totp").value.trim(),
       notes: $("v-notes").value.trim(),
+      favorite: $("v-fav").checked,
     };
     if (vaultEditingId) body.id = vaultEditingId;
     if (!body.title) { $("v-form-err").textContent = "Title is required."; return; }
@@ -1268,9 +1379,10 @@
       $("v-url").value = r.url || "";
       $("v-folder").value = r.folder || (meta && meta.folder) || "General";
       $("v-pass").value = r.secret || "";
-      $("v-pass").type = "password";
+      setPwVisible($("v-pass"), false);
       $("v-totp").value = r.totp_secret || "";
       $("v-notes").value = r.notes || "";
+      $("v-fav").checked = !!(r.favorite || (meta && meta.favorite));
       KitUI.openPanel("panel-vault-form");
     } catch (e) {
       toast("Could not load item for editing: " + e.message);
@@ -1280,18 +1392,23 @@
   async function revealVaultItem(id) {
     try {
       const r = await api("GET", "/v1/vault/items/" + encodeURIComponent(id) + "/reveal");
+      vaultRevealedId = r.id || id;
       $("vr-heading").textContent = "Revealed: " + (r.title || id);
       const urlHtml = /^https?:\/\//i.test(r.url || "")
         ? '<a href="' + esc(r.url) + '" target="_blank" rel="noopener noreferrer" class="mono">' + esc(r.url) + "</a>"
         : '<span class="mono">' + esc(r.url || "—") + "</span>";
+      const rem = r.totp_remaining || 0;
+      const totpFmt = r.totp_code ? (r.totp_code.slice(0, 3) + " " + r.totp_code.slice(3)) : "";
       $("vr-body").innerHTML =
-        "<dt>Title</dt><dd><b>" + esc(r.title) + "</b>" + (r.folder ? ' <span class="badge">' + esc(r.folder) + "</span>" : "") + "</dd>" +
+        "<dt>Title</dt><dd><b>" + esc(r.title) + "</b>" +
+          (r.favorite ? ' <span class="badge accent">★</span>' : "") +
+          (r.folder ? ' <span class="badge">' + esc(r.folder) + "</span>" : "") + "</dd>" +
         "<dt>Username</dt><dd><span class=\"mono\">" + esc(r.username || "—") + "</span>" +
           (r.username ? ' <button class="btn xs ghost" type="button" data-action="copy-raw" data-copy="' + esc(r.username) + '" data-label="username">Copy</button>' : "") + "</dd>" +
         "<dt>URL</dt><dd>" + urlHtml + "</dd>" +
         "<dt>Password</dt><dd><code id=\"vr-secret-val\">" + esc(r.secret || "") + "</code>" +
           ' <button class="btn xs soft" type="button" data-action="copy-raw" data-copy="' + esc(r.secret || "") + '" data-label="password">Copy Password</button></dd>' +
-        (r.totp_code ? "<dt>2FA Code</dt><dd><span class=\"totp-pill\" data-action=\"copy-raw\" data-copy=\"" + esc(r.totp_code) + "\" data-label=\"2FA code\">" + esc(r.totp_code.slice(0, 3) + " " + r.totp_code.slice(3)) + "</span></dd>" : "") +
+        (r.totp_code ? '<dt>2FA Code</dt><dd><button type="button" id="vr-totp-pill" class="totp-pill' + (rem <= 5 ? " expiring" : "") + '" data-action="copy-raw" data-copy="' + esc(r.totp_code) + '" data-label="2FA code"><span id="vr-totp-code">' + esc(totpFmt) + '</span><span id="vr-totp-sec" class="totp-sec" data-totp-id="' + esc(vaultRevealedId) + '">' + rem + "s</span></button></dd>" : "") +
         (r.notes ? "<dt>Notes</dt><dd>" + esc(r.notes) + "</dd>" : "");
       $("vault-reveal-card").classList.remove("hidden");
     } catch (e) {
@@ -1398,7 +1515,9 @@
         ? '<a href="' + esc(x.url) + '" target="_blank" rel="noopener noreferrer" class="mono">' + esc(x.url) + "</a>"
         : '<span class="mono muted">' + esc(x.url || "") + "</span>";
       return "<tr>" +
-        "<td><b>" + esc(x.title) + '</b> <span class="badge">' + esc(x.folder || "General") + "</span>" +
+        "<td><b>" + esc(x.title) + "</b>" +
+          (x.favorite ? ' <span class="badge accent" title="Favorite">★</span>' : "") +
+          ' <span class="badge">' + esc(x.folder || "General") + "</span>" +
           (x.corrupt ? ' <span class="badge bad" title="A field failed to decrypt; delete and re-create">corrupt</span>' : "") + "</td>" +
         '<td class="mono">' + esc(x.username || "") + "</td>" +
         "<td>" + urlHtml + "</td>" +
@@ -1413,7 +1532,7 @@
   }
 
   function tickVaultTotp() {
-    if (!token || currentTab !== "vault" || !vaultItems.length) return;
+    if (!token || document.hidden || currentTab !== "vault" || !vaultItems.length) return;
     let needsRefresh = false;
     const spans = document.querySelectorAll("[data-totp-id]");
     for (let i = 0; i < spans.length; i++) {
@@ -1425,20 +1544,38 @@
       if (spans[i].parentElement) spans[i].parentElement.classList.toggle("expiring", rem <= 5);
       if (rem === 0) needsRefresh = true;
     }
-    if (needsRefresh) refreshVaultTotp();
+    if (needsRefresh && !totpRefreshing) refreshVaultTotp();
   }
 
   async function refreshVaultTotp() {
-    if (!token) return;
+    if (!token || totpRefreshing || document.hidden || currentTab !== "vault") return;
+    const hasTotp = vaultItems.some(function (x) { return !!x.totp_code; });
+    if (!hasTotp) return;
+    totpRefreshing = true;
     try {
       const v = await api("GET", "/v1/vault/items");
       vaultItems = v.items || [];
       vaultFetchedAt = Date.now();
       vaultError = "";
       renderVault();
+      if (vaultRevealedId && !$("vault-reveal-card").classList.contains("hidden")) {
+        const revItem = vaultItems.find(function (x) { return x.id === vaultRevealedId; });
+        const codeEl = $("vr-totp-code");
+        const pillEl = $("vr-totp-pill");
+        if (revItem && revItem.totp_code && codeEl && pillEl) {
+          codeEl.textContent = revItem.totp_code.slice(0, 3) + " " + revItem.totp_code.slice(3);
+          pillEl.dataset.copy = revItem.totp_code;
+        }
+      }
     } catch (e) {
+      if (e.status === 401 || e.status === 503) {
+        await checkHealth();
+        return;
+      }
       vaultError = e.message;
       renderVault();
+    } finally {
+      totpRefreshing = false;
     }
   }
 
@@ -1534,13 +1671,15 @@
     const ns = $("kv-ns").value.trim() || "default";
     const path = $("kv-path").value.trim();
     const value = $("kv-val").value;
-    const ttl = parseInt($("kv-ttl").value, 10) || 0;
+    const ttlCheck = parseStrictInt($("kv-ttl").value, 0, 0, 315360000, "TTL Seconds");
+    if (!ttlCheck.ok) { $("kv-form-err").textContent = ttlCheck.error; return; }
     if (!path) { $("kv-form-err").textContent = "Path is required."; return; }
     try {
-      const r = await api("POST", "/v1/kv", { namespace: ns, path: path, value: value, ttl_secs: ttl });
+      const r = await api("POST", "/v1/kv", { namespace: ns, path: path, value: value, ttl_secs: ttlCheck.value });
       $("kv-path").value = "";
       $("kv-val").value = "";
-      $("kv-val").type = "password";
+      $("kv-ttl").value = "0";
+      setPwVisible($("kv-val"), false);
       KitUI.closePanel("panel-kv-form");
       toast("Saved " + ns + "/" + path + " (v" + r.version + ")");
       await refreshAll();
@@ -1558,6 +1697,7 @@
         copyText(r.value || "", ns + "/" + path + " (v" + r.version + ")");
         return;
       }
+      kvInspectedKey = ns + "/" + path;
       $("kv-inspector").classList.remove("hidden");
       $("kv-insp-title").textContent = ns + "/" + path;
       $("kv-insp-val-wrap").classList.remove("hidden");
@@ -1574,17 +1714,20 @@
     try {
       const r = await api("GET", "/v1/kv/versions?ns=" + encodeURIComponent(ns) + "&path=" + encodeURIComponent(path));
       const vers = r.versions || [];
+      kvInspectedKey = ns + "/" + path;
       $("kv-inspector").classList.remove("hidden");
       $("kv-insp-title").textContent = "Version History: " + ns + "/" + path;
       $("kv-insp-vers-wrap").classList.remove("hidden");
       $("tbl-kv-vers").innerHTML = vers.length ? vers.map(function (v) {
+        const badge = v.deleted ? ' <span class="badge bad">deleted</span>' : "";
         return "<tr>" +
-          '<td class="mono"><b>v' + esc(v.version) + "</b></td>" +
+          '<td class="mono"><b>v' + esc(v.version) + "</b>" + badge + "</td>" +
           '<td class="mono">' + esc(v.created_by || "") + "</td>" +
           '<td class="mono">' + esc(fmtTime(v.created_at)) + "</td>" +
           '<td class="actions-td"><div class="actions-cell">' +
-            '<button class="btn xs soft" type="button" data-action="kv-copy-ver" data-ns="' + esc(ns) + '" data-path="' + esc(path) + '" data-ver="' + esc(v.version) + '">Copy</button>' +
-            '<button class="btn xs ghost" type="button" data-action="kv-inspect-ver" data-ns="' + esc(ns) + '" data-path="' + esc(path) + '" data-ver="' + esc(v.version) + '">Inspect v' + esc(v.version) + "</button>" +
+            (v.deleted ? '<span class="faint">—</span>' :
+              '<button class="btn xs soft" type="button" data-action="kv-copy-ver" data-ns="' + esc(ns) + '" data-path="' + esc(path) + '" data-ver="' + esc(v.version) + '">Copy</button>' +
+              '<button class="btn xs ghost" type="button" data-action="kv-inspect-ver" data-ns="' + esc(ns) + '" data-path="' + esc(path) + '" data-ver="' + esc(v.version) + '">Inspect v' + esc(v.version) + "</button>") +
           "</div></td></tr>";
       }).join("") : '<tr><td colspan="4" class="empty">No version records found.</td></tr>';
       await inspectKvValue(ns, path, 0, false);
@@ -1593,23 +1736,30 @@
     }
   }
 
-  async function rotateKv(ns, path) {
+  function rotateKv(ns, path) {
+    const existing = kvSecrets.find(function (s) { return s.namespace === ns && s.path === path; });
+    const ttl = existing && existing.ttl_secs ? existing.ttl_secs : 0;
     const generated = genPassword(24);
-    const nextVal = prompt("Rotate " + ns + "/" + path + " (accept generated value or type your own):", generated);
-    if (nextVal === null || !nextVal.length) return;
-    try {
-      const r = await api("POST", "/v1/kv", { namespace: ns, path: path, value: nextVal, ttl_secs: 0 });
-      toast("Rotated " + ns + "/" + path + " -> v" + r.version);
-      await refreshAll();
-    } catch (e) {
-      toast("Rotate failed: " + e.message);
-    }
+    $("kv-form-err").textContent = "";
+    $("kv-ns").value = ns;
+    $("kv-path").value = path;
+    $("kv-ttl").value = String(ttl);
+    $("kv-val").value = generated;
+    setPwVisible($("kv-val"), true);
+    KitUI.openPanel("panel-kv-form");
+    toast("Generated new value for " + ns + "/" + path + " (TTL " + (ttl ? ttl + "s preserved" : "permanent") + ") — click Save Secret to rotate");
   }
 
   function deleteKv(ns, path, btn) {
     KitUI.confirmInline(btn, "Confirm?", async function () {
       try {
         await api("POST", "/v1/kv/delete", { namespace: ns, path: path });
+        if (kvInspectedKey === ns + "/" + path) {
+          kvInspectedKey = "";
+          $("kv-inspector").classList.add("hidden");
+          $("kv-insp-val").textContent = "";
+          $("kv-insp-copy").dataset.copy = "";
+        }
         toast("Deleted " + ns + "/" + path);
         await refreshAll();
       } catch (e) {
@@ -1635,14 +1785,16 @@
     }
   }
 
-  async function rotateTransitKey(name) {
-    try {
-      const r = await api("POST", "/v1/transit/keys/" + encodeURIComponent(name) + "/rotate", {});
-      toast("Rotated '" + name + "' -> v" + r.latest_version);
-      await refreshAll();
-    } catch (e) {
-      toast("Rotate failed: " + e.message);
-    }
+  function rotateTransitKey(name, btn) {
+    KitUI.confirmInline(btn, "Rotate?", async function () {
+      try {
+        const r = await api("POST", "/v1/transit/keys/" + encodeURIComponent(name) + "/rotate", {});
+        toast("Rotated '" + name + "' -> v" + r.latest_version);
+        await refreshAll();
+      } catch (e) {
+        toast("Rotate failed: " + e.message);
+      }
+    });
   }
 
   async function transitAeadOp(op) {
@@ -1705,7 +1857,9 @@
   function initCa(btn) {
     $("ca-err").textContent = "";
     const cn = $("ca-cn").value.trim() || "Dial Internal Root CA";
-    const ttl_days = parseInt($("ca-days").value, 10) || 3650;
+    const daysCheck = parseStrictInt($("ca-days").value, 3650, 1, 36500, "TTL Days");
+    if (!daysCheck.ok) { $("ca-err").textContent = daysCheck.error; return; }
+    const ttl_days = daysCheck.value;
     const force = $("ca-force").checked;
     const doInit = async function () {
       try {
@@ -1730,7 +1884,9 @@
   async function issueCert() {
     $("cert-err").textContent = "";
     const cn = $("cert-cn").value.trim();
-    const ttl = parseInt($("cert-ttl").value, 10) || 86400;
+    const ttlCheck = parseStrictInt($("cert-ttl").value, 86400, 1, 315360000, "TTL Seconds");
+    if (!ttlCheck.ok) { $("cert-err").textContent = ttlCheck.error; return; }
+    const ttl = ttlCheck.value;
     const sans = $("cert-sans").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
     if (!cn) { $("cert-err").textContent = "Common Name is required."; return; }
     try {
@@ -1754,7 +1910,9 @@
     const subject = $("ac-sub").value.trim();
     const principal = $("ac-princ").value.trim();
     const targets = $("ac-targets").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
-    const ttl_secs = parseInt($("ac-ttl").value, 10) || 3600;
+    const ttlCheck = parseStrictInt($("ac-ttl").value, 3600, 1, 315360000, "TTL Seconds");
+    if (!ttlCheck.ok) { $("ac-err").textContent = ttlCheck.error; return; }
+    const ttl_secs = ttlCheck.value;
     const body = { ttl_secs: ttl_secs };
     if (subject) body.subject = subject;
     if (principal) body.principal = principal;
@@ -1791,7 +1949,9 @@
     $("tok-err").textContent = "";
     const subject = $("tok-sub").value.trim();
     const policies = $("tok-pol").value.trim() || "read";
-    const ttl_secs = parseInt($("tok-ttl").value, 10) || 0;
+    const ttlCheck = parseStrictInt($("tok-ttl").value, 0, 0, 315360000, "TTL Seconds");
+    if (!ttlCheck.ok) { $("tok-err").textContent = ttlCheck.error; return; }
+    const ttl_secs = ttlCheck.value;
     const shared_subject = $("tok-shared").checked;
     try {
       const r = await api("POST", "/v1/auth/token/create", {
@@ -1854,20 +2014,27 @@
     }
   }
 
-  /* --- Master Refresh --- */
+  /* --- Master Refresh (fetches only tabs active in the current mode & permission scope) --- */
   async function refreshAll() {
     if (!token) return;
     const kvNs = $("kv-list-ns").value.trim();
     const kvPath = kvNs ? "/v1/kv/list?ns=" + encodeURIComponent(kvNs) : "/v1/kv/list";
+    const isFull = uiMode === "full";
+    const wantTransit = isFull && (!selfInfo || hasPolicyCap("transit"));
+    const wantPki = isFull;
+    const wantPkiCerts = isFull && (!selfInfo || hasPolicyCap("pki"));
+    const wantTokens = isFull && (!selfInfo || selfIsAdmin);
+    const wantAudit = isFull && (!selfInfo || selfIsAdmin || hasPolicyCap("audit"));
+
     const results = await Promise.all([
       soft(api("GET", "/v1/auth/token/lookup-self")),
       soft(api("GET", "/v1/vault/items")),
       soft(api("GET", kvPath)),
-      soft(api("GET", "/v1/transit/keys")),
-      soft(api("GET", "/v1/pki/ca")),
-      soft(api("GET", "/v1/pki/certs")),
-      soft(api("GET", "/v1/auth/tokens")),
-      soft(api("GET", "/v1/audit")),
+      wantTransit ? soft(api("GET", "/v1/transit/keys")) : Promise.resolve({ keys: [], __skipped: true }),
+      wantPki ? soft(api("GET", "/v1/pki/ca")) : Promise.resolve({ __skipped: true }),
+      wantPkiCerts ? soft(api("GET", "/v1/pki/certs")) : Promise.resolve({ certs: [], __skipped: true }),
+      wantTokens ? soft(api("GET", "/v1/auth/tokens")) : Promise.resolve({ tokens: [], __skipped: true }),
+      wantAudit ? soft(api("GET", "/v1/audit")) : Promise.resolve({ audit: [], __skipped: true }),
     ]);
     const selfRes = results[0];
     const v = results[1];
@@ -1890,6 +2057,10 @@
     kvSecrets = kv.secrets || [];
     kvError = kv.__err || "";
     renderKv();
+
+    if (!isFull) return;
+
+    const nowSec = Math.floor(Date.now() / 1000);
 
     // 3. Transit KMS
     transitKeys = tr.keys || [];
@@ -1969,13 +2140,16 @@
       }
     } else {
       $("tbl-certs").innerHTML = certList.map(function (c) {
+        const isExpired = !c.revoked && c.not_after > 0 && c.not_after < nowSec;
+        const statusClass = c.revoked ? "bad" : (isExpired ? "warn" : "ok");
+        const statusLabel = c.revoked ? "revoked" : (isExpired ? "expired" : "active");
         return "<tr>" +
           '<td class="mono">#' + esc(c.serial) + "</td>" +
           '<td class="mono"><b>' + esc(c.common_name) + "</b></td>" +
           '<td class="mono wrap">' + esc(c.sans || "") + "</td>" +
           '<td class="mono" title="' + esc(c.fingerprint || "") + '">' + esc((c.fingerprint || "").slice(0, 16)) + "…</td>" +
           '<td class="mono">' + esc(fmtTime(c.not_after)) + "</td>" +
-          '<td><span class="badge ' + (c.revoked ? "bad" : "ok") + '">' + (c.revoked ? "revoked" : "active") + "</span></td>" +
+          '<td><span class="badge ' + statusClass + '">' + statusLabel + "</span></td>" +
           '<td class="actions-td"><div class="actions-cell">' +
             (c.revoked ? '<span class="faint">—</span>' : '<button class="btn xs ghost-danger" type="button" data-action="pki-revoke" data-serial="' + esc(c.serial) + '">Revoke</button>') +
           "</div></td></tr>";
@@ -1997,12 +2171,15 @@
       );
     } else {
       $("tbl-tokens").innerHTML = tokList.map(function (t) {
+        const isExpired = !t.revoked && t.expires_at > 0 && t.expires_at < nowSec;
+        const statusClass = t.revoked ? "bad" : (isExpired ? "warn" : "ok");
+        const statusLabel = t.revoked ? "revoked" : (isExpired ? "expired" : "active");
         return "<tr>" +
           '<td class="mono">' + esc(t.id) + "</td>" +
           '<td class="mono"><b>' + esc(t.subject) + "</b></td>" +
           '<td class="mono wrap">' + esc(t.policies) + "</td>" +
           '<td class="mono">' + esc(fmtTime(t.expires_at)) + "</td>" +
-          '<td><span class="badge ' + (t.revoked ? "bad" : "ok") + '">' + (t.revoked ? "revoked" : "active") + "</span></td>" +
+          '<td><span class="badge ' + statusClass + '">' + statusLabel + "</span></td>" +
           '<td class="actions-td"><div class="actions-cell">' +
             (t.revoked || t.id === "root" ? '<span class="faint">—</span>' : '<button class="btn xs ghost-danger" type="button" data-action="tok-revoke" data-id="' + esc(t.id) + '">Revoke</button>') +
           "</div></td></tr>";
@@ -2124,7 +2301,8 @@
   $("btn-copy-key").addEventListener("click", function () { if (lastIssuedCert) copyText(lastIssuedCert.key_pem, "private key PEM"); });
   $("btn-dl-cert").addEventListener("click", function () {
     if (!lastIssuedCert) return;
-    downloadText((lastIssuedCert.common_name || "cert") + ".pem", (lastIssuedCert.cert_pem || "") + "\n" + (lastIssuedCert.key_pem || ""));
+    const safeName = String(lastIssuedCert.common_name || "cert").replace(/[^a-zA-Z0-9._-]/g, "_");
+    downloadText(safeName + ".pem", (lastIssuedCert.cert_pem || "") + "\n" + (lastIssuedCert.key_pem || ""));
   });
   $("btn-ac-issue").addEventListener("click", issueAccessCert);
   $("btn-ac-dismiss").addEventListener("click", function () {
@@ -2142,7 +2320,7 @@
   /* --- Delegated Event Handling (XSS-safe, no inline JS strings) --- */
   document.addEventListener("click", function (e) {
     const modeBtn = e.target.closest("[data-ui-mode]");
-    if (modeBtn) { applyUiMode(modeBtn.dataset.uiMode); return; }
+    if (modeBtn) { applyUiMode(modeBtn.dataset.uiMode, true); return; }
 
     const navBtn = e.target.closest(".nav-item[data-tab]");
     if (navBtn) { switchTab(navBtn.dataset.tab); return; }
@@ -2176,17 +2354,13 @@
       if (el) copyText(el.textContent || "", actBtn.dataset.label || "value");
     } else if (act === "toggle-pw") {
       const inp = $(actBtn.dataset.target);
-      if (inp) {
-        const show = inp.type === "password";
-        inp.type = show ? "text" : "password";
-        actBtn.textContent = show ? "Hide" : "Show";
-      }
+      if (inp) setPwVisible(inp, inp.type === "password");
     } else if (act === "gen-pw") {
       const inp = $(actBtn.dataset.target);
       if (inp) {
         const pw = genPassword(24);
         inp.value = pw;
-        inp.type = "text";
+        setPwVisible(inp, true);
         copyText(pw, "generated 24-char password");
       }
     } else if (act === "open-panel") {
@@ -2223,7 +2397,7 @@
         $("tr-in").focus();
       }
     } else if (act === "transit-rotate") {
-      rotateTransitKey(actBtn.dataset.name);
+      rotateTransitKey(actBtn.dataset.name, actBtn);
     } else if (act === "pki-revoke") {
       revokeCert(actBtn.dataset.serial, actBtn);
     } else if (act === "tok-revoke") {
