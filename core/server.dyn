@@ -10,6 +10,7 @@
 
 use kit "../deps/kit"
 use "core/bytes"
+use "core/crypto/hmac"
 use "core/fmt"
 use "core/io"
 use "core/parse"
@@ -24,6 +25,7 @@ use "std/net/http"
 use "std/net/http/evented"
 use "std/net/socket"
 use "std/process/signal"
+use tasks "std/thread/pool"
 use "std/thread/posix"
 use sq "vendor/sqlite"
 
@@ -32,6 +34,52 @@ pub struct DialServerConfig {
   port: u16,
   enable_ui: bool,
   audit_webhook: str,
+}
+
+const AuthDeniedAuditWindowSecs: i64 = 10
+const AuthDeniedAuditMaxPerWindow: u64 = 10
+const MetricsCacheTtlSecs: i64 = 15
+const VaultListDefaultLimit: i64 = 500
+
+// Lock-free fixed-window rate limiter for unauthenticated `auth_denied` audit writes.
+// Packs (window_bucket: 48 bits, count_in_window: 16 bits) into a single AtomicU64 so
+// missing-token floods never serialize on `state_lock` or saturate SQLite WAL fsyncs.
+pub struct AuthAuditLimiter {
+  state: atomic.AtomicU64,
+  suppressed: atomic.AtomicU64,
+}
+
+pub fn auth_audit_limiter_allow(lim: *AuthAuditLimiter, now_secs: i64) bool {
+  bucket: u64 = if now_secs > 0 { #cast(u64, now_secs / AuthDeniedAuditWindowSecs) } else { 0 }
+  bucket = bucket & 0x0000ffffffffffff
+  for {
+    cur := atomic.load_u64(&lim.state, atomic.Acquire)
+    cur_bucket := cur >> 16
+    cur_count := cur & 0xffff
+    if cur_bucket == bucket {
+      if cur_count >= AuthDeniedAuditMaxPerWindow {
+        _ = atomic.fetch_add_u64(&lim.suppressed, 1, atomic.Relaxed)
+        return false
+      }
+      next := (bucket << 16) | (cur_count + 1)
+      if atomic.compare_exchange_u64(&lim.state, cur, next, atomic.AcqRel) {
+        return true
+      }
+    } else {
+      next := (bucket << 16) | 1
+      if atomic.compare_exchange_u64(&lim.state, cur, next, atomic.AcqRel) {
+        return true
+      }
+    }
+  }
+}
+
+struct MetricsCache {
+  valid: bool,
+  refreshed_at: i64,
+  kv_count: i64,
+  transit_count: i64,
+  cert_count: i64,
 }
 
 nocopy struct DialServerState {
@@ -45,6 +93,8 @@ nocopy struct DialServerState {
   unseal_prog_atomic: atomic.AtomicU32,
   unseal_failures: u32,
   unseal_cooldown_until: i64,
+  auth_audit_limiter: AuthAuditLimiter,
+  metrics_cache: MetricsCache,
   gate: sq.Gate,
 }
 
@@ -169,23 +219,73 @@ struct AuthOutcome {
   token: TokenRecord,
 }
 
-fn authorize_locked(req: *const http.Request, store: *DialStore, cap: str, path: str) AuthOutcome in region {
-  if store.sealed { return .{ status: 503, msg: "vault is sealed" } }
+fn authorize_locked(req: *const http.Request, st: *DialServerState, cap: str, path: str) AuthOutcome in region {
+  if st.store.sealed { return .{ status: 503, msg: "vault is sealed" } }
   raw := extract_req_token(req)
   if raw.len == 0 {
-    record_audit(store, "anonymous", "auth_denied", path, "denied", "missing token") catch {}
+    if auth_audit_limiter_allow(&st.auth_audit_limiter, now_unix_secs()) {
+      record_audit(st.store, "anonymous", "auth_denied", path, "denied", "missing token") catch {}
+    }
     return .{ status: 401, msg: "unauthorized" }
   }
-  chk := check_token_authorized(store, raw, cap, path) catch {
-    if store.sealed { return .{ status: 503, msg: "vault is sealed" } }
+  chk := check_token_authorized(st.store, raw, cap, path) catch {
+    if st.store.sealed { return .{ status: 503, msg: "vault is sealed" } }
     return .{ status: 401, msg: "unauthorized" }
   }
   if !chk.authenticated {
-    record_audit(store, "anonymous", "auth_denied", path, "denied", "invalid or expired token") catch {}
+    if auth_audit_limiter_allow(&st.auth_audit_limiter, now_unix_secs()) {
+      record_audit(st.store, "anonymous", "auth_denied", path, "denied", "invalid or expired token") catch {}
+    }
     return .{ status: 401, msg: "unauthorized" }
   }
   if !chk.authorized {
-    record_audit(store, chk.token.subject, "policy_denied", path, "denied", cap) catch {}
+    record_audit(st.store, chk.token.subject, "policy_denied", path, "denied", cap) catch {}
+    return .{ status: 403, msg: "forbidden: token policy does not allow this operation" }
+  }
+  return .{ status: 200, token: chk.token }
+}
+
+// Authorizes `req` for `(cap, path)` while keeping missing-token floods and token SHA-256
+// hashing outside `state_lock`. Returns `status == 200` with `state_lock` HELD; any non-200
+// outcome returns with `state_lock` UNLOCKED.
+fn lock_and_authorize(req: *const http.Request, st: *DialServerState, cap: str, path: str) AuthOutcome in region {
+  if store_is_sealed(st.store) { return .{ status: 503, msg: "vault is sealed" } }
+  raw := extract_req_token(req)
+  if raw.len == 0 {
+    if auth_audit_limiter_allow(&st.auth_audit_limiter, now_unix_secs()) {
+      state_lock(st)
+      if st.store.sealed {
+        state_unlock(st)
+        return .{ status: 503, msg: "vault is sealed" }
+      }
+      record_audit(st.store, "anonymous", "auth_denied", path, "denied", "missing token") catch {}
+      state_unlock(st)
+    }
+    return .{ status: 401, msg: "unauthorized" }
+  }
+  th_buf: [64]u8
+  th := sha256_hex_into(&th_buf, raw)
+  state_lock(st)
+  if st.store.sealed {
+    state_unlock(st)
+    return .{ status: 503, msg: "vault is sealed" }
+  }
+  chk := check_token_authorized_hash(st.store, th, cap, path) catch {
+    sealed := st.store.sealed
+    state_unlock(st)
+    if sealed { return .{ status: 503, msg: "vault is sealed" } }
+    return .{ status: 401, msg: "unauthorized" }
+  }
+  if !chk.authenticated {
+    if auth_audit_limiter_allow(&st.auth_audit_limiter, now_unix_secs()) {
+      record_audit(st.store, "anonymous", "auth_denied", path, "denied", "invalid or expired token") catch {}
+    }
+    state_unlock(st)
+    return .{ status: 401, msg: "unauthorized" }
+  }
+  if !chk.authorized {
+    record_audit(st.store, chk.token.subject, "policy_denied", path, "denied", cap) catch {}
+    state_unlock(st)
     return .{ status: 403, msg: "forbidden: token policy does not allow this operation" }
   }
   return .{ status: 200, token: chk.token }
@@ -202,7 +302,7 @@ fn extract_req_token(req: *const http.Request) str {
 
 // HTTP status for a store error. A store that is sealed answers 503 whatever the error.
 fn store_err_status(store: *const DialStore, err: io.IoErr) u16 {
-  if store.sealed { return 503 }
+  if store_is_sealed(store) { return 503 }
   return case err {
     .NotFound => 404
     .PermissionDenied => 403
@@ -535,6 +635,7 @@ fn h_unseal(res: *http.Response, req: *const http.Request, st: *DialServerState)
       }
       st.unseal_failures = 0
       st.unseal_cooldown_until = 0
+      st.metrics_cache.valid = false
       state_unlock(st)
       try send_json(res, 200, strings.format("{{\"sealed\":false,\"threshold\":{},\"unseal_progress\":{}}}", thr, thr))
       return
@@ -556,13 +657,14 @@ fn h_seal(res: *http.Response, req: *const http.Request, st: *DialServerState) !
       try send_json(res, 200, "{\"sealed\":true}")
       return
     }
-    auth := authorize_locked(req, st.store, "admin", "sys/seal")
+    auth := authorize_locked(req, st, "admin", "sys/seal")
     if auth.status != 200 {
       state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
     seal_vault(st.store)
+    st.metrics_cache.valid = false
     state_unlock(st)
     try send_json(res, 200, "{\"sealed\":true}")
   }
@@ -570,26 +672,73 @@ fn h_seal(res: *http.Response, req: *const http.Request, st: *DialServerState) !
 
 fn h_metrics(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(block: 64 * 1024) {
+    if store_is_sealed(st.store) {
+      try send_json_err(res, 503, "vault is sealed")
+      return
+    }
+    raw := extract_req_token(req)
+    if raw.len == 0 {
+      if auth_audit_limiter_allow(&st.auth_audit_limiter, now_unix_secs()) {
+        state_lock(st)
+        if st.store.sealed {
+          state_unlock(st)
+          try send_json_err(res, 503, "vault is sealed")
+          return
+        }
+        record_audit(st.store, "anonymous", "auth_denied", "metrics", "denied", "missing token") catch {}
+        state_unlock(st)
+      }
+      try send_json_err(res, 401, "unauthorized")
+      return
+    }
+    th_buf: [64]u8
+    th := sha256_hex_into(&th_buf, raw)
+
     state_lock(st)
     if st.store.sealed {
       state_unlock(st)
       try send_json_err(res, 503, "vault is sealed")
       return
     }
-    auth := authorize_locked(req, st.store, "audit", "metrics")
-    if auth.status != 200 {
-      // Also allow read-capable tokens for scraping metrics.
-      chk := check_token_authorized(st.store, extract_req_token(req), "read", "metrics") catch .{}
-      if !chk.authenticated || !chk.authorized {
-        state_unlock(st)
-        try send_json_err(res, auth.status, auth.msg)
-        return
+    // Single token lookup checking both `audit` and `read` so read-capable Prometheus scrapers
+    // never emit spurious `policy_denied` audit writes.
+    chk := check_token_authorized_hash(st.store, th, "audit", "metrics") catch {
+      sealed := st.store.sealed
+      state_unlock(st)
+      if sealed {
+        try send_json_err(res, 503, "vault is sealed")
+      } else {
+        try send_json_err(res, 401, "unauthorized")
       }
+      return
+    }
+    if !chk.authenticated {
+      if auth_audit_limiter_allow(&st.auth_audit_limiter, now_unix_secs()) {
+        record_audit(st.store, "anonymous", "auth_denied", "metrics", "denied", "invalid or expired token") catch {}
+      }
+      state_unlock(st)
+      try send_json_err(res, 401, "unauthorized")
+      return
+    }
+    allowed := chk.authorized || policy_allows(chk.token.policies, "read", "metrics")
+    if !allowed {
+      record_audit(st.store, chk.token.subject, "policy_denied", "metrics", "denied", "audit") catch {}
+      state_unlock(st)
+      try send_json_err(res, 403, "forbidden: token policy does not allow this operation")
+      return
     }
     sealed_i: i64 = if st.store.sealed { 1 } else { 0 }
-    kv_n := kv_count(st.store) catch 0
-    tk_n := transit_count_keys(st.store) catch 0
-    cert_n := pki_count_certs(st.store) catch 0
+    now := now_unix_secs()
+    if !st.metrics_cache.valid || now - st.metrics_cache.refreshed_at >= MetricsCacheTtlSecs {
+      st.metrics_cache.kv_count = kv_count(st.store) catch 0
+      st.metrics_cache.transit_count = transit_count_keys(st.store) catch 0
+      st.metrics_cache.cert_count = pki_count_certs(st.store) catch 0
+      st.metrics_cache.refreshed_at = now
+      st.metrics_cache.valid = true
+    }
+    kv_n := st.metrics_cache.kv_count
+    tk_n := st.metrics_cache.transit_count
+    cert_n := st.metrics_cache.cert_count
     wh_sent := atomic.load_u64(&st.store.webhook_sent, atomic.Relaxed)
     wh_fail := atomic.load_u64(&st.store.webhook_failed, atomic.Relaxed)
     wh_drop := atomic.load_u64(&st.store.webhook_dropped, atomic.Relaxed)
@@ -651,10 +800,8 @@ fn h_kv_list(res: *http.Response, req: *const http.Request, st: *DialServerState
       lp_buf[ns.len] = '/'
       list_path = #cast(str, lp_buf[..ns.len + 1])
     }
-    state_lock(st)
-    auth := authorize_locked(req, st.store, list_cap, list_path)
+    auth := lock_and_authorize(req, st, list_cap, list_path)
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
@@ -712,10 +859,8 @@ fn h_kv_get(res: *http.Response, req: *const http.Request, st: *DialServerState)
     }
     fp_buf: [1024]u8
     full_p := kv_full_path_into(&fp_buf, ns, path) catch strings.format("{}/{}", ns, path)
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "read", full_p)
+    auth := lock_and_authorize(req, st, "read", full_p)
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
@@ -765,10 +910,8 @@ fn h_kv_versions(res: *http.Response, req: *const http.Request, st: *DialServerS
     }
     fp_buf: [1024]u8
     full_p := kv_full_path_into(&fp_buf, ns, path) catch strings.format("{}/{}", ns, path)
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "read", full_p)
+    auth := lock_and_authorize(req, st, "read", full_p)
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
@@ -840,22 +983,42 @@ fn h_kv_put(res: *http.Response, req: *const http.Request, st: *DialServerState)
     }
     fp_buf: [1024]u8
     full_p := kv_full_path_into(&fp_buf, ns, path) catch strings.format("{}/{}", ns, path)
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "write", full_p)
+    auth := lock_and_authorize(req, st, "write", full_p)
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
     tok := auth.token
+    sq.begin(st.store.db, .Immediate) catch err {
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to store secret"))
+      return
+    }
     ver := kv_put(st.store, ns, path, val, ttl, tok.subject) catch err {
+      sq.rollback(st.store.db) catch {}
       status := store_err_status(st.store, err)
       state_unlock(st)
       try send_json_err(res, status, store_err_msg(status, "failed to store secret"))
       return
     }
     vbuf: [24]u8
-    record_audit(st.store, tok.subject, "kv_write", full_p, "ok", fmt_ver_into(&vbuf, ver)) catch {}
+    ver_det := fmt_ver_into(&vbuf, ver)
+    staged := stage_audit_in_tx(st.store, tok.subject, "kv_write", full_p, "ok", ver_det) catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to store secret"))
+      return
+    }
+    sq.commit(st.store.db) catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to store secret"))
+      return
+    }
+    finish_staged_audit(st.store, &staged, tok.subject, "kv_write", full_p, "ok", ver_det)
     state_unlock(st)
     w := json.region_writer(256)
     json.object_begin(&w)
@@ -886,22 +1049,41 @@ fn h_kv_delete(res: *http.Response, req: *const http.Request, st: *DialServerSta
     }
     fp_buf: [1024]u8
     full_p := kv_full_path_into(&fp_buf, ns, path) catch strings.format("{}/{}", ns, path)
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "write", full_p)
+    auth := lock_and_authorize(req, st, "write", full_p)
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
     tok := auth.token
+    sq.begin(st.store.db, .Immediate) catch err {
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to delete secret"))
+      return
+    }
     kv_delete(st.store, ns, path) catch err {
+      sq.rollback(st.store.db) catch {}
       status := store_err_status(st.store, err)
       state_unlock(st)
       msg := if status == 404 { "secret not found" } else { store_err_msg(status, "failed to delete secret") }
       try send_json_err(res, status, msg)
       return
     }
-    record_audit(st.store, tok.subject, "kv_delete", full_p, "ok", "deleted") catch {}
+    staged := stage_audit_in_tx(st.store, tok.subject, "kv_delete", full_p, "ok", "deleted") catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to delete secret"))
+      return
+    }
+    sq.commit(st.store.db) catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to delete secret"))
+      return
+    }
+    finish_staged_audit(st.store, &staged, tok.subject, "kv_delete", full_p, "ok", "deleted")
     state_unlock(st)
     try send_json(res, 200, "{\"ok\":true}")
   }
@@ -919,10 +1101,8 @@ fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *DialServerS
       try send_json_err(res, 400, "'offset' must be a non-negative integer")
       return
     }
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "admin", "auth/tokens")
+    auth := lock_and_authorize(req, st, "admin", "auth/tokens")
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
@@ -977,40 +1157,62 @@ fn h_token_create(res: *http.Response, req: *const http.Request, st: *DialServer
     // No subject given: the token gets one of its own, so it shares nothing (personal vault
     // items are owned by subject) with any other token.
     if subj.len == 0 { subj = strings.format("tok-{}", tid) }
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "admin", "auth/token/create")
+    auth := lock_and_authorize(req, st, "admin", "auth/token/create")
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
     tok := auth.token
+    sq.begin(st.store.db, .Immediate) catch err {
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json(res, status, json_err(store_err_msg(status, "failed to create token")))
+      return
+    }
     // Tokens with the same subject share its personal vault items, so that takes an explicit opt-in.
     if !shared {
       in_use := subject_in_use(st.store, subj) catch err {
+        sq.rollback(st.store.db) catch {}
         status := store_err_status(st.store, err)
         state_unlock(st)
         try send_json(res, status, json_err(store_err_msg(status, "failed to check the subject")))
         return
       }
       if in_use {
+        sq.rollback(st.store.db) catch {}
         state_unlock(st)
         try send_json(res, 409, json_err(strings.format("subject '{}' is held by another active token; tokens sharing a subject share its personal vault items, so send \"shared_subject\": true to allow it", subj)))
         return
       }
     }
     raw := mint_bearer_token(&st.store.master_key, tid, subj) catch {
+      sq.rollback(st.store.db) catch {}
       state_unlock(st)
       try send_json(res, 500, json_err("random number generator failed"))
       return
     }
     _ = create_token_raw(st.store, tid, subj, pols, raw, ttl) catch err {
+      sq.rollback(st.store.db) catch {}
       status := store_err_status(st.store, err)
       state_unlock(st)
       try send_json(res, status, json_err(store_err_msg(status, "failed to create token")))
       return
     }
-    record_audit(st.store, tok.subject, "token_create", subj, "ok", pols) catch {}
+    staged := stage_audit_in_tx(st.store, tok.subject, "token_create", subj, "ok", pols) catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json(res, status, json_err(store_err_msg(status, "failed to create token")))
+      return
+    }
+    sq.commit(st.store.db) catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json(res, status, json_err(store_err_msg(status, "failed to create token")))
+      return
+    }
+    finish_staged_audit(st.store, &staged, tok.subject, "token_create", subj, "ok", pols)
     state_unlock(st)
     try send_json(res, 200, strings.format("{{\"id\":{},\"subject\":{},\"policies\":{},\"token\":{}}}", json.write_string(tid), json.write_string(subj), json.write_string(pols), json.write_string(raw)))
   }
@@ -1027,22 +1229,41 @@ fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *DialServer
       try send_json_err(res, 400, "missing token 'id'")
       return
     }
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "admin", "auth/token/revoke")
+    auth := lock_and_authorize(req, st, "admin", "auth/token/revoke")
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
     tok := auth.token
+    sq.begin(st.store.db, .Immediate) catch err {
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json(res, status, json_err(store_err_msg(status, "failed to revoke token")))
+      return
+    }
     revoke_token_by_id(st.store, tid) catch err {
+      sq.rollback(st.store.db) catch {}
       status := store_err_status(st.store, err)
       state_unlock(st)
       msg := if status == 404 { "token not found" } else { store_err_msg(status, "failed to revoke token") }
       try send_json(res, status, json_err(msg))
       return
     }
-    record_audit(st.store, tok.subject, "token_revoke", tid, "ok", "revoked") catch {}
+    staged := stage_audit_in_tx(st.store, tok.subject, "token_revoke", tid, "ok", "revoked") catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json(res, status, json_err(store_err_msg(status, "failed to revoke token")))
+      return
+    }
+    sq.commit(st.store.db) catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json(res, status, json_err(store_err_msg(status, "failed to revoke token")))
+      return
+    }
+    finish_staged_audit(st.store, &staged, tok.subject, "token_revoke", tid, "ok", "revoked")
     state_unlock(st)
     try send_json(res, 200, "{\"ok\":true}")
   }
@@ -1093,6 +1314,39 @@ pub fn audit_verify_json(vr: *const AuditVerifyResult) str in region {
   )
 }
 
+struct AuditVerifyJob {
+  db_path: [512]u8,
+  db_path_len: usize,
+  hk: hmac.Sha256Key,
+  keyed: bool,
+  audit_pinned: bool,
+  http_status: u16,
+  resp_buf: [1024]u8,
+  resp_len: usize,
+}
+
+fn audit_verify_job_work(job: *AuditVerifyJob) {
+  defer { job.hk = hmac.Sha256Key{} }
+  region work(block: 64 * 1024) {
+    db_path := #cast(str, job.db_path[..job.db_path_len])
+    vr := verify_audit_chain_snapshot(db_path, job.keyed, &job.hk, job.audit_pinned)
+    job.http_status = if vr.ok { 200 } else { 409 }
+    body := audit_verify_json(&vr)
+    if body.len <= job.resp_buf.len {
+      _ = slice.copy(job.resp_buf[..body.len], body)
+      job.resp_len = body.len
+    } else {
+      fallback := if vr.ok { "{\"ok\":true}" } else { "{\"ok\":false,\"error\":\"audit verification failed\"}" }
+      _ = slice.copy(job.resp_buf[..fallback.len], fallback)
+      job.resp_len = fallback.len
+    }
+  }
+}
+
+fn audit_verify_job_finish(res: *http.Response, _req: *const http.Request, job: *AuditVerifyJob) !io.IoErr {
+  try send_json(res, job.http_status, #cast(str, job.resp_buf[..job.resp_len]))
+}
+
 fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(block: 64 * 1024) {
     p := req.path
@@ -1107,10 +1361,8 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
         try send_json_err(res, 400, "'before_id' must be a non-negative integer")
         return
       }
-      state_lock(st)
-      auth := authorize_locked(req, st.store, "audit", "audit")
+      auth := lock_and_authorize(req, st, "audit", "audit")
       if auth.status != 200 {
-        state_unlock(st)
         try send_json_err(res, auth.status, auth.msg)
         return
       }
@@ -1143,11 +1395,59 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       return
     }
     if p == "/v1/audit/verify" && req.method == "GET" {
-      state_lock(st)
-      auth := authorize_locked(req, st.store, "audit", "audit")
+      auth := lock_and_authorize(req, st, "audit", "audit")
       if auth.status != 200 {
-        state_unlock(st)
         try send_json_err(res, auth.status, auth.msg)
+        return
+      }
+      keyed := !st.store.sealed
+      hk: hmac.Sha256Key
+      if keyed { hk = audit_hmac_key_for(st.store) }
+      defer { hk = hmac.Sha256Key{} }
+      audit_pinned := st.store.audit_pinned
+      db_path: str = ""
+      in st.store.mem {
+        if st.store.db_path.len > 0 {
+          in req_mem {
+            db_path = #clone(st.store.db_path)
+          }
+        }
+      }
+      if db_path.len > 0 && db_path != ":memory:" {
+        // Release global state_lock before running the O(N) HMAC scan on a dedicated
+        // read-only SQLite WAL snapshot connection (offloaded to the worker pool when available).
+        state_unlock(st)
+        if db_path.len <= 512 {
+          job := evented.job<AuditVerifyJob>(res)
+          if job != nil {
+            _ = slice.copy(job.db_path[..db_path.len], db_path)
+            job.db_path_len = db_path.len
+            job.hk = hk
+            job.keyed = keyed
+            job.audit_pinned = audit_pinned
+            run_ok := true
+            run_busy := false
+            evented.run(res, job, audit_verify_job_work, audit_verify_job_finish) catch err {
+              job.hk = hmac.Sha256Key{}
+              run_ok = false
+              if err == .Capacity { run_busy = true }
+            }
+            if run_ok {
+              hk = hmac.Sha256Key{}
+              return
+            }
+            if run_busy {
+              try send_json_err(res, 503, "audit verification busy; retry shortly")
+              return
+            }
+          }
+        }
+        vr := verify_audit_chain_snapshot(db_path, keyed, &hk, audit_pinned)
+        if !vr.ok {
+          try send_json(res, 409, audit_verify_json(&vr))
+          return
+        }
+        try send_json(res, 200, audit_verify_json(&vr))
         return
       }
       vr := verify_audit_chain(st.store)
@@ -1162,18 +1462,17 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
 
     // Personal Password & 2FA TOTP Vault endpoints
     if p == "/v1/vault/items" && req.method == "GET" {
-      limit := query_opt_i64(req, "limit", 0, 0, 10000) catch {
+      limit := query_opt_i64(req, "limit", VaultListDefaultLimit, 0, 10000) catch {
         try send_json_err(res, 400, "'limit' must be an integer from 0 to 10000")
         return
       }
+      eff_limit := if limit <= 0 { VaultListDefaultLimit } else { limit }
       offset := query_opt_i64(req, "offset", 0, 0, 10000000) catch {
         try send_json_err(res, 400, "'offset' must be a non-negative integer")
         return
       }
-      state_lock(st)
-      auth := authorize_locked(req, st.store, "read", "vault")
+      auth := lock_and_authorize(req, st, "read", "vault")
       if auth.status != 200 {
-        state_unlock(st)
         try send_json_err(res, auth.status, auth.msg)
         return
       }
@@ -1184,12 +1483,23 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
         return
       }
       see_all := policy_allows(tok.policies, "admin", "vault")
-      items := vault_list_items_paged(st.store, tok.subject, see_all, false, limit, offset) catch err {
+      raw_rows := vault_list_raw_items_paged(st.store, tok.subject, see_all, eff_limit, offset) catch err {
         status := store_err_status(st.store, err)
         state_unlock(st)
         try send_json_err(res, status, store_err_msg(status, "failed to read vault items"))
         return
       }
+      mk := st.store.master_key
+      defer zero_bytes(mk[..])
+      state_unlock(st)
+
+      // Perform per-row AEAD decryption/verification outside the global store lock.
+      items := vault_decrypt_raw_items(&mk, raw_rows, false) catch {
+        zero_bytes(mk[..])
+        try send_json_err(res, 500, "failed to read vault items")
+        return
+      }
+      zero_bytes(mk[..])
       has_totp := false
       for it in items {
         if it.totp_secret.len > 0 {
@@ -1198,9 +1508,10 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
         }
       }
       if has_totp {
+        state_lock(st)
         record_audit(st.store, tok.subject, "vault_list", "vault", "ok", "totp") catch {}
+        state_unlock(st)
       }
-      state_unlock(st)
       now := now_unix_secs()
       tcode_buf: [8]u8
       w := json.region_writer(items.len * 240 + 32)
@@ -1260,10 +1571,8 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
         try send_json(res, 400, json_err("missing title"))
         return
       }
-      state_lock(st)
-      auth := authorize_locked(req, st.store, "write", "vault")
+      auth := lock_and_authorize(req, st, "write", "vault")
       if auth.status != 200 {
-        state_unlock(st)
         try send_json_err(res, auth.status, auth.msg)
         return
       }
@@ -1275,14 +1584,35 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       }
       rec.owner = tok.subject
       see_all := policy_allows(tok.policies, "admin", "vault")
+      sq.begin(st.store.db, .Immediate) catch err {
+        status := store_err_status(st.store, err)
+        state_unlock(st)
+        try send_json(res, status, json_err(store_err_msg(status, "write failed")))
+        return
+      }
       id := vault_upsert_item(st.store, &rec, see_all) catch err {
+        sq.rollback(st.store.db) catch {}
         status := store_err_status(st.store, err)
         state_unlock(st)
         msg := if status == 403 { "item belongs to another owner" } else { "write failed" }
         try send_json(res, status, json_err(store_err_msg(status, msg)))
         return
       }
-      record_audit(st.store, tok.subject, "vault_upsert", id, "ok", rec.title) catch {}
+      staged := stage_audit_in_tx(st.store, tok.subject, "vault_upsert", id, "ok", rec.title) catch err {
+        sq.rollback(st.store.db) catch {}
+        status := store_err_status(st.store, err)
+        state_unlock(st)
+        try send_json(res, status, json_err(store_err_msg(status, "write failed")))
+        return
+      }
+      sq.commit(st.store.db) catch err {
+        sq.rollback(st.store.db) catch {}
+        status := store_err_status(st.store, err)
+        state_unlock(st)
+        try send_json(res, status, json_err(store_err_msg(status, "write failed")))
+        return
+      }
+      finish_staged_audit(st.store, &staged, tok.subject, "vault_upsert", id, "ok", rec.title)
       state_unlock(st)
       try send_json(res, 200, strings.format("{{\"ok\":true,\"id\":{}}}", json.write_string(id)))
       return
@@ -1300,10 +1630,8 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
           return
         }
         cap := if del { "write" } else { "read" }
-        state_lock(st)
-        auth := authorize_locked(req, st.store, cap, "vault")
+        auth := lock_and_authorize(req, st, cap, "vault")
         if auth.status != 200 {
-          state_unlock(st)
           try send_json_err(res, auth.status, auth.msg)
           return
         }
@@ -1315,13 +1643,34 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
         }
         see_all := policy_allows(tok.policies, "admin", "vault")
         if del {
+          sq.begin(st.store.db, .Immediate) catch err {
+            status := store_err_status(st.store, err)
+            state_unlock(st)
+            try send_json(res, status, json_err(store_err_msg(status, "delete failed")))
+            return
+          }
           vault_delete_item(st.store, id, tok.subject, see_all) catch err {
+            sq.rollback(st.store.db) catch {}
             status := store_err_status(st.store, err)
             state_unlock(st)
             try send_json(res, status, json_err(store_err_msg(status, "item not found")))
             return
           }
-          record_audit(st.store, tok.subject, "vault_delete", id, "ok", "deleted") catch {}
+          staged := stage_audit_in_tx(st.store, tok.subject, "vault_delete", id, "ok", "deleted") catch err {
+            sq.rollback(st.store.db) catch {}
+            status := store_err_status(st.store, err)
+            state_unlock(st)
+            try send_json(res, status, json_err(store_err_msg(status, "delete failed")))
+            return
+          }
+          sq.commit(st.store.db) catch err {
+            sq.rollback(st.store.db) catch {}
+            status := store_err_status(st.store, err)
+            state_unlock(st)
+            try send_json(res, status, json_err(store_err_msg(status, "delete failed")))
+            return
+          }
+          finish_staged_audit(st.store, &staged, tok.subject, "vault_delete", id, "ok", "deleted")
           state_unlock(st)
           try send_json(res, 200, "{\"ok\":true}")
           return
@@ -1453,7 +1802,18 @@ pub fn serve_dial(store: *DialStore, cfg: *const DialServerConfig) !io.IoErr {
   defer net.listener_close(&listener)
 
   region {
-    try evented.start(workers[..], &listener, ecfg, dial_dispatch, &router)
+    verify_pool := try tasks.open(tasks.Options{
+      workers: 2,
+      capacity: 16,
+      stack_size: 256 * 1024,
+      spawner: &spawner,
+    })
+    defer { tasks.stop(verify_pool) catch {} }
+    run_cfg := ecfg
+    run_cfg.pool = verify_pool
+    run_cfg.job_size = #sizeof(AuditVerifyJob)
+
+    try evented.start(workers[..], &listener, run_cfg, dial_dispatch, &router)
     actual_port := evented.local_port(workers[..])
     console.println("dial server listening on http://{}:{} (sealed={}, ui={})", cfg.bind_addr, actual_port, store.sealed, cfg.enable_ui)
     if cfg.bind_addr != "127.0.0.1" && cfg.bind_addr != "localhost" {

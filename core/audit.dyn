@@ -8,6 +8,7 @@ use "core/fmt"
 use "core/io"
 use "core/slice"
 use atomic "core/sync/atomic"
+use cffi "heap/c"
 use hex_enc "heap/encoding/hex"
 use json "heap/encoding/json"
 use "heap/strings"
@@ -386,19 +387,23 @@ struct AuditHead {
   mac: str,
 }
 
-fn table_exists(store: *const DialStore, name: str) bool!io.IoErr {
-  q := try sq.prepare_str(store.db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+fn table_exists_db(db: sq.Database, name: str) bool!io.IoErr {
+  q := try sq.prepare_str(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
   defer sq.finalize(&q.statement)
   try sq.bind_str(&q.statement, 1, name)
   return try sq.next(&q.statement)
 }
 
-fn load_audit_head(store: *const DialStore) AuditHead!io.IoErr in region {
+fn table_exists(store: *const DialStore, name: str) bool!io.IoErr {
+  return try table_exists_db(store.db, name)
+}
+
+fn load_audit_head_db(db: sq.Database, head_table_known: bool, head_table_exists: bool) AuditHead!io.IoErr in region {
   // A database an earlier release wrote, opened read-only, has no audit_head table yet.
-  if !(store.audit_head_table_known && store.audit_head_table_exists) {
-    if !(try table_exists(store, "audit_head")) { return .{} }
+  if !(head_table_known && head_table_exists) {
+    if !(try table_exists_db(db, "audit_head")) { return .{} }
   }
-  q := try sq.prepare_str(store.db, "SELECT last_id, last_hash, entry_count, mac FROM audit_head WHERE id = 1")
+  q := try sq.prepare_str(db, "SELECT last_id, last_hash, entry_count, mac FROM audit_head WHERE id = 1")
   defer sq.finalize(&q.statement)
   if !(try sq.next(&q.statement)) { return .{} }
   return .{
@@ -408,6 +413,10 @@ fn load_audit_head(store: *const DialStore) AuditHead!io.IoErr in region {
     count: sq.integer(&q.statement, 2),
     mac: sq.text_str(&q.statement, 3),
   }
+}
+
+fn load_audit_head(store: *const DialStore) AuditHead!io.IoErr in region {
+  return try load_audit_head_db(store.db, store.audit_head_table_known, store.audit_head_table_exists)
 }
 
 fn audit_has_v2_rows(store: *const DialStore) bool!io.IoErr {
@@ -426,6 +435,22 @@ fn audit_append_into(
   outcome: str,
   detail: str,
   ts: i64,
+) str!io.IoErr {
+  wrote := false
+  return try audit_append_into_tracked(eh_dst, store, key, subject, action, path, outcome, detail, ts, &wrote)
+}
+
+fn audit_append_into_tracked(
+  eh_dst: *[67]u8,
+  store: *DialStore,
+  key: *const hmac.Sha256Key,
+  subject: str,
+  action: str,
+  path: str,
+  outcome: str,
+  detail: str,
+  ts: i64,
+  wrote_row: *bool,
 ) str!io.IoErr {
   head_found := false
   head_last_id: i64 = 0
@@ -539,6 +564,7 @@ fn audit_append_into(
   try sq.bind_i64(ins, 7, ts)
   try sq.bind_str(ins, 8, prev_hash)
   try sq.bind_str(ins, 9, eh)
+  wrote_row.* = true
   _ = try sq.step(ins)
 
   new_count := count + 1
@@ -587,6 +613,65 @@ pub fn record_audit(store: *DialStore, subject: str, action: str, path: str, out
   if store.audit_webhook_url.len > 0 {
     emit_audit_webhook(store, subject, action, path, outcome, detail, eh, ts)
   }
+}
+
+pub struct StagedAudit {
+  emit_webhook: bool,
+  ts: i64,
+  eh_buf: [67]u8,
+  eh_len: usize,
+}
+
+// Appends an audit entry inside an already-open SQLite transaction on `store.db` so a data
+// mutation and its audit record share one WAL commit. If the audit chain refuses the entry
+// before writing (missing/forged head), this returns cleanly so the outer mutation preserves
+// `record_audit(...) catch {}` semantics while still emitting the SIEM webhook after commit.
+// Any SQLite write error after inserting fails so the caller rolls back the whole transaction.
+pub fn stage_audit_in_tx(
+  store: *DialStore,
+  subject: str,
+  action: str,
+  path: str,
+  outcome: str,
+  detail: str,
+) StagedAudit!io.IoErr {
+  ts := now_unix_secs()
+  out := StagedAudit{ ts: ts }
+  if store.sealed {
+    out.emit_webhook = store.audit_webhook_url.len > 0
+    return out
+  }
+  hk := audit_hmac_key_for(store)
+  wrote := false
+  eh := audit_append_into_tracked(&out.eh_buf, store, &hk, subject, action, path, outcome, detail, ts, &wrote) catch err {
+    if !wrote {
+      case err {
+        .PermissionDenied => {
+          out.emit_webhook = store.audit_webhook_url.len > 0
+          return out
+        }
+        _ => {}
+      }
+    }
+    fail err
+  }
+  out.eh_len = eh.len
+  out.emit_webhook = store.audit_webhook_url.len > 0
+  return out
+}
+
+pub fn finish_staged_audit(
+  store: *DialStore,
+  staged: *const StagedAudit,
+  subject: str,
+  action: str,
+  path: str,
+  outcome: str,
+  detail: str,
+) {
+  if !staged.emit_webhook { return }
+  eh := #cast(str, staged.eh_buf[..staged.eh_len])
+  emit_audit_webhook(store, subject, action, path, outcome, detail, eh, staged.ts)
 }
 
 pub fn list_audit(store: *const DialStore, limit: i64) []AuditRecord!io.IoErr in region {
@@ -638,23 +723,27 @@ fn audit_broken(mode: str, checked: usize, id: i64, msg: str) AuditVerifyResult 
   return .{ ok: false, checked: checked, broken_id: id, error: msg, mode: mode }
 }
 
-// Verifies the audit chain. Unsealed, it checks every link, every entry MAC and the
-// MACed head (mode "full"). Sealed, there is no key, so it checks the links, the legacy
-// hashes and that the head matches the last row, but not the MACs (mode "structure"),
-// and says so in `note`.
-pub fn verify_audit_chain(store: *const DialStore) AuditVerifyResult in region {
-  keyed := !store.sealed
+// Verifies the audit chain on `db` (which may be the live connection or a dedicated
+// read-only WAL snapshot connection). Unsealed (`keyed`), it checks every link, every
+// entry MAC and the MACed head (mode "full"). Sealed, it checks links, legacy hashes
+// and head position only (mode "structure").
+fn verify_audit_chain_on_db(
+  db: sq.Database,
+  head_table_known: bool,
+  head_table_exists: bool,
+  keyed: bool,
+  hk: *const hmac.Sha256Key,
+  audit_pinned: bool,
+) AuditVerifyResult in region {
   mode := if keyed { "full" } else { "structure" }
-  hk: hmac.Sha256Key
-  if keyed { hk = audit_hmac_key_for(store) }
-  stmt := sq.cached_str(
-    store.stmts,
+  q := sq.prepare_str(
+    db,
     "SELECT id, subject, action, path, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id ASC",
   ) catch {
     return audit_broken(mode, 0, 0, "failed to query audit_log")
   }
-  sq.done(stmt)
-  defer sq.done(stmt)
+  defer sq.finalize(&q.statement)
+  stmt := &q.statement
   prev_buf: [128]u8
   expected_prev: str = "genesis"
   checked: usize = 0
@@ -686,7 +775,7 @@ pub fn verify_audit_chain(store: *const DialStore) AuditVerifyResult in region {
         return audit_broken(mode, checked, id, strings.format("audit entry malformed at id {}", id))
       }
       if keyed {
-        calc := audit_v2_hash_into(&calc_v2, &hk, id, ph, ts, subj, act, path, outc, det)
+        calc := audit_v2_hash_into(&calc_v2, hk, id, ph, ts, subj, act, path, outc, det)
         if !constant_time_equal_str(calc, eh) {
           return audit_broken(mode, checked, id, strings.format("audit entry tampered at id {}: entry MAC mismatch", id))
         }
@@ -712,7 +801,7 @@ pub fn verify_audit_chain(store: *const DialStore) AuditVerifyResult in region {
   }
   head_hash := #clone(expected_prev)
 
-  head := load_audit_head(store) catch {
+  head := load_audit_head_db(db, head_table_known, head_table_exists) catch {
     return audit_broken(mode, checked, last_id, "failed to read audit head")
   }
   head_ok := false
@@ -720,7 +809,7 @@ pub fn verify_audit_chain(store: *const DialStore) AuditVerifyResult in region {
   if head.found {
     if keyed {
       want_buf: [64]u8
-      want := audit_head_mac_into(&want_buf, &hk, head.last_id, head.last_hash, head.count)
+      want := audit_head_mac_into(&want_buf, hk, head.last_id, head.last_hash, head.count)
       if !constant_time_equal_str(want, head.mac) {
         return audit_broken(mode, checked, head.last_id, "audit head tampered: head MAC mismatch")
       }
@@ -735,9 +824,9 @@ pub fn verify_audit_chain(store: *const DialStore) AuditVerifyResult in region {
         strings.format("audit log does not end at its recorded head (head: id {}, {} entries; log: id {}, {} entries): entries were removed or appended", head.last_id, head.count, last_id, checked),
       )
     }
-  } else if seen_v2 || store.audit_pinned {
+  } else if seen_v2 || audit_pinned {
     return audit_broken(mode, checked, last_id, "audit head missing: the chain's authenticated head was deleted")
-  } else if store_has_v2_data(store) catch false {
+  } else if store_has_v2_data_db(db) catch false {
     // Only dial 0.3.0 or later writes dial-v2 data, and it keys the chain first: an
     // unkeyed log beside such data had its keyed rows, head and canary rolled back.
     return audit_broken(mode, checked, last_id, strings.format("audit head missing: {}", UnsealRollbackRefusal))
@@ -757,4 +846,71 @@ pub fn verify_audit_chain(store: *const DialStore) AuditVerifyResult in region {
     head_verified: head_ok,
     note: note,
   }
+}
+
+// Verifies the audit chain. Unsealed, it checks every link, every entry MAC and the
+// MACed head (mode "full"). Sealed, there is no key, so it checks the links, the legacy
+// hashes and that the head matches the last row, but not the MACs (mode "structure"),
+// and says so in `note`.
+pub fn verify_audit_chain(store: *const DialStore) AuditVerifyResult in region {
+  keyed := !store.sealed
+  hk: hmac.Sha256Key
+  if keyed { hk = audit_hmac_key_for(store) }
+  defer { hk = hmac.Sha256Key{} }
+  return verify_audit_chain_on_db(
+    store.db,
+    store.audit_head_table_known,
+    store.audit_head_table_exists,
+    keyed,
+    &hk,
+    store.audit_pinned,
+  )
+}
+
+// Verifies the audit chain on a dedicated read-only SQLite WAL snapshot connection so
+// `GET /v1/audit/verify` never holds `state_lock` or stalls concurrent writers.
+pub fn verify_audit_chain_snapshot(
+  db_path: str,
+  keyed: bool,
+  hk: *const hmac.Sha256Key,
+  audit_pinned: bool,
+) AuditVerifyResult in region {
+  mode := if keyed { "full" } else { "structure" }
+  if db_path.len == 0 || db_path == ":memory:" {
+    return audit_broken(mode, 0, 0, "snapshot verification requires a file-backed database")
+  }
+  raw: rawptr = nil
+  if db_path.len < 1024 {
+    pbuf: [1024]u8
+    cpath := cffi.string_into(pbuf[..], db_path) catch {
+      return audit_broken(mode, 0, 0, "invalid database path")
+    }
+    code := dial_sqlite_open_v2(cpath, &raw, SqliteOpenReadOnly | SqliteOpenNoMutex, nil)
+    if code != 0 {
+      if raw != nil { sq.close(raw) }
+      return audit_broken(mode, 0, 0, "failed to open read-only snapshot connection")
+    }
+  } else {
+    region scratch(block: 64 * 1024) {
+      pbuf := #alloc([]u8, db_path.len + 1)
+      cpath := cffi.string_into(pbuf, db_path) catch {
+        return audit_broken(mode, 0, 0, "invalid database path")
+      }
+      code := dial_sqlite_open_v2(cpath, &raw, SqliteOpenReadOnly | SqliteOpenNoMutex, nil)
+      if code != 0 {
+        if raw != nil { sq.close(raw) }
+        return audit_broken(mode, 0, 0, "failed to open read-only snapshot connection")
+      }
+    }
+  }
+  ro_db: sq.Database = raw
+  defer sq.close(ro_db)
+  sq.busy_timeout(ro_db, 5000) catch {}
+  sq.execute_str(ro_db, "PRAGMA query_only = ON;") catch {}
+  // Hold a single WAL MVCC snapshot across both audit_log and audit_head queries.
+  sq.begin(ro_db, .Deferred) catch {
+    return audit_broken(mode, 0, 0, "failed to begin snapshot read transaction")
+  }
+  defer { sq.rollback(ro_db) catch {} }
+  return verify_audit_chain_on_db(ro_db, false, false, keyed, hk, audit_pinned)
 }

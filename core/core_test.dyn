@@ -8,8 +8,10 @@
 //   - Personal Password + TOTP Vault & Tamper-Evident Keyed Audit Chain
 
 use "core/bytes"
+use "core/crypto/hmac"
 use "core/io"
 use atomic "core/sync/atomic"
+use json "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
 use "std/net"
@@ -17,6 +19,7 @@ use "std/net/http"
 use "std/net/http/evented"
 use "std/net/socket"
 use "std/testing"
+use tasks "std/thread/pool"
 use "std/thread/posix"
 use sq "vendor/sqlite"
 
@@ -459,5 +462,342 @@ fn test_audit_webhook_worker_delivery_and_shutdown() {
     testing.expect(store.webhook_worker == nil, "webhook worker shut down cleanly")
     got := atomic.load_u32(&sink.received, atomic.SeqCst)
     testing.expect(got == 5, "all 5 audit webhooks delivered via persistent background worker")
+  }
+}
+
+fn test_transit_split_resolve_and_crypto_roundtrip() {
+  region {
+    store := fresh_store()
+    defer close_store(&store)
+
+    // Encrypt via split resolve + unlocked crypto helper (auto-creates key).
+    pt_b64 := b64_encode("unlocked-transit-payload")
+    rv_enc := transit_resolve_encrypt_key(&store, "split-aead") catch {
+      testing.expect(false, "transit_resolve_encrypt_key")
+      return
+    }
+    er := transit_encrypt_with_key(&rv_enc, "split-aead", pt_b64) catch {
+      testing.expect(false, "transit_encrypt_with_key")
+      return
+    }
+    transit_zero_resolved(&rv_enc)
+    enc_zero := true
+    for b in rv_enc.ver.key {
+      if b != 0 { enc_zero = false }
+    }
+    testing.expect(enc_zero && er.key_version == 1 && strings.starts_with(er.ciphertext, "vault:v1:"), "split encrypt works and zeroes key")
+
+    // Rotate and rewrap via split helpers.
+    _ = transit_rotate_key(&store, "split-aead") catch .{}
+    rw_keys := transit_resolve_rewrap_keys(&store, "split-aead", er.ciphertext) catch {
+      testing.expect(false, "transit_resolve_rewrap_keys")
+      return
+    }
+    er2 := transit_rewrap_with_keys(&rw_keys, "split-aead") catch {
+      testing.expect(false, "transit_rewrap_with_keys")
+      return
+    }
+    transit_zero_rewrap(&rw_keys)
+    testing.expect(er2.key_version == 2 && strings.starts_with(er2.ciphertext, "vault:v2:"), "split rewrap upgrades to v2")
+
+    // Decrypt via split helpers.
+    dec_res := transit_resolve_decrypt_key(&store, "split-aead", er2.ciphertext) catch {
+      testing.expect(false, "transit_resolve_decrypt_key")
+      return
+    }
+    dec := transit_decrypt_with_key(&dec_res.rv, "split-aead", dec_res.wire) catch ""
+    transit_zero_resolved(&dec_res.rv)
+    testing.expect(dec == pt_b64, "split decrypt recovers exact plaintext")
+
+    // Ed25519 sign + verify via split helpers.
+    _ = transit_create_key(&store, "split-ed", TransitTypeEd25519) catch .{}
+    msg_b64 := b64_encode("ed25519-unlocked-msg")
+    rv_sig := transit_resolve_sign_key(&store, "split-ed") catch {
+      testing.expect(false, "transit_resolve_sign_key")
+      return
+    }
+    sig := transit_sign_with_key(&rv_sig, msg_b64) catch ""
+    transit_zero_resolved(&rv_sig)
+    testing.expect(strings.starts_with(sig, "vault:v1:"), "split sign produces vault:v1 signature")
+
+    ver_res := transit_resolve_verify_key(&store, "split-ed", sig) catch {
+      testing.expect(false, "transit_resolve_verify_key")
+      return
+    }
+    ok := transit_verify_with_key(&ver_res.rv, msg_b64, ver_res.wire) catch false
+    bad := transit_verify_with_key(&ver_res.rv, b64_encode("other-msg"), ver_res.wire) catch true
+    transit_zero_resolved(&ver_res.rv)
+    testing.expect(ok && !bad, "split verify accepts valid signature and rejects forged message")
+  }
+}
+
+fn test_single_tx_staged_audit_commit_and_rollback() {
+  region {
+    store := fresh_store()
+    defer close_store(&store)
+
+    // 1. Combined transaction commits both KV write and audit append in one WAL tx.
+    sq.begin(store.db, .Immediate) catch {
+      testing.expect(false, "begin tx 1")
+      return
+    }
+    v1 := kv_put(&store, "prod", "k1", "val1", 0, "root") catch 0
+    _ = stage_audit_in_tx(&store, "root", "kv_write", "prod/k1", "ok", "v1") catch {
+      testing.expect(false, "stage_audit_in_tx 1")
+      return
+    }
+    sq.commit(store.db) catch {
+      testing.expect(false, "commit tx 1")
+      return
+    }
+    testing.expect(v1 == 1, "kv_put committed in combined tx")
+    vr1 := verify_audit_chain(&store)
+    testing.expect(vr1.ok && vr1.head_verified && vr1.checked == 2, vr1.error)
+
+    // 2. Rolling back a combined tx reverts BOTH the KV write and the audit row atomically.
+    sq.begin(store.db, .Immediate) catch {
+      testing.expect(false, "begin tx 2")
+      return
+    }
+    _ = kv_put(&store, "prod", "k2", "val2", 0, "root") catch 0
+    _ = stage_audit_in_tx(&store, "root", "kv_write", "prod/k2", "ok", "v1") catch {
+      testing.expect(false, "stage_audit_in_tx 2")
+      return
+    }
+    sq.rollback(store.db) catch {}
+    missing := kv_get(&store, "prod", "k2", 0) catch .{}
+    testing.expect(missing.version == 0, "rolled-back kv_put is not visible")
+    vr2 := verify_audit_chain(&store)
+    testing.expect(vr2.ok && vr2.head_verified && vr2.checked == 2, "rolled-back audit row leaves chain intact at count 2")
+
+    // 3. When audit_head is missing, stage_audit_in_tx makes zero writes so outer mutation still commits.
+    exec_sql(&store, "DELETE FROM audit_head;")
+    sq.begin(store.db, .Immediate) catch {
+      testing.expect(false, "begin tx 3")
+      return
+    }
+    v3 := kv_put(&store, "prod", "k3", "val3", 0, "root") catch 0
+    staged3 := stage_audit_in_tx(&store, "root", "kv_write", "prod/k3", "ok", "v1") catch {
+      testing.expect(false, "stage_audit_in_tx should not fail on missing head")
+      return
+    }
+    sq.commit(store.db) catch {
+      testing.expect(false, "commit tx 3")
+      return
+    }
+    got3 := kv_get(&store, "prod", "k3", 0) catch .{}
+    testing.expect(v3 == 1 && got3.value == "val3" && staged3.eh_len == 0, "outer mutation commits even when audit head is missing")
+  }
+}
+
+fn test_audit_verify_snapshot_wal_and_tamper() {
+  region {
+    dir := scratch_dir("dial-audit-snap-test")
+    defer remove_scratch_dir(dir)
+    db_path := strings.format("{}/snap.db", dir)
+    store := open_store(db_path) catch {
+      testing.expect(false, "open_store")
+      return
+    }
+    defer close_store(&store)
+    _ = init_vault(&store, 3, 2, "") catch {
+      testing.expect(false, "init_vault")
+      return
+    }
+    for i in 0..40 {
+      record_audit(&store, "alice", "kv_read", "prod/x", "ok", "v1") catch {}
+    }
+
+    // Snapshot verification reads active WAL frames on its own read-only connection.
+    hk := audit_hmac_key_for(&store)
+    defer { hk = hmac.Sha256Key{} }
+    vr := verify_audit_chain_snapshot(db_path, true, &hk, store.audit_pinned)
+    testing.expect(vr.ok && vr.head_verified && vr.mode == "full" && vr.checked == 41, vr.error)
+
+    // Tampering with a row is detected by snapshot verification too.
+    exec_sql(&store, "UPDATE audit_log SET detail = 'evil' WHERE id = 5;")
+    vr_bad := verify_audit_chain_snapshot(db_path, true, &hk, store.audit_pinned)
+    testing.expect(!vr_bad.ok && vr_bad.broken_id == 5, "snapshot verify catches tampered row at id 5")
+  }
+}
+
+fn test_auth_audit_limiter_and_vault_unlocked_decrypt() {
+  region {
+    lim := AuthAuditLimiter{}
+    allowed: usize = 0
+    for i in 0..50 {
+      if auth_audit_limiter_allow(&lim, 1000) { allowed += 1 }
+    }
+    testing.expect(allowed == #cast(usize, AuthDeniedAuditMaxPerWindow), "limiter caps auth_denied writes per window")
+    sup := atomic.load_u64(&lim.suppressed, atomic.Relaxed)
+    testing.expect(sup == 50 - AuthDeniedAuditMaxPerWindow, "limiter counts suppressed writes")
+    // Advancing to the next window permits audits again.
+    testing.expect(auth_audit_limiter_allow(&lim, 1000 + AuthDeniedAuditWindowSecs), "limiter resets in next window")
+
+    // Unlocked personal vault item list: fetch raw rows, then decrypt/verify with copied master key.
+    store := fresh_store()
+    defer close_store(&store)
+    id1 := vault_upsert_item(&store, &.{ owner: "alice", title: "Alpha", secret: "pw1", totp_secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" }, false) catch ""
+    id2 := vault_upsert_item(&store, &.{ owner: "alice", title: "Beta", secret: "pw2" }, false) catch ""
+    id3 := vault_upsert_item(&store, &.{ owner: "alice", title: "Gamma", secret: "pw3" }, false) catch ""
+    testing.expect(id1.len > 0 && id2.len > 0 && id3.len > 0, "created 3 vault items")
+    raw_page := vault_list_raw_items_paged(&store, "alice", false, 2, 1) catch []
+    testing.expect(raw_page.len == 2, "paged raw fetch returns 2 rows")
+    mk := store.master_key
+    defer zero_bytes(mk[..])
+    dec := vault_decrypt_raw_items(&mk, raw_page, false) catch []
+    testing.expect(dec.len == 2 && dec[0].title == "Beta" && dec[1].title == "Gamma" && !dec[0].corrupt && !dec[1].corrupt, "unlocked decrypt preserves order and authenticity")
+  }
+}
+
+fn test_http_server_optimizations_end_to_end() {
+  region {
+    dir := scratch_dir("dial-http-opt-test")
+    defer remove_scratch_dir(dir)
+    db_path := strings.format("{}/srv.db", dir)
+    store := open_store(db_path) catch {
+      testing.expect(false, "open_store")
+      return
+    }
+    defer close_store(&store)
+    ir := init_vault(&store, 3, 2, "") catch {
+      testing.expect(false, "init_vault")
+      return
+    }
+    ro_raw := mint_bearer_token(&store.master_key, "tok_metrics", "prom") catch ""
+    _ = create_token_raw(&store, "tok_metrics", "prom", "read", ro_raw, 0) catch .{}
+
+    st: DialServerState
+    st.store = &store
+    st.gate = sq.gate()
+    defer {
+      clear_server_unseal(&st)
+      #clear(&st.meta_mem)
+    }
+
+    spawner := posix.spawner()
+    router := http.router(dial_routes[..], &st)
+    router.fallback = h_fallback
+    pool := tasks.open(tasks.Options{ workers: 2, capacity: 16, stack_size: 256 * 1024, spawner: &spawner }) catch {
+      testing.expect(false, "tasks.open")
+      return
+    }
+    defer { tasks.stop(pool) catch {} }
+
+    ecfg := evented.default_config()
+    ecfg.spawner = &spawner
+    ecfg.connections_per_worker = 16
+    ecfg.request_arena_size = 64 * 1024
+    ecfg.inbox_bytes = 32 * 1024
+    ecfg.pool = pool
+    ecfg.job_size = #sizeof(AuditVerifyJob)
+
+    workers: [2]evented.Worker
+    addr := socket.ipv4(127, 0, 0, 1, 0)
+    listener := net.listen_tcp_ipv4(&addr, 32) catch {
+      testing.expect(false, "listen_tcp_ipv4")
+      return
+    }
+    evented.start(workers[..], &listener, ecfg, dial_dispatch, &router) catch {
+      net.listener_close(&listener)
+      testing.expect(false, "evented.start")
+      return
+    }
+    defer {
+      evented.stop(workers[..])
+      evented.join(workers[..]) catch {}
+      net.listener_close(&listener)
+    }
+
+    port := evented.local_port(workers[..])
+    base := strings.format("http://127.0.0.1:{}", port)
+    client := http.ClientPool{}
+    defer http.pool_close(&client)
+
+    // 1. /metrics with a read-only token returns 200 and logs ZERO policy_denied entries.
+    for i in 0..4 {
+      region scratch {
+        mresp := http.client_fetch(&client, strings.format("{}/metrics", base), "GET", [.{ name: "X-Vault-Token", value: ro_raw }], "", 0) catch {
+          testing.expect(false, "GET /metrics")
+          return
+        }
+        testing.expect(mresp.status == 200 && bytes.contains(mresp.body, "dial_kv_secrets_total"), "read-only token scrapes /metrics")
+      }
+    }
+    testing.expect(st.metrics_cache.valid, "metrics cache populated on scrape")
+
+    // Verify zero policy_denied rows were written by scraping /metrics.
+    {
+      q := sq.prepare_str(store.db, "SELECT COUNT(*) FROM audit_log WHERE action = 'policy_denied'") catch {
+        testing.expect(false, "count policy_denied")
+        return
+      }
+      defer sq.finalize(&q.statement)
+      pd_n: i64 = -1
+      if sq.next(&q.statement) catch false { pd_n = sq.integer(&q.statement, 0) }
+      testing.expect(pd_n == 0, "scraping /metrics with read token logs zero policy_denied audits")
+    }
+
+    // 2. Unauthenticated flood is rate-limited from saturating audit_log.
+    for i in 0..25 {
+      region scratch {
+        uresp := http.client_fetch(&client, strings.format("{}/v1/kv/get?ns=prod&path=missing", base), "GET", [], "", 0) catch {
+          testing.expect(false, "unauth GET")
+          return
+        }
+        testing.expect(uresp.status == 401, "missing token returns 401")
+      }
+    }
+    {
+      q := sq.prepare_str(store.db, "SELECT COUNT(*) FROM audit_log WHERE action = 'auth_denied'") catch {
+        testing.expect(false, "count auth_denied")
+        return
+      }
+      defer sq.finalize(&q.statement)
+      ad_n: i64 = -1
+      if sq.next(&q.statement) catch false { ad_n = sq.integer(&q.statement, 0) }
+      testing.expect(ad_n > 0 && ad_n <= #cast(i64, AuthDeniedAuditMaxPerWindow), "auth_denied audit writes are rate-limited under flood")
+    }
+
+    // 3. Transit KMS endpoints (unlocked crypto) + single-tx mutations.
+    root_hdr: [1]http.Header = [.{ name: "X-Vault-Token", value: ir.root_token }]
+    enc_r := http.client_fetch(&client, strings.format("{}/v1/transit/encrypt/k1", base), "POST", root_hdr[..], "{\"plaintext\":\"aGVsbG8=\"}", 0) catch {
+      testing.expect(false, "transit encrypt")
+      return
+    }
+    testing.expect(enc_r.status == 200 && bytes.contains(enc_r.body, "vault:v1:"), "HTTP transit encrypt succeeds")
+    ep := json.parse_borrowed_bytes(enc_r.body) catch {
+      testing.expect(false, "parse encrypt json")
+      return
+    }
+    ct := json.get<str>(json.object_get(ep, "data"), "ciphertext") catch ""
+    dec_r := http.client_fetch(&client, strings.format("{}/v1/transit/decrypt/k1", base), "POST", root_hdr[..], strings.format("{{\"ciphertext\":\"{}\"}}", ct), 0) catch {
+      testing.expect(false, "transit decrypt")
+      return
+    }
+    testing.expect(dec_r.status == 200 && bytes.contains(dec_r.body, "\"plaintext\":\"aGVsbG8=\""), "HTTP transit decrypt succeeds")
+
+    // 4. Vault items pagination + unlocked AEAD decrypt.
+    for i in 0..3 {
+      region scratch {
+        vr_post := http.client_fetch(&client, strings.format("{}/v1/vault/items", base), "POST", root_hdr[..], strings.format("{{\"title\":\"Item-{}\",\"secret\":\"s{}\"}}", i, i), 0) catch {
+          testing.expect(false, "vault upsert")
+          return
+        }
+        testing.expect(vr_post.status == 200, "vault item created")
+      }
+    }
+    vl := http.client_fetch(&client, strings.format("{}/v1/vault/items?limit=2&offset=1", base), "GET", root_hdr[..], "", 0) catch {
+      testing.expect(false, "vault list paged")
+      return
+    }
+    testing.expect(vl.status == 200 && bytes.contains(vl.body, "Item-1") && bytes.contains(vl.body, "Item-2") && !bytes.contains(vl.body, "Item-0"), "GET /v1/vault/items paginates cleanly")
+
+    // 5. GET /v1/audit/verify runs offloaded on worker pool using read-only WAL snapshot.
+    av := http.client_fetch(&client, strings.format("{}/v1/audit/verify", base), "GET", root_hdr[..], "", 0) catch {
+      testing.expect(false, "GET /v1/audit/verify")
+      return
+    }
+    testing.expect(av.status == 200 && bytes.contains(av.body, "\"ok\":true") && bytes.contains(av.body, "\"mode\":\"full\""), "offloaded /v1/audit/verify returns ok:true full")
   }
 }

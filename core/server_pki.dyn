@@ -8,6 +8,7 @@ use "core/io"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/net/http"
+use sq "vendor/sqlite"
 
 // Longest TTL a non-admin token may request for a Door access certificate: 24 hours.
 pub const NonAdminMaxAccessCertTtl: i64 = 86400
@@ -39,10 +40,8 @@ fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerStat
       }
     }
 
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "admin", "pki/init")
+    auth := lock_and_authorize(req, st, "admin", "pki/init")
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
@@ -68,26 +67,49 @@ fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerStat
     defer zero_bytes(ca.private_key_seed[..])
 
     state_lock(st)
+    sq.begin(st.store.db, .Immediate) catch err {
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json(res, status, json_err(store_err_msg(status, "failed to save CA")))
+      return
+    }
     // Re-check auth/existence atomically before saving in case another CA was created concurrently.
     exists2 := pki_ca_exists(st.store, "default") catch err {
+      sq.rollback(st.store.db) catch {}
       status := store_err_status(st.store, err)
       state_unlock(st)
       try send_json(res, status, json_err(store_err_msg(status, "failed to read PKI state")))
       return
     }
     if exists2 && !force {
+      sq.rollback(st.store.db) catch {}
       state_unlock(st)
       try send_json(res, 409, json_err("a root CA already exists; send \"force\": true to replace it (certificates it issued will no longer chain)"))
       return
     }
     pki_save_ca(st.store, &ca) catch err {
+      sq.rollback(st.store.db) catch {}
       status := store_err_status(st.store, err)
       state_unlock(st)
       try send_json(res, status, json_err(store_err_msg(status, "failed to save CA")))
       return
     }
     act := if exists2 { "pki_init_replace" } else { "pki_init" }
-    record_audit(st.store, tok.subject, act, "default", "ok", ca.fingerprint) catch {}
+    staged := stage_audit_in_tx(st.store, tok.subject, act, "default", "ok", ca.fingerprint) catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json(res, status, json_err(store_err_msg(status, "failed to save CA")))
+      return
+    }
+    sq.commit(st.store.db) catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json(res, status, json_err(store_err_msg(status, "failed to save CA")))
+      return
+    }
+    finish_staged_audit(st.store, &staged, tok.subject, act, "default", "ok", ca.fingerprint)
     state_unlock(st)
     try send_json(res, 200, strings.format("{{\"name\":\"default\",\"common_name\":{},\"fingerprint\":{},\"cert_pem\":{}}}", json.write_string(ca.common_name), json.write_string(ca.fingerprint), json.write_string(ca.cert_pem)))
   }
@@ -137,10 +159,8 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
       }
     }
 
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "pki", "pki/issue")
+    auth := lock_and_authorize(req, st, "pki", "pki/issue")
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
@@ -189,14 +209,36 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
     }
 
     state_lock(st)
+    sq.begin(st.store.db, .Immediate) catch err {
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json(res, status, json_err(store_err_msg(status, "failed to record issued certificate")))
+      return
+    }
     pki_record_cert(st.store, &rec) catch err {
+      sq.rollback(st.store.db) catch {}
       status := store_err_status(st.store, err)
       state_unlock(st)
       try send_json(res, status, json_err(store_err_msg(status, "failed to record issued certificate")))
       return
     }
     dbuf: [32]u8
-    record_audit(st.store, tok.subject, "pki_issue", cn, "ok", fmt.format_to(dbuf[..], "serial={}", issued.serial) catch "") catch {}
+    ser_det := fmt.format_to(dbuf[..], "serial={}", issued.serial) catch ""
+    staged := stage_audit_in_tx(st.store, tok.subject, "pki_issue", cn, "ok", ser_det) catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json(res, status, json_err(store_err_msg(status, "failed to record issued certificate")))
+      return
+    }
+    sq.commit(st.store.db) catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json(res, status, json_err(store_err_msg(status, "failed to record issued certificate")))
+      return
+    }
+    finish_staged_audit(st.store, &staged, tok.subject, "pki_issue", cn, "ok", ser_det)
     state_unlock(st)
     try send_json(
       res,
@@ -261,10 +303,8 @@ fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialSer
       }
     }
 
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "pki", "pki/access-cert")
+    auth := lock_and_authorize(req, st, "pki", "pki/access-cert")
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
@@ -339,10 +379,8 @@ fn h_pki_certs(res: *http.Response, req: *const http.Request, st: *DialServerSta
       try send_json_err(res, 400, "'offset' must be a non-negative integer")
       return
     }
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "pki", "pki/certs")
+    auth := lock_and_authorize(req, st, "pki", "pki/certs")
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
@@ -384,15 +422,20 @@ fn h_pki_revoke(res: *http.Response, req: *const http.Request, st: *DialServerSt
       try send_json_err(res, 400, "'serial' must be a positive integer")
       return
     }
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "pki", "pki/revoke")
+    auth := lock_and_authorize(req, st, "pki", "pki/revoke")
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
     tok := auth.token
+    sq.begin(st.store.db, .Immediate) catch err {
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to revoke certificate"))
+      return
+    }
     pki_revoke_cert(st.store, ser) catch err {
+      sq.rollback(st.store.db) catch {}
       status := store_err_status(st.store, err)
       state_unlock(st)
       msg := if status == 404 { "certificate not found" } else { store_err_msg(status, "failed to revoke certificate") }
@@ -400,7 +443,22 @@ fn h_pki_revoke(res: *http.Response, req: *const http.Request, st: *DialServerSt
       return
     }
     sbuf: [32]u8
-    record_audit(st.store, tok.subject, "pki_revoke", fmt.format_to(sbuf[..], "#{}", ser) catch "", "ok", "revoked") catch {}
+    ser_path := fmt.format_to(sbuf[..], "#{}", ser) catch ""
+    staged := stage_audit_in_tx(st.store, tok.subject, "pki_revoke", ser_path, "ok", "revoked") catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to revoke certificate"))
+      return
+    }
+    sq.commit(st.store.db) catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to revoke certificate"))
+      return
+    }
+    finish_staged_audit(st.store, &staged, tok.subject, "pki_revoke", ser_path, "ok", "revoked")
     state_unlock(st)
     try send_json(res, 200, "{\"ok\":true}")
   }

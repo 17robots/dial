@@ -629,24 +629,35 @@ fn transit_open_env_to(dst: []u8, key: *const [32]u8, name: str, ver: i64, env: 
   return try aead_open_prefixed_to(dst, key, aad, env[8..])
 }
 
-// Vault Transit wire-compatible encryption: returns `vault:v<N>:<base64(aead_envelope)>`.
-// Automatically creates the transit key if it does not yet exist (optional auto-create for seamless KMS).
-pub fn transit_encrypt(store: *DialStore, name: str, plaintext_b64: str) TransitEncryptResult!io.IoErr in region out {
+// Resolves the latest encryption key version (auto-creating the key if absent).
+// Callers must zero the returned key material with `transit_zero_resolved`.
+fn transit_resolve_encrypt_key(store: *DialStore, name: str) TransitResolvedVersion!io.IoErr {
   try require_unsealed(store)
   slot := transit_get_cached(store, name) catch err {
     case err {
       .NotFound => {
-        _ = try transit_create_key(store, name, TransitTypeAead)
+        region scratch(block: 64 * 1024) {
+          _ = try transit_create_key(store, name, TransitTypeAead)
+        }
         break try transit_get_cached(store, name)
       }
       _ => { fail err }
     }
   }
   rv := transit_copy_version(store, slot, 0)
-  defer transit_zero_resolved(&rv)
-  if rv.is_signing { fail .Unsupported }
-  if !rv.found { fail .NotFound }
+  if rv.is_signing {
+    transit_zero_resolved(&rv)
+    fail .Unsupported
+  }
+  if !rv.found {
+    transit_zero_resolved(&rv)
+    fail .NotFound
+  }
+  return rv
+}
 
+// Pure base64 + AEAD encrypt using a copied TransitResolvedVersion (safe to run outside `state_lock`).
+fn transit_encrypt_with_key(rv: *const TransitResolvedVersion, name: str, plaintext_b64: str) TransitEncryptResult!io.IoErr in region out {
   if plaintext_b64.len % 4 != 0 { fail .InvalidInput }
   max_p := (plaintext_b64.len / 4) * 3
   if max_p <= 256 {
@@ -683,19 +694,33 @@ pub fn transit_encrypt(store: *DialStore, name: str, plaintext_b64: str) Transit
   }
 }
 
-// Vault Transit wire-compatible decryption: accepts `vault:v<N>:<b64>` and returns base64 plaintext.
-// A signing key decrypts only `dial-v1:` envelopes an earlier release let it produce; it
-// never encrypts anything new.
-pub fn transit_decrypt(store: *DialStore, name: str, ciphertext: str) str!io.IoErr in region out {
+// Vault Transit wire-compatible encryption: returns `vault:v<N>:<base64(aead_envelope)>`.
+// Automatically creates the transit key if it does not yet exist (optional auto-create for seamless KMS).
+pub fn transit_encrypt(store: *DialStore, name: str, plaintext_b64: str) TransitEncryptResult!io.IoErr in region out {
+  rv := try transit_resolve_encrypt_key(store, name)
+  defer transit_zero_resolved(&rv)
+  in out {
+    return try transit_encrypt_with_key(&rv, name, plaintext_b64)
+  }
+}
+
+struct TransitDecryptResolved {
+  rv: TransitResolvedVersion,
+  wire: VaultWire,
+}
+
+fn transit_resolve_decrypt_key(store: *DialStore, name: str, ciphertext: str) TransitDecryptResolved!io.IoErr {
   try require_unsealed(store)
   wire := try parse_vault_wire(ciphertext)
-  ver := wire.version
   if wire.payload.len % 4 != 0 { fail .InvalidInput }
-
   slot := try transit_get_cached(store, name)
-  rv := transit_copy_version(store, slot, ver)
-  defer transit_zero_resolved(&rv)
+  rv := transit_copy_version(store, slot, wire.version)
+  return .{ rv: rv, wire: wire }
+}
 
+// Pure base64 + AEAD decrypt using a copied TransitResolvedVersion (safe to run outside `state_lock`).
+fn transit_decrypt_with_key(rv: *const TransitResolvedVersion, name: str, wire: VaultWire) str!io.IoErr in region out {
+  ver := wire.version
   max_e := (wire.payload.len / 4) * 3
   if max_e <= 512 {
     ebuf: [512]u8
@@ -753,19 +778,44 @@ pub fn transit_decrypt(store: *DialStore, name: str, ciphertext: str) str!io.IoE
   }
 }
 
-// Re-encrypts ciphertext under the latest key version without returning plaintext.
-pub fn transit_rewrap(store: *DialStore, name: str, ciphertext: str) TransitEncryptResult!io.IoErr in region out {
+// Vault Transit wire-compatible decryption: accepts `vault:v<N>:<b64>` and returns base64 plaintext.
+// A signing key decrypts only `dial-v1:` envelopes an earlier release let it produce; it
+// never encrypts anything new.
+pub fn transit_decrypt(store: *DialStore, name: str, ciphertext: str) str!io.IoErr in region out {
+  res := try transit_resolve_decrypt_key(store, name, ciphertext)
+  defer transit_zero_resolved(&res.rv)
+  in out {
+    return try transit_decrypt_with_key(&res.rv, name, res.wire)
+  }
+}
+
+struct TransitRewrapResolved {
+  old_ver: TransitResolvedVersion,
+  latest_ver: TransitResolvedVersion,
+  wire: VaultWire,
+}
+
+fn transit_zero_rewrap(r: *TransitRewrapResolved) {
+  transit_zero_resolved(&r.old_ver)
+  transit_zero_resolved(&r.latest_ver)
+}
+
+fn transit_resolve_rewrap_keys(store: *DialStore, name: str, ciphertext: str) TransitRewrapResolved!io.IoErr {
   try require_unsealed(store)
   wire := try parse_vault_wire(ciphertext)
-  ver := wire.version
   if wire.payload.len % 4 != 0 { fail .InvalidInput }
-
   slot := try transit_get_cached(store, name)
-  rv := transit_copy_version(store, slot, ver)
-  defer transit_zero_resolved(&rv)
+  rv := transit_copy_version(store, slot, wire.version)
+  rv_latest := if rv.latest_version == wire.version { rv } else { transit_copy_version(store, slot, 0) }
+  return .{ old_ver: rv, latest_ver: rv_latest, wire: wire }
+}
 
-  rv_latest := if rv.latest_version == ver { rv } else { transit_copy_version(store, slot, 0) }
-  defer transit_zero_resolved(&rv_latest)
+// Pure base64 + AEAD open + re-seal using copied TransitResolvedVersions (safe outside `state_lock`).
+fn transit_rewrap_with_keys(keys: *const TransitRewrapResolved, name: str) TransitEncryptResult!io.IoErr in region out {
+  rv := &keys.old_ver
+  rv_latest := &keys.latest_ver
+  wire := keys.wire
+  ver := wire.version
 
   if (wire.payload.len / 4) * 3 <= 1536 {
     ebuf: [1536]u8
@@ -813,15 +863,32 @@ pub fn transit_rewrap(store: *DialStore, name: str, ciphertext: str) TransitEncr
   }
 }
 
-// Ed25519 sign & verify via Transit KMS.
-pub fn transit_sign(store: *DialStore, name: str, input_b64: str) str!io.IoErr in region {
+// Re-encrypts ciphertext under the latest key version without returning plaintext.
+pub fn transit_rewrap(store: *DialStore, name: str, ciphertext: str) TransitEncryptResult!io.IoErr in region out {
+  keys := try transit_resolve_rewrap_keys(store, name, ciphertext)
+  defer transit_zero_rewrap(&keys)
+  in out {
+    return try transit_rewrap_with_keys(&keys, name)
+  }
+}
+
+fn transit_resolve_sign_key(store: *DialStore, name: str) TransitResolvedVersion!io.IoErr {
   try require_unsealed(store)
   slot := try transit_get_cached(store, name)
   rv := transit_copy_version(store, slot, 0)
-  defer transit_zero_resolved(&rv)
-  if !rv.is_signing { fail .Unsupported }
-  if !rv.found { fail .NotFound }
+  if !rv.is_signing {
+    transit_zero_resolved(&rv)
+    fail .Unsupported
+  }
+  if !rv.found {
+    transit_zero_resolved(&rv)
+    fail .NotFound
+  }
+  return rv
+}
 
+// Pure base64 + Ed25519 sign using a copied TransitResolvedVersion (safe outside `state_lock`).
+fn transit_sign_with_key(rv: *const TransitResolvedVersion, input_b64: str) str!io.IoErr in region {
   if input_b64.len % 4 != 0 { fail .InvalidInput }
   sig: [64]u8
   if (input_b64.len / 4) * 3 <= 1024 {
@@ -846,15 +913,32 @@ pub fn transit_sign(store: *DialStore, name: str, input_b64: str) str!io.IoErr i
   return #cast(str, out)
 }
 
-pub fn transit_verify(store: *DialStore, name: str, input_b64: str, signature: str) bool!io.IoErr {
+// Ed25519 sign & verify via Transit KMS.
+pub fn transit_sign(store: *DialStore, name: str, input_b64: str) str!io.IoErr in region {
+  rv := try transit_resolve_sign_key(store, name)
+  defer transit_zero_resolved(&rv)
+  return try transit_sign_with_key(&rv, input_b64)
+}
+
+struct TransitVerifyResolved {
+  rv: TransitResolvedVersion,
+  wire: VaultWire,
+}
+
+fn transit_resolve_verify_key(store: *DialStore, name: str, signature: str) TransitVerifyResolved!io.IoErr {
   try require_unsealed(store)
   slot := try transit_get_cached(store, name)
   wire := try parse_vault_wire(signature)
-  ver := wire.version
-  rv := transit_copy_version(store, slot, ver)
-  defer transit_zero_resolved(&rv)
-  if !rv.is_signing { fail .Unsupported }
+  rv := transit_copy_version(store, slot, wire.version)
+  if !rv.is_signing {
+    transit_zero_resolved(&rv)
+    fail .Unsupported
+  }
+  return .{ rv: rv, wire: wire }
+}
 
+// Pure base64 + Ed25519 verify using a copied TransitResolvedVersion (safe outside `state_lock`).
+fn transit_verify_with_key(rv: *const TransitResolvedVersion, input_b64: str, wire: VaultWire) bool!io.IoErr {
   sig_buf: [64]u8
   sig: []u8
   if wire.payload.len == 88 {
@@ -884,4 +968,10 @@ pub fn transit_verify(store: *DialStore, name: str, input_b64: str, signature: s
     msg := base64.decode_str(input_b64) catch { fail .InvalidInput }
     return ed25519.verify(sig, msg, pub_k[..])
   }
+}
+
+pub fn transit_verify(store: *DialStore, name: str, input_b64: str, signature: str) bool!io.IoErr {
+  res := try transit_resolve_verify_key(store, name, signature)
+  defer transit_zero_resolved(&res.rv)
+  return try transit_verify_with_key(&res.rv, input_b64, res.wire)
 }

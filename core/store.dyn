@@ -282,6 +282,7 @@ extern fn dial_sqlite_open_v2 "sqlite3_open_v2"(name: cffi.string, database: *ra
 // SQLITE_OPEN_READONLY: no write, no create, no journal or schema change.
 const SqliteOpenReadOnly: i32 = 0x1
 const SqliteOpenUri: i32 = 0x40
+const SqliteOpenNoMutex: i32 = 0x8000
 
 fn sqlite_immutable_uri(db_path: str) str in region {
   b := strings.make_builder(db_path.len + 24)
@@ -498,13 +499,17 @@ pub fn unseal_vault_with_shares(store: *DialStore, shares: []const str) bool!io.
 pub const UnsealRollbackRefusal: str = "the seal canary predates data written by dial 0.3.0 or later; the database has been partially rolled back"
 
 // Whether any stored secret is a dial-v2 envelope, which only dial 0.3.0 or later writes.
-fn store_has_v2_data(store: *const DialStore) bool!io.IoErr {
+fn store_has_v2_data_db(db: sq.Database) bool!io.IoErr {
   q := try sq.prepare_str(
-    store.db,
+    db,
     "SELECT 1 FROM kv_secrets WHERE value_enc LIKE 'dial-v2:%' UNION ALL SELECT 1 FROM transit_keys WHERE versions_enc LIKE 'dial-v2:%' UNION ALL SELECT 1 FROM pki_ca WHERE key_seed_enc LIKE 'dial-v2:%' UNION ALL SELECT 1 FROM personal_items WHERE secret_enc LIKE 'dial-v2:%' OR totp_enc LIKE 'dial-v2:%' OR notes_enc LIKE 'dial-v2:%' LIMIT 1",
   )
   defer sq.finalize(&q.statement)
   return try sq.next(&q.statement)
+}
+
+fn store_has_v2_data(store: *const DialStore) bool!io.IoErr {
+  return try store_has_v2_data_db(store.db)
 }
 
 // A dial-v1 canary on a store that dial 0.3.0 or later has written to means the canary was
@@ -729,18 +734,16 @@ pub struct AuthCheck {
   token: TokenRecord,
 }
 
-pub fn check_token_authorized(store: *DialStore, raw_token: str, cap: str, path: str) AuthCheck!io.IoErr in region {
+pub fn check_token_authorized_hash(store: *DialStore, token_hash_hex: str, cap: str, path: str) AuthCheck!io.IoErr in region {
   try require_unsealed(store)
-  if raw_token.len == 0 { return .{} }
-  th_buf: [64]u8
-  th := sha256_hex_into(&th_buf, raw_token)
+  if token_hash_hex.len != 64 { return .{} }
   stmt := try sq.cached_str(
     store.stmts,
     "SELECT id, subject, policies, expires_at, revoked, created_at FROM tokens WHERE token_hash = ?",
   )
   sq.done(stmt)
   defer sq.done(stmt)
-  try sq.bind_str(stmt, 1, th)
+  try sq.bind_str(stmt, 1, token_hash_hex)
   if !(try sq.next(stmt)) { return .{} }
   exp := sq.integer(stmt, 3)
   rev := sq.integer(stmt, 4) != 0
@@ -760,6 +763,14 @@ pub fn check_token_authorized(store: *DialStore, raw_token: str, cap: str, path:
     authorized: policy_allows(tok.policies, cap, path),
     token: tok,
   }
+}
+
+pub fn check_token_authorized(store: *DialStore, raw_token: str, cap: str, path: str) AuthCheck!io.IoErr in region {
+  try require_unsealed(store)
+  if raw_token.len == 0 { return .{} }
+  th_buf: [64]u8
+  th := sha256_hex_into(&th_buf, raw_token)
+  return try check_token_authorized_hash(store, th, cap, path)
 }
 
 fn lookup_token_authorized(store: *DialStore, raw_token: str, cap: str, path: str) TokenRecord!io.IoErr in region {
@@ -1349,24 +1360,32 @@ fn vault_seal_field(store: *const DialStore, owner: str, id: str, field: str, pl
 
 // Decrypts one stored field; an empty column is an empty field, and a field that fails
 // to authenticate is an error, never "".
-fn vault_open_field(store: *const DialStore, owner: str, id: str, field: str, enc: str) str!io.IoErr in region {
+fn vault_open_field_with_key(mk: *const [32]u8, owner: str, id: str, field: str, enc: str) str!io.IoErr in region {
   if enc.len == 0 { return "" }
   if strings.starts_with(enc, "dial-v2:") {
-    return #cast(str, try aead_open_v2(&store.master_key, "vault-item", [owner, id, field], enc[8..]))
+    return #cast(str, try aead_open_v2(mk, "vault-item", [owner, id, field], enc[8..]))
   }
-  return #cast(str, try aead_open_str(&store.master_key, vault_legacy_aad(owner, id), enc))
+  return #cast(str, try aead_open_str(mk, vault_legacy_aad(owner, id), enc))
+}
+
+fn vault_open_field(store: *const DialStore, owner: str, id: str, field: str, enc: str) str!io.IoErr in region {
+  return try vault_open_field_with_key(&store.master_key, owner, id, field, enc)
 }
 
 // Authenticates one stored field without ChaCha20 decryption or plaintext allocation.
-fn vault_verify_field(store: *const DialStore, owner: str, id: str, field: str, enc: str) !io.IoErr {
+fn vault_verify_field_with_key(mk: *const [32]u8, owner: str, id: str, field: str, enc: str) !io.IoErr {
   if enc.len == 0 { return }
   if strings.starts_with(enc, "dial-v2:") {
-    try aead_verify_v2(&store.master_key, "vault-item", [owner, id, field], enc[8..])
+    try aead_verify_v2(mk, "vault-item", [owner, id, field], enc[8..])
     return
   }
   region scratch(block: 64 * 1024) {
-    try aead_verify_bound(&store.master_key, vault_legacy_aad(owner, id), "vault-item", [owner, id, field], enc)
+    try aead_verify_bound(mk, vault_legacy_aad(owner, id), "vault-item", [owner, id, field], enc)
   }
+}
+
+fn vault_verify_field(store: *const DialStore, owner: str, id: str, field: str, enc: str) !io.IoErr {
+  try vault_verify_field_with_key(&store.master_key, owner, id, field, enc)
 }
 
 // Creates or updates an item for `item.owner`. Updating an item another owner holds fails
@@ -1482,13 +1501,78 @@ fn vault_row(store: *const DialStore, st: *const sq.Statement, reveal: bool) Per
   }
 }
 
-// Lists the items `owner` holds, or every item when `see_all`.
-// Uses two distinct SQL queries so SQLite uses `idx_personal_items_owner` for non-admin lookups.
-pub fn vault_list_items(store: *const DialStore, owner: str, see_all: bool, reveal: bool) []PersonalItemRecord!io.IoErr in region {
-  return try vault_list_items_paged(store, owner, see_all, reveal, 0, 0)
+pub struct VaultRawItemRow {
+  id: str,
+  owner: str,
+  title: str,
+  username: str,
+  url: str,
+  folder: str,
+  secret_enc: str,
+  totp_enc: str,
+  notes_enc: str,
+  favorite: bool,
+  updated_at: i64,
 }
 
-pub fn vault_list_items_paged(store: *const DialStore, owner: str, see_all: bool, reveal: bool, limit: i64, offset: i64) []PersonalItemRecord!io.IoErr in region {
+pub fn vault_decrypt_raw_item(mk: *const [32]u8, raw: *const VaultRawItemRow, reveal: bool) PersonalItemRecord!io.IoErr in region {
+  corrupt := false
+  sec_plain: str = ""
+  notes_plain: str = ""
+  totp_plain := vault_open_field_with_key(mk, raw.owner, raw.id, "totp", raw.totp_enc) catch {
+    corrupt = true
+    break ""
+  }
+  if reveal {
+    sec_plain = vault_open_field_with_key(mk, raw.owner, raw.id, "secret", raw.secret_enc) catch {
+      corrupt = true
+      break ""
+    }
+    notes_plain = vault_open_field_with_key(mk, raw.owner, raw.id, "notes", raw.notes_enc) catch {
+      corrupt = true
+      break ""
+    }
+    if corrupt { fail .InvalidInput }
+  } else {
+    if !corrupt {
+      vault_verify_field_with_key(mk, raw.owner, raw.id, "secret", raw.secret_enc) catch {
+        corrupt = true
+      }
+    }
+    if !corrupt {
+      vault_verify_field_with_key(mk, raw.owner, raw.id, "notes", raw.notes_enc) catch {
+        corrupt = true
+      }
+    }
+  }
+  return .{
+    id: raw.id,
+    owner: raw.owner,
+    title: raw.title,
+    username: raw.username,
+    url: raw.url,
+    folder: raw.folder,
+    secret: sec_plain,
+    totp_secret: totp_plain,
+    notes: notes_plain,
+    favorite: raw.favorite,
+    updated_at: raw.updated_at,
+    corrupt: corrupt,
+  }
+}
+
+pub fn vault_decrypt_raw_items(mk: *const [32]u8, raw_rows: []const VaultRawItemRow, reveal: bool) []PersonalItemRecord!io.IoErr in region {
+  rows: [..]PersonalItemRecord
+  #reserve(&rows, raw_rows.len)
+  for i in 0..raw_rows.len {
+    #push(&rows, try vault_decrypt_raw_item(mk, &raw_rows[i], reveal))
+  }
+  return rows[..]
+}
+
+// Fetches encrypted item rows without performing AEAD crypto, so HTTP handlers can release
+// `state_lock` before decrypting/verifying rows with a copied master key.
+pub fn vault_list_raw_items_paged(store: *const DialStore, owner: str, see_all: bool, limit: i64, offset: i64) []VaultRawItemRow!io.IoErr in region {
   try require_unsealed(store)
   if owner.len == 0 { fail .PermissionDenied }
   off := if offset > 0 { offset } else { 0 }
@@ -1527,12 +1611,35 @@ pub fn vault_list_items_paged(store: *const DialStore, owner: str, see_all: bool
       try sq.bind_i64(stmt, 3, off)
     }
   }
-  rows: [..]PersonalItemRecord
+  rows: [..]VaultRawItemRow
   #reserve(&rows, 32)
   for try sq.next(stmt) {
-    #push(&rows, try vault_row(store, stmt, reveal))
+    #push(&rows, .{
+      id: sq.text_str(stmt, 0),
+      owner: sq.text_str(stmt, 1),
+      title: sq.text_str(stmt, 2),
+      username: sq.text_str(stmt, 3),
+      url: sq.text_str(stmt, 4),
+      folder: sq.text_str(stmt, 5),
+      secret_enc: sq.text_str(stmt, 6),
+      totp_enc: sq.text_str(stmt, 7),
+      notes_enc: sq.text_str(stmt, 8),
+      favorite: sq.integer(stmt, 9) != 0,
+      updated_at: sq.integer(stmt, 10),
+    })
   }
   return rows[..]
+}
+
+// Lists the items `owner` holds, or every item when `see_all`.
+// Uses two distinct SQL queries so SQLite uses `idx_personal_items_owner` for non-admin lookups.
+pub fn vault_list_items(store: *const DialStore, owner: str, see_all: bool, reveal: bool) []PersonalItemRecord!io.IoErr in region {
+  return try vault_list_items_paged(store, owner, see_all, reveal, 0, 0)
+}
+
+pub fn vault_list_items_paged(store: *const DialStore, owner: str, see_all: bool, reveal: bool, limit: i64, offset: i64) []PersonalItemRecord!io.IoErr in region {
+  raw := try vault_list_raw_items_paged(store, owner, see_all, limit, offset)
+  return try vault_decrypt_raw_items(&store.master_key, raw, reveal)
 }
 
 // Reveals item `id` for `owner` (any owner when `see_all`); NotFound otherwise, and

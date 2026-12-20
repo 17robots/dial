@@ -8,6 +8,7 @@ use "core/io"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/net/http"
+use sq "vendor/sqlite"
 
 fn transit_err_text(err: io.IoErr, fallback: str) str {
   return case err {
@@ -28,10 +29,8 @@ fn h_transit_list(res: *http.Response, req: *const http.Request, st: *DialServer
       try send_json_err(res, 400, "'offset' must be a non-negative integer")
       return
     }
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "transit", "transit/")
+    auth := lock_and_authorize(req, st, "transit", "transit/")
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
@@ -89,10 +88,8 @@ fn h_transit_create(res: *http.Response, req: *const http.Request, st: *DialServ
         kt = tv.text
       }
     }
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "transit", tp)
+    auth := lock_and_authorize(req, st, "transit", tp)
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
@@ -102,14 +99,38 @@ fn h_transit_create(res: *http.Response, req: *const http.Request, st: *DialServ
       try send_json_err(res, 400, "unsupported transit key type (use chacha20-poly1305 or ed25519)")
       return
     }
+    sq.begin(st.store.db, .Immediate) catch err {
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to create transit key"))
+      return
+    }
     rec := transit_create_key(st.store, name, kt) catch err {
+      sq.rollback(st.store.db) catch {}
+      transit_cache_invalidate(st.store, name)
       status := store_err_status(st.store, err)
       state_unlock(st)
       msg := if status == 409 { "transit key already exists with a different type" } else { "failed to create transit key" }
       try send_json_err(res, status, store_err_msg(status, msg))
       return
     }
-    record_audit(st.store, tok.subject, "transit_create", name, "ok", rec.key_type) catch {}
+    staged := stage_audit_in_tx(st.store, tok.subject, "transit_create", name, "ok", rec.key_type) catch err {
+      sq.rollback(st.store.db) catch {}
+      transit_cache_invalidate(st.store, name)
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to create transit key"))
+      return
+    }
+    sq.commit(st.store.db) catch err {
+      sq.rollback(st.store.db) catch {}
+      transit_cache_invalidate(st.store, name)
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to create transit key"))
+      return
+    }
+    finish_staged_audit(st.store, &staged, tok.subject, "transit_create", name, "ok", rec.key_type)
     state_unlock(st)
     w := json.region_writer(256)
     json.object_begin(&w)
@@ -139,15 +160,21 @@ fn h_transit_config(res: *http.Response, req: *const http.Request, st: *DialServ
     }
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "transit", tp)
+    auth := lock_and_authorize(req, st, "transit", tp)
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
     tok := auth.token
+    sq.begin(st.store.db, .Immediate) catch err {
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to update transit key config"))
+      return
+    }
     rec := transit_update_min_decryption_version(st.store, name, min_ver) catch err {
+      sq.rollback(st.store.db) catch {}
+      transit_cache_invalidate(st.store, name)
       status := store_err_status(st.store, err)
       state_unlock(st)
       msg := if status == 404 { "transit key not found" } else { store_err_msg(status, "invalid min_decryption_version (must be <= latest_version)") }
@@ -155,7 +182,24 @@ fn h_transit_config(res: *http.Response, req: *const http.Request, st: *DialServ
       return
     }
     vbuf: [24]u8
-    record_audit(st.store, tok.subject, "transit_config", name, "ok", fmt_ver_into(&vbuf, rec.min_decryption_version)) catch {}
+    ver_det := fmt_ver_into(&vbuf, rec.min_decryption_version)
+    staged := stage_audit_in_tx(st.store, tok.subject, "transit_config", name, "ok", ver_det) catch err {
+      sq.rollback(st.store.db) catch {}
+      transit_cache_invalidate(st.store, name)
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to update transit key config"))
+      return
+    }
+    sq.commit(st.store.db) catch err {
+      sq.rollback(st.store.db) catch {}
+      transit_cache_invalidate(st.store, name)
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to update transit key config"))
+      return
+    }
+    finish_staged_audit(st.store, &staged, tok.subject, "transit_config", name, "ok", ver_det)
     state_unlock(st)
     w := json.region_writer(256)
     json.object_begin(&w)
@@ -175,22 +219,45 @@ fn h_transit_rotate(res: *http.Response, req: *const http.Request, st: *DialServ
     }
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "transit", tp)
+    auth := lock_and_authorize(req, st, "transit", tp)
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
     tok := auth.token
+    sq.begin(st.store.db, .Immediate) catch err {
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to rotate transit key"))
+      return
+    }
     rec := transit_rotate_key(st.store, name) catch err {
+      sq.rollback(st.store.db) catch {}
+      transit_cache_invalidate(st.store, name)
       status := store_err_status(st.store, err)
       state_unlock(st)
       try send_json_err(res, status, store_err_msg(status, "transit key not found"))
       return
     }
     vbuf: [24]u8
-    record_audit(st.store, tok.subject, "transit_rotate", name, "ok", fmt_ver_into(&vbuf, rec.latest_version)) catch {}
+    ver_det := fmt_ver_into(&vbuf, rec.latest_version)
+    staged := stage_audit_in_tx(st.store, tok.subject, "transit_rotate", name, "ok", ver_det) catch err {
+      sq.rollback(st.store.db) catch {}
+      transit_cache_invalidate(st.store, name)
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to rotate transit key"))
+      return
+    }
+    sq.commit(st.store.db) catch err {
+      sq.rollback(st.store.db) catch {}
+      transit_cache_invalidate(st.store, name)
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to rotate transit key"))
+      return
+    }
+    finish_staged_audit(st.store, &staged, tok.subject, "transit_rotate", name, "ok", ver_det)
     state_unlock(st)
     w := json.region_writer(256)
     json.object_begin(&w)
@@ -223,10 +290,8 @@ fn h_transit_encrypt(res: *http.Response, req: *const http.Request, st: *DialSer
     }
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "transit", tp)
+    auth := lock_and_authorize(req, st, "transit", tp)
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
@@ -241,12 +306,24 @@ fn h_transit_encrypt(res: *http.Response, req: *const http.Request, st: *DialSer
       try send_json_err(res, 400, "missing base64 'plaintext'")
       return
     }
-    er := transit_encrypt(st.store, name, pt_b64) catch err {
+    rv := transit_resolve_encrypt_key(st.store, name) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
       try send_json_err(res, status, store_err_msg(status, transit_err_text(err, "transit encrypt failed")))
       return
     }
+    defer transit_zero_resolved(&rv)
+    state_unlock(st)
+
+    // Run base64 + ChaCha20-Poly1305 encryption outside the global store lock.
+    er := transit_encrypt_with_key(&rv, name, pt_b64) catch err {
+      status := store_err_status(st.store, err)
+      try send_json_err(res, status, store_err_msg(status, transit_err_text(err, "transit encrypt failed")))
+      return
+    }
+    transit_zero_resolved(&rv)
+
+    state_lock(st)
     vbuf: [24]u8
     record_audit(st.store, tok.subject, "transit_encrypt", name, "ok", fmt_ver_into(&vbuf, er.key_version)) catch {}
     state_unlock(st)
@@ -273,10 +350,8 @@ fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialSer
     }
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "transit", tp)
+    auth := lock_and_authorize(req, st, "transit", tp)
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
@@ -286,13 +361,26 @@ fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialSer
       try send_json_err(res, 400, "invalid JSON")
       return
     }
-    pt_b64 := transit_decrypt(st.store, name, ct) catch err {
+    resolved := transit_resolve_decrypt_key(st.store, name, ct) catch err {
       status := store_err_status(st.store, err)
       if status == 403 { status = 400 }
       state_unlock(st)
       try send_json_err(res, status, store_err_msg(status, transit_err_text(err, "transit decrypt failed")))
       return
     }
+    defer transit_zero_resolved(&resolved.rv)
+    state_unlock(st)
+
+    // Run base64 + ChaCha20-Poly1305 decryption outside the global store lock.
+    pt_b64 := transit_decrypt_with_key(&resolved.rv, name, resolved.wire) catch err {
+      status := store_err_status(st.store, err)
+      if status == 403 { status = 400 }
+      try send_json_err(res, status, store_err_msg(status, transit_err_text(err, "transit decrypt failed")))
+      return
+    }
+    transit_zero_resolved(&resolved.rv)
+
+    state_lock(st)
     record_audit(st.store, tok.subject, "transit_decrypt", name, "ok", "ok") catch {}
     state_unlock(st)
     resp_buf: [512]u8
@@ -318,10 +406,8 @@ fn h_transit_rewrap(res: *http.Response, req: *const http.Request, st: *DialServ
     }
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "transit", tp)
+    auth := lock_and_authorize(req, st, "transit", tp)
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
@@ -331,13 +417,26 @@ fn h_transit_rewrap(res: *http.Response, req: *const http.Request, st: *DialServ
       try send_json_err(res, 400, "invalid JSON")
       return
     }
-    er := transit_rewrap(st.store, name, ct) catch err {
+    keys := transit_resolve_rewrap_keys(st.store, name, ct) catch err {
       status := store_err_status(st.store, err)
       if status == 403 { status = 400 }
       state_unlock(st)
       try send_json_err(res, status, store_err_msg(status, transit_err_text(err, "transit rewrap failed")))
       return
     }
+    defer transit_zero_rewrap(&keys)
+    state_unlock(st)
+
+    // Run base64 + AEAD open/re-seal outside the global store lock.
+    er := transit_rewrap_with_keys(&keys, name) catch err {
+      status := store_err_status(st.store, err)
+      if status == 403 { status = 400 }
+      try send_json_err(res, status, store_err_msg(status, transit_err_text(err, "transit rewrap failed")))
+      return
+    }
+    transit_zero_rewrap(&keys)
+
+    state_lock(st)
     vbuf: [24]u8
     record_audit(st.store, tok.subject, "transit_rewrap", name, "ok", fmt_ver_into(&vbuf, er.key_version)) catch {}
     state_unlock(st)
@@ -364,10 +463,8 @@ fn h_transit_sign(res: *http.Response, req: *const http.Request, st: *DialServer
     }
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "transit", tp)
+    auth := lock_and_authorize(req, st, "transit", tp)
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
@@ -377,12 +474,24 @@ fn h_transit_sign(res: *http.Response, req: *const http.Request, st: *DialServer
       try send_json_err(res, 400, "invalid JSON")
       return
     }
-    sig := transit_sign(st.store, name, inp) catch err {
+    rv := transit_resolve_sign_key(st.store, name) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
       try send_json_err(res, status, store_err_msg(status, transit_err_text(err, "transit sign failed")))
       return
     }
+    defer transit_zero_resolved(&rv)
+    state_unlock(st)
+
+    // Run base64 + Ed25519 signing outside the global store lock.
+    sig := transit_sign_with_key(&rv, inp) catch err {
+      status := store_err_status(st.store, err)
+      try send_json_err(res, status, store_err_msg(status, transit_err_text(err, "transit sign failed")))
+      return
+    }
+    transit_zero_resolved(&rv)
+
+    state_lock(st)
     record_audit(st.store, tok.subject, "transit_sign", name, "ok", "ok") catch {}
     state_unlock(st)
     resp_buf: [256]u8
@@ -410,10 +519,8 @@ fn h_transit_verify(res: *http.Response, req: *const http.Request, st: *DialServ
     }
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
-    state_lock(st)
-    auth := authorize_locked(req, st.store, "transit", tp)
+    auth := lock_and_authorize(req, st, "transit", tp)
     if auth.status != 200 {
-      state_unlock(st)
       try send_json_err(res, auth.status, auth.msg)
       return
     }
@@ -423,12 +530,24 @@ fn h_transit_verify(res: *http.Response, req: *const http.Request, st: *DialServ
       try send_json_err(res, 400, "invalid JSON")
       return
     }
-    valid := transit_verify(st.store, name, inp, sig) catch err {
+    resolved := transit_resolve_verify_key(st.store, name, sig) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
       try send_json_err(res, status, store_err_msg(status, transit_err_text(err, "transit verify failed")))
       return
     }
+    defer transit_zero_resolved(&resolved.rv)
+    state_unlock(st)
+
+    // Run base64 + Ed25519 verification outside the global store lock.
+    valid := transit_verify_with_key(&resolved.rv, inp, resolved.wire) catch err {
+      status := store_err_status(st.store, err)
+      try send_json_err(res, status, store_err_msg(status, transit_err_text(err, "transit verify failed")))
+      return
+    }
+    transit_zero_resolved(&resolved.rv)
+
+    state_lock(st)
     record_audit(st.store, tok.subject, "transit_verify", name, if valid { "ok" } else { "denied" }, if valid { "valid" } else { "invalid" }) catch {}
     state_unlock(st)
     try send_json(res, 200, if valid { "{\"data\":{\"valid\":true}}" } else { "{\"data\":{\"valid\":false}}" })
