@@ -682,7 +682,9 @@ fn test_http_server_optimizations_end_to_end() {
       testing.expect(false, "tasks.open")
       return
     }
-    defer { tasks.stop(pool) catch {} }
+    defer {
+      tasks.stop(pool) catch {}
+    }
 
     ecfg := evented.default_config()
     ecfg.spawner = &spawner

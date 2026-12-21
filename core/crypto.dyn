@@ -7,6 +7,7 @@
 use kit "../deps/kit"
 use chacha "core/crypto/chacha20"
 use aead "core/crypto/chacha20poly1305"
+use crypto_core "core/crypto/core"
 use "core/crypto/hmac"
 use poly "core/crypto/poly1305"
 use "core/crypto/sha256"
@@ -23,7 +24,7 @@ use "heap/strings"
 use "std/crypto/random"
 
 pub fn zero_bytes(buf: []u8) {
-  for i in 0..buf.len { buf[i] = 0 }
+  crypto_core.zeroize(buf)
 }
 
 pub fn now_unix_secs() i64 { return kit.now_unix_secs() }
@@ -108,7 +109,7 @@ fn aead_seal_prefixed_to(dst: []u8, prefix: str, key: *const [32]u8, aad: []cons
     return #cast(str, dst[..total])
   }
 
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "dial.aead.seal", block: 64 * 1024) {
     cipher := #alloc([]u8, plain.len)
     aead.seal(cipher, tag[..], plain, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
     _ = base64.encode_to(dst[off + 17..off + 41], tag[..])
@@ -181,7 +182,7 @@ pub fn aad_v2(domain: str, parts: []const str) str in region {
 fn aead_seal_bound_to(dst: []u8, key: *const [32]u8, domain: str, parts: []const str, plain: []const u8) str!io.IoErr {
   aad_stack: [128]u8
   aad := aad_v2_into(aad_stack[..], domain, parts) catch {
-    region scratch(block: 64 * 1024) {
+    region scratch(label: "dial.aead.aad", limit: 64 * 1024) {
       aad_h := aad_v2(domain, parts)
       return try aead_seal_prefixed_to(dst, "dial-v2:", key, aad_h, plain)
     }
@@ -199,7 +200,7 @@ pub fn aead_seal_bound(key: *const [32]u8, domain: str, parts: []const str, plai
 fn aead_open_v2(key: *const [32]u8, domain: str, parts: []const str, rest: str) []u8!io.IoErr in region out {
   aad_stack: [128]u8
   aad := aad_v2_into(aad_stack[..], domain, parts) catch {
-    region scratch(block: 64 * 1024) {
+    region scratch(from: &out, label: "dial.aead.aad") {
       aad_h := aad_v2(domain, parts)
       in out {
         return try aead_open_prefixed(key, aad_h, rest)
@@ -214,7 +215,7 @@ fn aead_open_v2(key: *const [32]u8, domain: str, parts: []const str, rest: str) 
 fn aead_open_v2_to(dst: []u8, key: *const [32]u8, domain: str, parts: []const str, rest: str) []u8!io.IoErr {
   aad_stack: [128]u8
   aad := aad_v2_into(aad_stack[..], domain, parts) catch {
-    region scratch(block: 64 * 1024) {
+    region scratch(label: "dial.aead.aad", limit: 64 * 1024) {
       aad_h := aad_v2(domain, parts)
       return try aead_open_prefixed_to(dst, key, aad_h, rest)
     }
@@ -251,7 +252,7 @@ fn aead_open_prefixed_to(dst: []u8, key: *const [32]u8, aad: []const u8, rest: s
   }
   plain := base64.decode_to(dst, p2.after) catch { fail .InvalidInput }
   aead.open(plain, plain, tag, aad, key.*[..], nonce) catch {
-    for i in 0..plain.len { plain[i] = 0 }
+    zero_bytes(plain)
     fail .PermissionDenied
   }
   return plain
@@ -271,7 +272,7 @@ fn aead_open_prefixed(key: *const [32]u8, aad: []const u8, rest: str) []u8!io.Io
 
   plain := base64.decode_str(p2.after) catch { fail .InvalidInput }
   aead.open(plain, plain, tag, aad, key.*[..], nonce) catch {
-    for i in 0..plain.len { plain[i] = 0 }
+    zero_bytes(plain)
     fail .PermissionDenied
   }
   return plain
@@ -327,7 +328,7 @@ fn aead_verify_prefixed(key: *const [32]u8, aad: []const u8, rest: str) !io.IoEr
     try aead_verify_poly1305(key, nonce, tag, aad, cipher)
     return
   }
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "dial.aead.verify", block: 64 * 1024) {
     cipher := base64.decode_str(p2.after) catch { fail .InvalidInput }
     try aead_verify_poly1305(key, nonce, tag, aad, cipher)
   }
@@ -336,7 +337,7 @@ fn aead_verify_prefixed(key: *const [32]u8, aad: []const u8, rest: str) !io.IoEr
 fn aead_verify_v2(key: *const [32]u8, domain: str, parts: []const str, rest: str) !io.IoErr {
   aad_stack: [128]u8
   aad := aad_v2_into(aad_stack[..], domain, parts) catch {
-    region scratch(block: 64 * 1024) {
+    region scratch(label: "dial.aead.aad", limit: 64 * 1024) {
       aad_h := aad_v2(domain, parts)
       try aead_verify_prefixed(key, aad_h, rest)
       return
@@ -371,6 +372,7 @@ pub fn generate_password(length: usize, symbols: bool) str!io.IoErr in region {
   limit: usize = 256 - (256 % alphabet.len)
   out := #alloc([]u8, n)
   rbuf: [64]u8
+  defer zero_bytes(rbuf[..])
   filled: usize = 0
   for filled < n {
     random.fill(rbuf[..]) catch { fail .InvalidInput }
@@ -497,7 +499,7 @@ pub fn hmac_sha1(dst: []u8, key: []const u8, msg: []const u8) {
     for i in 0..msg.len { inner_stack[64 + i] = msg[i] }
     sha1_sum(ihash[..], inner_stack[..64 + msg.len])
   } else {
-    region scratch(block: 64 * 1024) {
+    region scratch(label: "dial.crypto.hmac_sha1", block: 64 * 1024) {
       inner := #alloc([]u8, 64 + msg.len)
       defer zero_bytes(inner)
       for i in 0..64 { inner[i] = kblk[i] ^ 0x36 }
@@ -608,9 +610,7 @@ struct TotpParams {
 
 fn parse_totp_params(raw: str) TotpParams!io.IoErr {
   t := strings.trim(raw)
-  if !strings.starts_with(t, "otpauth://") {
-    return .{ secret: t, period: 30, digits: 6, alg: 1 }
-  }
+  if !strings.starts_with(t, "otpauth://") { return .{ secret: t, period: 30, digits: 6, alg: 1 } }
   q := strings.cut(t, "?")
   if !q.found { fail .InvalidInput }
   query := strings.cut(q.after, "#").before
@@ -679,8 +679,10 @@ fn totp_at_into(buf: *[8]u8, secret_or_uri: str, unix_secs: i64) TotpCode!io.IoE
     if key.len == 0 { fail .InvalidInput }
     mac_len = totp_compute_mac(params.alg, &mac, key, ctr_bytes[..])
   } else {
-    region scratch(block: 64 * 1024) {
-      sec_b32 := if has_pct { urls.percent_decode(params.secret) catch { fail .InvalidInput } } else { params.secret }
+    region scratch(label: "dial.crypto.totp", limit: 64 * 1024, zero_on_exit: true) {
+      sec_b32 := if has_pct {
+        urls.percent_decode(params.secret) catch { fail .InvalidInput }
+      } else { params.secret }
       key := try base32_decode(sec_b32)
       defer zero_bytes(key)
       if key.len == 0 { fail .InvalidInput }
@@ -747,6 +749,7 @@ pub fn mint_bearer_token(key: *const [32]u8, token_id: str, subject: str) str!io
   _ = slice.copy(out[p..p + 24], nonce_hex[..])
 
   mac: [32]u8
+  defer zero_bytes(mac[..])
   _ = hmac.sha256(mac[..], key.*[..], out[..body_len])
   out[body_len] = '.'
   _ = hex_enc.encode_to(out[body_len + 1..], mac[..16])

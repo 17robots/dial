@@ -18,7 +18,7 @@ pub const NonAdminMaxAccessCertTtl: i64 = 86400
 // Creating or replacing the root CA needs admin. An existing CA is replaced only when the
 // request says "force": true, since every certificate it issued stops chaining.
 fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.pki_init", limit: 512 * 1024, zero_on_exit: true) {
     cn: str = "Dial Internal Root CA"
     days: i64 = 3650
     force := false
@@ -116,7 +116,7 @@ fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerStat
 }
 
 fn h_pki_ca(res: *http.Response, _req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.pki_ca", limit: 256 * 1024, block: 64 * 1024) {
     state_lock(st)
     ca := pki_load_ca(st.store, "default") catch err {
       status := store_err_status(st.store, err)
@@ -131,7 +131,7 @@ fn h_pki_ca(res: *http.Response, _req: *const http.Request, st: *DialServerState
 }
 
 fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.pki_issue", limit: 512 * 1024, zero_on_exit: true) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, json_err("invalid JSON"))
       return
@@ -147,6 +147,7 @@ fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerSta
       return
     }
     sans: [..]str
+    #reserve(&sans, 8)
     sa := json.object_get(parsed, "sans")
     if json.is_array(sa) {
       si := sa.first
@@ -278,7 +279,7 @@ pub fn access_cert_identity(tok_subject: str, is_admin: bool, body_subject: str,
 }
 
 fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.pki_access_cert", limit: 512 * 1024, block: 64 * 1024) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, json_err("invalid JSON"))
       return
@@ -291,6 +292,7 @@ fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialSer
       return
     }
     targets: [..]str
+    #reserve(&targets, 8)
     ta := json.object_get(parsed, "targets")
     if json.is_array(ta) {
       ti := ta.first
@@ -353,7 +355,6 @@ fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialSer
       return
     }
 
-    state_lock(st)
     tb: strings.Builder
     strings.push_format(&tb, "principal={} ttl={}s", princ, ttl)
     if targets.len > 0 {
@@ -363,14 +364,17 @@ fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialSer
         strings.push(&tb, targets[i])
       }
     }
-    record_audit(st.store, tok.subject, "pki_access_cert", subj, "ok", strings.text(&tb)) catch {}
+    audit_det := strings.text(&tb)
+
+    state_lock(st)
+    record_audit(st.store, tok.subject, "pki_access_cert", subj, "ok", audit_det) catch {}
     state_unlock(st)
     try send_json(res, 200, cert_json)
   }
 }
 
 fn h_pki_certs(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.pki_certs", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     limit := query_opt_i64(req, "limit", 0, 0, 10000) catch {
       try send_json_err(res, 400, "'limit' must be an integer from 0 to 10000")
       return
@@ -412,7 +416,7 @@ fn h_pki_certs(res: *http.Response, req: *const http.Request, st: *DialServerSta
 }
 
 fn h_pki_revoke(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.pki_revoke", limit: 256 * 1024, block: 64 * 1024) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json_err(res, 400, "invalid JSON")
       return

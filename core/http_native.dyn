@@ -21,7 +21,7 @@ pub struct NativeHttpResp {
 
 pub nocopy struct DialHttpClient {
   pool: http.ClientPool,
-  roots_mem: region,
+  roots_mem: region = region(label: "dial.http_client.roots", limit: 4 * 1024 * 1024),
   roots_loaded: bool,
 }
 
@@ -31,22 +31,10 @@ pub fn dial_client_make(cacert_path: str, timeout_secs: i64) DialHttpClient!io.I
   c.pool.tls_insecure_skip_verify = false
   c.pool.timeout_ns = t_ns
   ca := strings.trim(cacert_path)
-  if ca.len == 0 {
-    region scratch {
-      env_ca := kit.env_or("DIAL_CACERT", "")
-      if env_ca.len > 0 {
-        raw := fs.read_all(env_ca, 4 * 1024 * 1024) catch { fail .NotFound }
-        in c.roots_mem {
-          anchors := tls13.load_pem_roots(raw) catch { fail .InvalidInput }
-          if anchors.len == 0 { fail .InvalidInput }
-          c.pool.tls_anchors = anchors
-          c.roots_loaded = true
-        }
-      }
-    }
-  } else {
-    region scratch {
-      raw := fs.read_all(ca, 4 * 1024 * 1024) catch { fail .NotFound }
+  region scratch(label: "dial.http_client.ca_load", limit: 8 * 1024 * 1024) {
+    eff_ca := if ca.len > 0 { ca } else { kit.env_or("DIAL_CACERT", "") }
+    if eff_ca.len > 0 {
+      raw := fs.read_all(eff_ca, 4 * 1024 * 1024) catch { fail .NotFound }
       in c.roots_mem {
         anchors := tls13.load_pem_roots(raw) catch { fail .InvalidInput }
         if anchors.len == 0 { fail .InvalidInput }
@@ -126,7 +114,7 @@ fn fetch_with_safe_redirects(
   if first_loc.len == 0 { return wrap_client_resp(first) }
 
   req_buf: [2048]u8
-  region req_mem(req_buf[..]) {
+  region req_mem(req_buf[..], label: "dial.http_client.redir") {
     cur_url: str = url
     cur_method: str = method
     cur_body: []const u8 = body
@@ -145,7 +133,7 @@ fn fetch_with_safe_redirects(
 
     hop: u32 = 1
     for {
-      region hop_mem {
+      region hop_mem(label: "dial.http_client.hop", limit: 16 * 1024 * 1024) {
         resp := try http.client_fetch(pool, cur_url, cur_method, cur_hdrs, cur_body, 0)
         if !is_redir_status(resp.status) || hop >= 5 {
           in out { return clone_client_resp(&resp) }
@@ -201,31 +189,35 @@ pub fn dial_client_api_request(
   method: str,
   path: str,
   body: str,
-) NativeHttpResp!io.IoErr in region {
+) NativeHttpResp!io.IoErr in region out {
   base := strings.trim(server_url)
   for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
-  url := strings.format("{}{}", base, path)
-  if !client.roots_loaded && !client.pool.tls_insecure_skip_verify &&
-    url.len >= 8 && strings.equal_ascii_fold(url[..8], "https://") {
-    in client.roots_mem {
-      loaded := true
-      http.pool_load_system_roots(&client.pool) catch { loaded = false }
-      if loaded { client.roots_loaded = true }
+  region req_sec(label: "dial.http_client.req", limit: 64 * 1024, zero_on_exit: true) {
+    url := strings.format("{}{}", base, path)
+    if !client.roots_loaded && !client.pool.tls_insecure_skip_verify &&
+      url.len >= 8 && strings.equal_ascii_fold(url[..8], "https://") {
+      in client.roots_mem {
+        loaded := true
+        http.pool_load_system_roots(&client.pool) catch { loaded = false }
+        if loaded { client.roots_loaded = true }
+      }
+    }
+    hdrs: [3]http.Header
+    hn: usize = 0
+    if token.len > 0 {
+      hdrs[hn] = .{ name: "Authorization", value: strings.format("Bearer {}", token) }
+      hn += 1
+      hdrs[hn] = .{ name: "X-Vault-Token", value: token }
+      hn += 1
+    }
+    if body.len > 0 {
+      hdrs[hn] = .{ name: "Content-Type", value: "application/json" }
+      hn += 1
+    }
+    in out {
+      return try fetch_with_safe_redirects(&client.pool, method, url, hdrs[..hn], body)
     }
   }
-  hdrs: [3]http.Header
-  hn: usize = 0
-  if token.len > 0 {
-    hdrs[hn] = .{ name: "Authorization", value: strings.format("Bearer {}", token) }
-    hn += 1
-    hdrs[hn] = .{ name: "X-Vault-Token", value: token }
-    hn += 1
-  }
-  if body.len > 0 {
-    hdrs[hn] = .{ name: "Content-Type", value: "application/json" }
-    hn += 1
-  }
-  return try fetch_with_safe_redirects(&client.pool, method, url, hdrs[..hn], body)
 }
 
 pub fn dial_api_request_with_ca(

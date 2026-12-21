@@ -20,7 +20,7 @@ fn transit_err_text(err: io.IoErr, fallback: str) str {
 }
 
 fn h_transit_list(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.transit_list", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     limit := query_opt_i64(req, "limit", 0, 0, 10000) catch {
       try send_json_err(res, 400, "'limit' must be an integer from 0 to 10000")
       return
@@ -61,7 +61,7 @@ fn h_transit_list(res: *http.Response, req: *const http.Request, st: *DialServer
 }
 
 fn h_transit_create(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.transit_create", limit: 256 * 1024, zero_on_exit: true) {
     name := transit_name(req) catch {
       try send_json_err(res, 400, BadTransitName)
       return
@@ -144,7 +144,7 @@ fn h_transit_create(res: *http.Response, req: *const http.Request, st: *DialServ
 }
 
 fn h_transit_config(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.transit_config", limit: 256 * 1024, block: 64 * 1024) {
     name := transit_name(req) catch {
       try send_json_err(res, 400, BadTransitName)
       return
@@ -212,7 +212,7 @@ fn h_transit_config(res: *http.Response, req: *const http.Request, st: *DialServ
 }
 
 fn h_transit_rotate(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.transit_rotate", limit: 512 * 1024, zero_on_exit: true) {
     name := transit_name(req) catch {
       try send_json_err(res, 400, BadTransitName)
       return
@@ -269,7 +269,7 @@ fn h_transit_rotate(res: *http.Response, req: *const http.Request, st: *DialServ
 }
 
 fn h_transit_encrypt(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.transit_encrypt", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     name := transit_name(req) catch {
       try send_json_err(res, 400, BadTransitName)
       return
@@ -334,7 +334,7 @@ fn h_transit_encrypt(res: *http.Response, req: *const http.Request, st: *DialSer
 }
 
 fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.transit_decrypt", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     name := transit_name(req) catch {
       try send_json_err(res, 400, BadTransitName)
       return
@@ -390,7 +390,7 @@ fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialSer
 }
 
 fn h_transit_rewrap(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.transit_rewrap", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     name := transit_name(req) catch {
       try send_json_err(res, 400, BadTransitName)
       return
@@ -447,7 +447,7 @@ fn h_transit_rewrap(res: *http.Response, req: *const http.Request, st: *DialServ
 }
 
 fn h_transit_sign(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.transit_sign", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     name := transit_name(req) catch {
       try send_json_err(res, 400, BadTransitName)
       return
@@ -501,7 +501,7 @@ fn h_transit_sign(res: *http.Response, req: *const http.Request, st: *DialServer
 }
 
 fn h_transit_verify(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.transit_verify", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     name := transit_name(req) catch {
       try send_json_err(res, 400, BadTransitName)
       return

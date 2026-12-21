@@ -59,10 +59,8 @@ struct TransitKeyCache {
 fn transit_zero_entry(e: *TransitCachedKey) {
   for i in 0..e.versions.len {
     v := &e.versions[i]
-    for j in 0..32 {
-      v.key[j] = 0
-      v.pub_key[j] = 0
-    }
+    zero_bytes(v.key[..])
+    zero_bytes(v.pub_key[..])
     v.has_pub_key = false
   }
   empty_v: []TransitCachedVersion
@@ -214,10 +212,8 @@ fn transit_copy_version(store: *DialStore, slot: usize, target_ver: i64) Transit
 }
 
 fn transit_zero_resolved(r: *TransitResolvedVersion) {
-  for j in 0..32 {
-    r.ver.key[j] = 0
-    r.ver.pub_key[j] = 0
-  }
+  zero_bytes(r.ver.key[..])
+  zero_bytes(r.ver.pub_key[..])
 }
 
 fn transit_get_cached(store: *DialStore, name: str) usize!io.IoErr {
@@ -225,7 +221,7 @@ fn transit_get_cached(store: *DialStore, name: str) usize!io.IoErr {
   hit := transit_cache_find(store, name)
   if hit < TransitCacheCap { return hit }
 
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "dial.transit.load_key", limit: 256 * 1024, zero_on_exit: true) {
     stmt := try sq.cached_str(
       store.stmts,
       "SELECT name, key_type, latest_version, min_decryption_version, versions_enc, created_at, rotated_at FROM transit_keys WHERE name = ?",
@@ -249,9 +245,7 @@ fn transit_get_cached(store: *DialStore, name: str) usize!io.IoErr {
     } else {
       try aead_open_str(&store.master_key, transit_key_aad_legacy(rec_name), enc)
     }
-    defer {
-      for i in 0..plain.len { plain[i] = 0 }
-    }
+    defer zero_bytes(plain)
     vobj := json.parse_borrowed_bytes(plain) catch { fail .InvalidInput }
 
     n: usize = 0
@@ -263,10 +257,8 @@ fn transit_get_cached(store: *DialStore, name: str) usize!io.IoErr {
     tmp_vers := #alloc([]TransitCachedVersion, n)
     defer {
       for i in 0..tmp_vers.len {
-        for j in 0..32 {
-          tmp_vers[i].key[j] = 0
-          tmp_vers[i].pub_key[j] = 0
-        }
+        zero_bytes(tmp_vers[i].key[..])
+        zero_bytes(tmp_vers[i].pub_key[..])
       }
     }
     idx: usize = 0
@@ -276,11 +268,11 @@ fn transit_get_cached(store: *DialStore, name: str) usize!io.IoErr {
         ver := parse_canonical_version(it.key) catch { fail .InvalidInput }
         if it.text.len != 44 { fail .InvalidInput }
         raw_buf: [32]u8
+        defer zero_bytes(raw_buf[..])
         raw := base64.decode_to(raw_buf[..], it.text) catch { fail .InvalidInput }
         if raw.len != 32 { fail .InvalidInput }
         v := TransitCachedVersion{ version: ver }
         for j in 0..32 { v.key[j] = raw_buf[j] }
-        for j in 0..32 { raw_buf[j] = 0 }
         if is_signing {
           ed25519.public_key(v.pub_key[..], v.key[..]) catch { fail .InvalidInput }
           v.has_pub_key = true
@@ -348,13 +340,13 @@ pub fn transit_create_key(store: *DialStore, name: str, key_type: str) TransitKe
   k := try generate_key32()
   defer zero_bytes(k[..])
   kb64_buf: [44]u8
+  defer zero_bytes(kb64_buf[..])
   _ = base64.encode_to(kb64_buf[..], k[..])
   vjson_buf: [64]u8
+  defer zero_bytes(vjson_buf[..])
   vjson := fmt.format_to(vjson_buf[..], "{{\"1\":\"{}\"}}", #cast(str, kb64_buf[..])) catch { fail .Capacity }
   enc_buf: [256]u8
   enc := try aead_seal_bound_to(enc_buf[..], &store.master_key, "transit-key", [name], vjson)
-  for j in 0..44 { kb64_buf[j] = 0 }
-  for j in 0..vjson_buf.len { vjson_buf[j] = 0 }
   now := now_unix_secs()
   stmt := try sq.cached_str(
     store.stmts,
@@ -379,6 +371,7 @@ pub fn transit_create_key(store: *DialStore, name: str, key_type: str) TransitKe
     return transit_record_from_cached(store, reloaded)
   }
   v1 := TransitCachedVersion{ version: 1, key: k }
+  defer zero_bytes(v1.key[..])
   if kt == TransitTypeEd25519 {
     ed25519.public_key(v1.pub_key[..], v1.key[..]) catch { fail .InvalidInput }
     v1.has_pub_key = true
@@ -476,7 +469,7 @@ pub fn transit_rotate_key(store: *DialStore, name: str) TransitKeyRecord!io.IoEr
   created_at: i64 = 0
   is_signing := false
   old_len: usize = 0
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "dial.transit.rotate", limit: 256 * 1024, zero_on_exit: true) {
     key_type_copy: str = ""
     in store.transit_mem {
       e := &store.transit_cache.entries[slot]
@@ -493,10 +486,8 @@ pub fn transit_rotate_key(store: *DialStore, name: str) TransitKeyRecord!io.IoEr
     new_vers := #alloc([]TransitCachedVersion, old_len + 1)
     defer {
       for i in 0..new_vers.len {
-        for j in 0..32 {
-          new_vers[i].key[j] = 0
-          new_vers[i].pub_key[j] = 0
-        }
+        zero_bytes(new_vers[i].key[..])
+        zero_bytes(new_vers[i].pub_key[..])
       }
     }
     in store.transit_mem {
@@ -507,6 +498,7 @@ pub fn transit_rotate_key(store: *DialStore, name: str) TransitKeyRecord!io.IoEr
     nk := try generate_key32()
     defer zero_bytes(nk[..])
     kb64: [44]u8
+    defer zero_bytes(kb64[..])
     vbuf: [24]u8
 
     w := json.region_writer((old_len + 1) * 56 + 16)
@@ -519,7 +511,6 @@ pub fn transit_rotate_key(store: *DialStore, name: str) TransitKeyRecord!io.IoEr
     _ = base64.encode_to(kb64[..], nk[..])
     json.field(&w, #cast(str, fmt.i64_decimal_to(vbuf[..], next_ver)), #cast(str, kb64[..]))
     json.object_end(&w)
-    for j in 0..44 { kb64[j] = 0 }
 
     vjson := json.finish_bytes(&w) catch { fail .Capacity }
     enc := try aead_seal_bound(&store.master_key, "transit-key", [name], vjson)
@@ -547,7 +538,8 @@ pub fn transit_rotate_key(store: *DialStore, name: str) TransitKeyRecord!io.IoEr
 }
 
 fn transit_extract_version_key(vobj: *const json.Value, ver: i64) [32]u8!io.IoErr {
-  region {
+  buf: [512]u8
+  region sec(buf[..], label: "dial.transit.extract_key", zero_on_exit: true) {
     vk := strings.format("{}", ver)
     kb64 := json.get<str>(vobj, vk) catch { fail .NotFound }
     raw := try b64_decode(kb64)
@@ -604,7 +596,7 @@ fn transit_encrypt_raw(key: *const [32]u8, name: str, ver: i64, plain: []const u
     _ = base64.encode_to(out[prefix_len..], env)
     return #cast(str, out)
   }
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "dial.transit.encrypt_env", block: 64 * 1024) {
     env_h := #alloc([]u8, env_len)
     env := try aead_seal_bound_to(env_h, key, "transit-data", [name, ver_s], plain)
     _ = base64.encode_to(out[prefix_len..], env)
@@ -621,7 +613,7 @@ fn transit_open_env_to(dst: []u8, key: *const [32]u8, name: str, ver: i64, env: 
   if !strings.starts_with(env, "dial-v1:") { fail .InvalidInput }
   aad_stack: [576]u8
   aad := fmt.format_to(aad_stack[..], "transit:{}:v{}", name, ver) catch {
-    region scratch(block: 64 * 1024) {
+    region scratch(label: "dial.transit.legacy_aad", limit: 64 * 1024) {
       laad := transit_data_aad_legacy(name, ver)
       return try aead_open_prefixed_to(dst, key, laad, env[8..])
     }
@@ -636,7 +628,7 @@ fn transit_resolve_encrypt_key(store: *DialStore, name: str) TransitResolvedVers
   slot := transit_get_cached(store, name) catch err {
     case err {
       .NotFound => {
-        region scratch(block: 64 * 1024) {
+        region scratch(label: "dial.transit.autocreate", limit: 64 * 1024) {
           _ = try transit_create_key(store, name, TransitTypeAead)
         }
         break try transit_get_cached(store, name)
@@ -663,9 +655,7 @@ fn transit_encrypt_with_key(rv: *const TransitResolvedVersion, name: str, plaint
   if max_p <= 256 {
     pbuf: [256]u8
     plain := base64.decode_to(pbuf[..], plaintext_b64) catch { fail .InvalidInput }
-    defer {
-      for i in 0..plain.len { pbuf[i] = 0 }
-    }
+    defer zero_bytes(pbuf[..plain.len])
     in out {
       ct := try transit_encrypt_raw(&rv.ver.key, name, rv.latest_version, plain)
       return .{ ciphertext: ct, key_version: rv.latest_version }
@@ -674,19 +664,15 @@ fn transit_encrypt_with_key(rv: *const TransitResolvedVersion, name: str, plaint
   if max_p <= 1024 {
     pbuf: [1024]u8
     plain := base64.decode_to(pbuf[..], plaintext_b64) catch { fail .InvalidInput }
-    defer {
-      for i in 0..plain.len { pbuf[i] = 0 }
-    }
+    defer zero_bytes(pbuf[..plain.len])
     in out {
       ct := try transit_encrypt_raw(&rv.ver.key, name, rv.latest_version, plain)
       return .{ ciphertext: ct, key_version: rv.latest_version }
     }
   }
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "dial.transit.encrypt_buf", block: 64 * 1024) {
     plain := base64.decode_str(plaintext_b64) catch { fail .InvalidInput }
-    defer {
-      for i in 0..plain.len { plain[i] = 0 }
-    }
+    defer zero_bytes(plain)
     in out {
       ct := try transit_encrypt_raw(&rv.ver.key, name, rv.latest_version, plain)
       return .{ ciphertext: ct, key_version: rv.latest_version }
@@ -731,9 +717,7 @@ fn transit_decrypt_with_key(rv: *const TransitResolvedVersion, name: str, wire: 
     if !rv.found { fail .NotFound }
     pbuf: [384]u8
     plain := try transit_open_env_to(pbuf[..], &rv.ver.key, name, ver, env)
-    defer {
-      for i in 0..plain.len { pbuf[i] = 0 }
-    }
+    defer zero_bytes(pbuf[..plain.len])
     in out {
       return b64_encode(plain)
     }
@@ -747,15 +731,13 @@ fn transit_decrypt_with_key(rv: *const TransitResolvedVersion, name: str, wire: 
     if !rv.found { fail .NotFound }
     pbuf: [1536]u8
     plain := try transit_open_env_to(pbuf[..], &rv.ver.key, name, ver, env)
-    defer {
-      for i in 0..plain.len { pbuf[i] = 0 }
-    }
+    defer zero_bytes(pbuf[..plain.len])
     in out {
       return b64_encode(plain)
     }
   }
 
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "dial.transit.decrypt_buf", block: 64 * 1024) {
     ebuf := base64.decode_str(wire.payload) catch { fail .InvalidInput }
     env := #cast(str, ebuf)
     if rv.is_signing && !strings.starts_with(env, "dial-v1:") { fail .Unsupported }
@@ -769,9 +751,7 @@ fn transit_decrypt_with_key(rv: *const TransitResolvedVersion, name: str, wire: 
     } else {
       plain = try aead_open_str(&rv.ver.key, transit_data_aad_legacy(name, ver), env)
     }
-    defer {
-      for i in 0..plain.len { plain[i] = 0 }
-    }
+    defer zero_bytes(plain)
     in out {
       return b64_encode(plain)
     }
@@ -828,16 +808,14 @@ fn transit_rewrap_with_keys(keys: *const TransitRewrapResolved, name: str) Trans
     if !rv_latest.found { fail .NotFound }
     pbuf: [1536]u8
     plain := try transit_open_env_to(pbuf[..], &rv.ver.key, name, ver, env)
-    defer {
-      for i in 0..plain.len { pbuf[i] = 0 }
-    }
+    defer zero_bytes(pbuf[..plain.len])
     in out {
       ct := try transit_encrypt_raw(&rv_latest.ver.key, name, rv_latest.latest_version, plain)
       return .{ ciphertext: ct, key_version: rv_latest.latest_version }
     }
   }
 
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "dial.transit.rewrap_buf", block: 64 * 1024) {
     ebuf := base64.decode_str(wire.payload) catch { fail .InvalidInput }
     env := #cast(str, ebuf)
     if rv.is_signing && !strings.starts_with(env, "dial-v1:") { fail .Unsupported }
@@ -853,9 +831,7 @@ fn transit_rewrap_with_keys(keys: *const TransitRewrapResolved, name: str) Trans
     } else {
       plain = try aead_open_str(&rv.ver.key, transit_data_aad_legacy(name, ver), env)
     }
-    defer {
-      for i in 0..plain.len { plain[i] = 0 }
-    }
+    defer zero_bytes(plain)
     in out {
       ct := try transit_encrypt_raw(&rv_latest.ver.key, name, rv_latest.latest_version, plain)
       return .{ ciphertext: ct, key_version: rv_latest.latest_version }
@@ -896,7 +872,7 @@ fn transit_sign_with_key(rv: *const TransitResolvedVersion, input_b64: str) str!
     msg := base64.decode_to(mbuf[..], input_b64) catch { fail .InvalidInput }
     ed25519.sign(sig[..], msg, rv.ver.key[..]) catch { fail .InvalidInput }
   } else {
-    region scratch(block: 64 * 1024) {
+    region scratch(label: "dial.transit.sign_buf", block: 64 * 1024) {
       msg := base64.decode_str(input_b64) catch { fail .InvalidInput }
       ed25519.sign(sig[..], msg, rv.ver.key[..]) catch { fail .InvalidInput }
     }
@@ -964,7 +940,7 @@ fn transit_verify_with_key(rv: *const TransitResolvedVersion, input_b64: str, wi
     msg := base64.decode_to(mbuf[..], input_b64) catch { fail .InvalidInput }
     return ed25519.verify(sig, msg, pub_k[..])
   }
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "dial.transit.verify_buf", block: 64 * 1024) {
     msg := base64.decode_str(input_b64) catch { fail .InvalidInput }
     return ed25519.verify(sig, msg, pub_k[..])
   }

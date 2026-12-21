@@ -26,6 +26,7 @@ pub fn read_process_environ() []str in region {
   base := ep_ptr.*
   if base == nil { return [] }
   out_list: [..]str
+  #reserve(&out_list, 64)
   idx: usize = 0
   for {
     view := cffi.array(base, idx + 1)

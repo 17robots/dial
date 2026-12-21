@@ -62,14 +62,10 @@ pub fn auth_audit_limiter_allow(lim: *AuthAuditLimiter, now_secs: i64) bool {
         return false
       }
       next := (bucket << 16) | (cur_count + 1)
-      if atomic.compare_exchange_u64(&lim.state, cur, next, atomic.AcqRel) {
-        return true
-      }
+      if atomic.compare_exchange_u64(&lim.state, cur, next, atomic.AcqRel) { return true }
     } else {
       next := (bucket << 16) | 1
-      if atomic.compare_exchange_u64(&lim.state, cur, next, atomic.AcqRel) {
-        return true
-      }
+      if atomic.compare_exchange_u64(&lim.state, cur, next, atomic.AcqRel) { return true }
     }
   }
 }
@@ -85,10 +81,10 @@ struct MetricsCache {
 nocopy struct DialServerState {
   store: *DialStore,
   enable_ui: bool,
-  meta_mem: region,
+  meta_mem: region = region(label: "dial.server.meta", limit: 256 * 1024),
   suite_json: str,
   auto_mode_initial: str,
-  unseal_mem: region,
+  unseal_mem: region = region(label: "dial.server.unseal", limit: 64 * 1024, zero_on_exit: true),
   pending_shares: [..]str,
   unseal_prog_atomic: atomic.AtomicU32,
   unseal_failures: u32,
@@ -157,7 +153,7 @@ fn send_json_err(res: *http.Response, status: u16, msg: str) !io.IoErr {
   json.field(&w, "error", msg)
   json.object_end(&w)
   body := json.finish(&w) catch {
-    region scratch(block: 64 * 1024) {
+    region scratch(label: "dial.http.err_json", limit: 64 * 1024) {
       try send_json(res, status, json_err(msg))
       return
     }
@@ -384,7 +380,7 @@ fn h_web_ui(res: *http.Response, req: *const http.Request, st: *DialServerState)
     })
     return
   }
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.web_ui", limit: 2 * 1024 * 1024, block: 64 * 1024) {
     html := dial_web_ui_html() catch {
       try http.respond_str(res, "failed to decompress embedded Web UI\n", .{ status: 500, content_type: "text/plain" })
       return
@@ -474,7 +470,7 @@ fn h_health(res: *http.Response, _req: *const http.Request, st: *DialServerState
   w := json.writer(resp_buf[..])
   write_health_json(&w, initialized, sealed, shn, thr, prog, auto_mode, st)
   body := json.finish(&w) catch {
-    region req_mem(block: 64 * 1024) {
+    region req_mem(label: "dial.http.health", limit: 256 * 1024, block: 64 * 1024) {
       rw := json.region_writer(4096)
       write_health_json(&rw, initialized, sealed, shn, thr, prog, auto_mode, st)
       try send_json(res, 200, json.finish(&rw) catch "{}")
@@ -485,7 +481,7 @@ fn h_health(res: *http.Response, _req: *const http.Request, st: *DialServerState
 }
 
 fn h_init(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.init", limit: 512 * 1024, zero_on_exit: true) {
     sn: i64 = 5
     tk: i64 = 0
     has_tk := false
@@ -559,7 +555,7 @@ fn clear_server_unseal(st: *DialServerState) {
 }
 
 fn h_unseal(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.unseal", limit: 256 * 1024, zero_on_exit: true) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, json_err("invalid JSON"))
       return
@@ -572,6 +568,7 @@ fn h_unseal(res: *http.Response, req: *const http.Request, st: *DialServerState)
     }
     // Reject a malformed share at once; the shares already submitted stay.
     ps := parse_shamir_share(share) catch .{}
+    defer zero_bytes(ps.y[..])
     if ps.x == 0 {
       try send_json(res, 400, json_err("malformed share: expected dial-share-v1:<1-255>:<64 hex digits> (unseal progress kept)"))
       return
@@ -598,6 +595,7 @@ fn h_unseal(res: *http.Response, req: *const http.Request, st: *DialServerState)
     thr: usize = st.store.threshold_k
     for prev in st.pending_shares {
       pp := parse_shamir_share(prev) catch .{}
+      defer zero_bytes(pp.y[..])
       if pp.x == ps.x {
         prog := st.pending_shares.len
         state_unlock(st)
@@ -650,7 +648,7 @@ fn h_seal(res: *http.Response, req: *const http.Request, st: *DialServerState) !
     try send_json(res, 200, "{\"sealed\":true}")
     return
   }
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.seal", limit: 256 * 1024, zero_on_exit: true) {
     state_lock(st)
     if st.store.sealed {
       state_unlock(st)
@@ -671,7 +669,7 @@ fn h_seal(res: *http.Response, req: *const http.Request, st: *DialServerState) !
 }
 
 fn h_metrics(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.metrics", limit: 256 * 1024, block: 64 * 1024) {
     if store_is_sealed(st.store) {
       try send_json_err(res, 503, "vault is sealed")
       return
@@ -769,7 +767,7 @@ fn h_metrics(res: *http.Response, req: *const http.Request, st: *DialServerState
 // --- KV Handlers ---
 
 fn h_kv_list(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.kv_list", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     // Listing one namespace needs read on "<ns>/"; listing every namespace needs admin.
     ns_buf: [256]u8
     ns_q := query_param_checked(ns_buf[..], req, "ns", "")
@@ -834,7 +832,7 @@ fn h_kv_list(res: *http.Response, req: *const http.Request, st: *DialServerState
 }
 
 fn h_kv_get(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.kv_get", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     ns_buf: [256]u8
     path_buf: [512]u8
     ns_q := query_param_checked(ns_buf[..], req, "ns", "default")
@@ -889,7 +887,7 @@ fn h_kv_get(res: *http.Response, req: *const http.Request, st: *DialServerState)
 }
 
 fn h_kv_versions(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.kv_versions", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     ns_buf: [256]u8
     path_buf: [512]u8
     ns_q := query_param_checked(ns_buf[..], req, "ns", "default")
@@ -943,7 +941,7 @@ fn h_kv_versions(res: *http.Response, req: *const http.Request, st: *DialServerS
 }
 
 fn h_kv_put(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.kv_put", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json_err(res, 400, "invalid JSON")
       return
@@ -1032,7 +1030,7 @@ fn h_kv_put(res: *http.Response, req: *const http.Request, st: *DialServerState)
 }
 
 fn h_kv_delete(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.kv_delete", limit: 256 * 1024, block: 64 * 1024) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json_err(res, 400, "invalid JSON")
       return
@@ -1092,7 +1090,7 @@ fn h_kv_delete(res: *http.Response, req: *const http.Request, st: *DialServerSta
 // --- Tokens Handlers ---
 
 fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.tokens_list", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     limit := query_opt_i64(req, "limit", 0, 0, 10000) catch {
       try send_json_err(res, 400, "'limit' must be an integer from 0 to 10000")
       return
@@ -1133,7 +1131,7 @@ fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *DialServerS
 }
 
 fn h_token_create(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.token_create", limit: 256 * 1024, zero_on_exit: true) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, json_err("invalid JSON"))
       return
@@ -1219,7 +1217,7 @@ fn h_token_create(res: *http.Response, req: *const http.Request, st: *DialServer
 }
 
 fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.token_revoke", limit: 256 * 1024, block: 64 * 1024) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, json_err("invalid JSON"))
       return
@@ -1271,7 +1269,7 @@ fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *DialServer
 
 // Vault-compatible lookup-self: who the presented token is. Any valid token may ask.
 fn h_token_lookup_self(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.token_lookup", limit: 256 * 1024, block: 64 * 1024) {
     raw := extract_req_token(req)
     state_lock(st)
     tok := lookup_token(st.store, raw) catch .{}
@@ -1327,7 +1325,7 @@ struct AuditVerifyJob {
 
 fn audit_verify_job_work(job: *AuditVerifyJob) {
   defer { job.hk = hmac.Sha256Key{} }
-  region work(block: 64 * 1024) {
+  region work(label: "dial.job.audit_verify", limit: 2 * 1024 * 1024, block: 64 * 1024) {
     db_path := #cast(str, job.db_path[..job.db_path_len])
     vr := verify_audit_chain_snapshot(db_path, job.keyed, &job.hk, job.audit_pinned)
     job.http_status = if vr.ok { 200 } else { 409 }
@@ -1348,7 +1346,7 @@ fn audit_verify_job_finish(res: *http.Response, _req: *const http.Request, job: 
 }
 
 fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(block: 64 * 1024) {
+  region req_mem(label: "dial.http.fallback", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     p := req.path
 
     // Audit endpoints
@@ -1742,7 +1740,7 @@ fn dial_dispatch(res: *http.Response, req: *const http.Request, table: *http.Rou
 }
 
 pub fn parse_bind_ipv4(bind_addr: str, port: u16) socket.Ipv4Address!io.IoErr {
-  region scratch {
+  region scratch(label: "dial.net.parse_bind", limit: 64 * 1024) {
     spec := strings.format("{}:{}", strings.trim(bind_addr), port)
     return try socket.parse_ipv4(spec)
   }
@@ -1801,14 +1799,16 @@ pub fn serve_dial(store: *DialStore, cfg: *const DialServerConfig) !io.IoErr {
   listener := try net.listen_tcp_ipv4(&addr, 128)
   defer net.listener_close(&listener)
 
-  region {
+  region pool_mem(label: "dial.server.pool") {
     verify_pool := try tasks.open(tasks.Options{
       workers: 2,
       capacity: 16,
       stack_size: 256 * 1024,
       spawner: &spawner,
     })
-    defer { tasks.stop(verify_pool) catch {} }
+    defer {
+      tasks.stop(verify_pool) catch {}
+    }
     run_cfg := ecfg
     run_cfg.pool = verify_pool
     run_cfg.job_size = #sizeof(AuditVerifyJob)

@@ -30,7 +30,8 @@ fn derive_wrap_key_from_bytes(raw: []const u8) [32]u8 {
   trimmed := bytes.trim(raw)
   out: [32]u8
   if trimmed.len == 64 {
-    region {
+    buf: [256]u8
+    region sec(buf[..], label: "dial.autounseal.hex", zero_on_exit: true) {
       dec := hex_decode(#cast(str, trimmed)) catch []
       if dec.len == 32 {
         for i in 0..32 { out[i] = dec[i] }
@@ -64,7 +65,7 @@ pub fn load_or_create_keyfile_key(path: str) [32]u8!io.IoErr {
       }
       fs.close(&f)
     }
-    region {
+    region sec(label: "dial.autounseal.keyfile_read", limit: 128 * 1024, zero_on_exit: true) {
       raw := try fs.read_all(path, 65536)
       defer zero_bytes(raw)
       if bytes.trim(raw).len == 0 { fail .InvalidInput }
@@ -76,7 +77,8 @@ pub fn load_or_create_keyfile_key(path: str) [32]u8!io.IoErr {
     try fs.make_directory_all(dir)
   }
   fresh := try generate_key32()
-  region {
+  buf: [512]u8
+  region sec(buf[..], label: "dial.autounseal.keyfile_write", zero_on_exit: true) {
     hex := strings.format("{}\n", hex_encode(fresh[..]))
     // Owner-only from the moment it exists: no window where the wrap key is world-readable.
     try write_private_file(path, hex)
@@ -97,7 +99,7 @@ pub fn load_tpm2_unseal_key(handle: str) [32]u8!io.IoErr {
   if !fs.exists("/dev/tpmrm0") && !fs.exists("/dev/tpm0") { fail .NotFound }
   h := if handle.len == 0 { "0x81000001" } else { handle }
   if !valid_tpm_handle(h) { fail .InvalidInput }
-  region {
+  region sec(label: "dial.autounseal.tpm", limit: 256 * 1024, zero_on_exit: true) {
     env_buf: [1]str
     en: usize = 0
     path_v := process.environment("PATH") catch ""
@@ -200,7 +202,7 @@ pub fn write_private_file(path: str, text: str) !io.IoErr {
   if info_ok {
     if fs.is_symbolic_link(info) || !fs.is_file(info) { fail .PermissionDenied }
   }
-  region scratch {
+  region scratch(label: "dial.fs.write_private", limit: 64 * 1024) {
     rnd := try random_hex(8)
     tmp_path := strings.format("{}.tmp.{}", path, rnd)
     f := try fs.create_private(tmp_path)

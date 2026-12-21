@@ -1087,11 +1087,17 @@ fn test_secret_input_equals_syntax_and_bind_ipv4_and_auth_check() {
 
     // Deleting/revoking nonexistent records returns NotFound.
     kv_nf := false
-    kv_delete(&store, "prod", "does-not-exist") catch err { if err == .NotFound { kv_nf = true } }
+    kv_delete(&store, "prod", "does-not-exist") catch err {
+      if err == .NotFound { kv_nf = true }
+    }
     tok_nf := false
-    revoke_token_by_id(&store, "tok_missing") catch err { if err == .NotFound { tok_nf = true } }
+    revoke_token_by_id(&store, "tok_missing") catch err {
+      if err == .NotFound { tok_nf = true }
+    }
     cert_nf := false
-    pki_revoke_cert(&store, 99999) catch err { if err == .NotFound { cert_nf = true } }
+    pki_revoke_cert(&store, 99999) catch err {
+      if err == .NotFound { cert_nf = true }
+    }
     testing.expect(kv_nf && tok_nf && cert_nf, "missing delete/revoke returns NotFound")
 
     // Transit empty plaintext + min_decryption_version enforcement.

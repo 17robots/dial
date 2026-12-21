@@ -33,9 +33,9 @@ fn open_canary(key: *const [32]u8, canary_enc: str) []u8!io.IoErr in region {
 }
 
 pub nocopy struct DialStore {
-  mem: region,
-  transit_mem: region,
-  webhook_mem: region,
+  mem: region = region(label: "dial.store.mem"),
+  transit_mem: region = region(label: "dial.store.transit_cache", limit: 768 * 1024, zero_on_exit: true),
+  webhook_mem: region = region(label: "dial.store.webhook", limit: 512 * 1024),
   db: sq.Database,
   db_path: str,
   sealed: bool,
@@ -95,10 +95,8 @@ fn store_activate_key(store: *DialStore, key: *const [32]u8) {
 
 fn store_clear_secrets(store: *DialStore) {
   transit_cache_clear(store)
-  for i in 0..32 {
-    store.master_key[i] = 0
-    store.audit_key_cached[i] = 0
-  }
+  zero_bytes(store.master_key[..])
+  zero_bytes(store.audit_key_cached[..])
   store.audit_hmac_key = hmac.Sha256Key{}
   store.audit_key_ready = false
   store_set_sealed(store, true)
@@ -197,12 +195,10 @@ fn make_store_files_private(db_path: str) !io.IoErr {
   if !has_db {
     f := try fs.create_private(db_path)
     fs.close(&f)
-  } else if fs.is_symbolic_link(db_info) || !fs.is_file(db_info) {
-    fail .PermissionDenied
-  }
+  } else if fs.is_symbolic_link(db_info) || !fs.is_file(db_info) { fail .PermissionDenied }
   suffixes: [4]str = ["", "-journal", "-wal", "-shm"]
   for sfx in suffixes {
-    region {
+    region scratch(label: "dial.store.chmod", limit: 64 * 1024) {
       p := strings.format("{}{}", db_path, sfx)
       has_p := true
       info := fs.link_metadata(p) catch err {
@@ -312,7 +308,7 @@ pub fn open_store_read_only(db_path: str) DialStore!io.IoErr {
   sn: u8 = 0
   tk: u8 = 0
   pinned := false
-  region {
+  region scratch(label: "dial.store.open_ro", limit: 64 * 1024) {
     pbuf := #alloc([]u8, db_path.len + 1)
     path := cffi.string_into(pbuf, db_path) catch { fail .InvalidInput }
     raw: rawptr = nil
@@ -518,7 +514,7 @@ fn store_has_v2_data(store: *const DialStore) bool!io.IoErr {
 fn legacy_canary_rolled_back(store: *const DialStore) bool!io.IoErr {
   if try store_has_v2_data(store) { return true }
   if try audit_has_v2_rows(store) {
-    region {
+    region scratch(label: "dial.store.canary_check", limit: 64 * 1024) {
       head := try load_audit_head(store)
       if !head.found { return true }
     }
@@ -540,7 +536,7 @@ fn set_canary(store: *const DialStore, canary: str) !io.IoErr {
 pub fn unseal_vault_with_key(store: *DialStore, key: *const [32]u8) bool!io.IoErr {
   if !store.initialized { fail .NotFound }
   store.unseal_refusal = ""
-  region {
+  region sec(label: "dial.store.unseal", limit: 64 * 1024, zero_on_exit: true) {
     q := try sq.prepare_str(store.db, "SELECT canary_enc FROM seal_meta WHERE id = 1")
     defer sq.finalize(&q.statement)
     if !(try sq.next(&q.statement)) { fail .NotFound }
@@ -610,7 +606,8 @@ pub fn require_unsealed(store: *const DialStore) !io.IoErr {
 // Wraps the unsealed 32-byte master key under `wrap_key` (keyfile or TPM 2.0) and stores it in `seal_auto`.
 pub fn enable_auto_unseal_key(store: *DialStore, mode: str, wrap_key: *const [32]u8) !io.IoErr {
   if !store.initialized || store.sealed { fail .PermissionDenied }
-  region {
+  buf: [2048]u8
+  region sec(buf[..], label: "dial.store.wrap_mk", zero_on_exit: true) {
     mk_b64 := base64.encode(store.master_key[..])
     wrapped := try aead_seal_str(wrap_key, "dial:auto-unseal:v1", mk_b64)
     prep := try sq.prepare_str(
@@ -634,7 +631,7 @@ pub fn auto_unseal_with_key(store: *DialStore, mode: str, wrap_key: *const [32]u
   if !store.initialized { fail .NotFound }
   mk: [32]u8
   defer zero_bytes(mk[..])
-  region {
+  region sec(label: "dial.store.unwrap_mk", limit: 64 * 1024, zero_on_exit: true) {
     q := try sq.prepare_str(store.db, "SELECT wrapped_mk FROM seal_auto WHERE id = 1")
     defer sq.finalize(&q.statement)
     if !(try sq.next(&q.statement)) { fail .NotFound }
@@ -879,23 +876,31 @@ pub fn kv_put(store: *DialStore, ns: str, path: str, value: str, ttl_secs: i64, 
   if own_tx { try sq.begin(store.db, .Immediate) }
   next_ver: i64 = 1
   vq := sq.cached_str(store.stmts, "SELECT COALESCE(MAX(version), 0) FROM kv_secrets WHERE namespace = ? AND path = ?") catch err {
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
   sq.done(vq)
   sq.bind_str(vq, 1, ns) catch err {
     sq.done(vq)
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
   sq.bind_str(vq, 2, path) catch err {
     sq.done(vq)
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
   if (sq.next(vq) catch err {
     sq.done(vq)
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }) {
     next_ver = sq.integer(vq, 0) + 1
@@ -910,80 +915,114 @@ pub fn kv_put(store: *DialStore, ns: str, path: str, value: str, ttl_secs: i64, 
     store.stmts,
     "INSERT INTO kv_secrets (namespace, path, version, value_enc, ttl_secs, expires_at, deleted, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
   ) catch err {
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
   sq.done(ins)
   defer sq.done(ins)
   sq.bind_str(ins, 1, ns) catch err {
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
   sq.bind_str(ins, 2, path) catch err {
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
   sq.bind_i64(ins, 3, next_ver) catch err {
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
   sq.bind_i64(ins, 5, ttl_secs) catch err {
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
   sq.bind_i64(ins, 6, exp) catch err {
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
   sq.bind_str(ins, 7, actor) catch err {
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
   sq.bind_i64(ins, 8, now) catch err {
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
 
   if env_len <= 384 {
     ebuf: [384]u8
     enc := aead_seal_bound_to(ebuf[..env_len], &store.master_key, "kv", [ns, path, ver_s], value) catch err {
-      if own_tx { sq.rollback(store.db) catch {} }
+      if own_tx {
+        sq.rollback(store.db) catch {}
+      }
       fail err
     }
     sq.bind_str(ins, 4, enc) catch err {
-      if own_tx { sq.rollback(store.db) catch {} }
+      if own_tx {
+        sq.rollback(store.db) catch {}
+      }
       fail err
     }
     _ = sq.step(ins) catch err {
-      if own_tx { sq.rollback(store.db) catch {} }
+      if own_tx {
+        sq.rollback(store.db) catch {}
+      }
       fail err
     }
   } else if env_len <= 1536 {
     ebuf: [1536]u8
     enc := aead_seal_bound_to(ebuf[..env_len], &store.master_key, "kv", [ns, path, ver_s], value) catch err {
-      if own_tx { sq.rollback(store.db) catch {} }
+      if own_tx {
+        sq.rollback(store.db) catch {}
+      }
       fail err
     }
     sq.bind_str(ins, 4, enc) catch err {
-      if own_tx { sq.rollback(store.db) catch {} }
+      if own_tx {
+        sq.rollback(store.db) catch {}
+      }
       fail err
     }
     _ = sq.step(ins) catch err {
-      if own_tx { sq.rollback(store.db) catch {} }
+      if own_tx {
+        sq.rollback(store.db) catch {}
+      }
       fail err
     }
   } else {
-    region scratch(block: 64 * 1024) {
+    region scratch(label: "dial.store.kv_put", block: 64 * 1024) {
       enc := aead_seal_bound(&store.master_key, "kv", [ns, path, ver_s], value) catch err {
-        if own_tx { sq.rollback(store.db) catch {} }
+        if own_tx {
+          sq.rollback(store.db) catch {}
+        }
         fail err
       }
       sq.bind_str(ins, 4, enc) catch err {
-        if own_tx { sq.rollback(store.db) catch {} }
+        if own_tx {
+          sq.rollback(store.db) catch {}
+        }
         fail err
       }
       _ = sq.step(ins) catch err {
-        if own_tx { sq.rollback(store.db) catch {} }
+        if own_tx {
+          sq.rollback(store.db) catch {}
+        }
         fail err
       }
     }
@@ -1164,7 +1203,7 @@ pub fn pki_ca_exists(store: *const DialStore, name: str) bool!io.IoErr {
 
 pub fn pki_save_ca(store: *const DialStore, ca: *const PkiCaBundle) !io.IoErr {
   try require_unsealed(store)
-  region scratch(block: 64 * 1024) {
+  region sec(label: "dial.store.pki_save_ca", limit: 256 * 1024, zero_on_exit: true) {
     seed_enc := try aead_seal_bound(&store.master_key, "pki-ca", [ca.name], ca.private_key_seed[..])
     stmt := try sq.cached_str(
       store.stmts,
@@ -1214,7 +1253,7 @@ pub fn pki_decrypt_ca_seed(store: *const DialStore, ca: *const PkiCaRecord) [32]
     if raw.len != 32 { fail .InvalidInput }
     return out
   }
-  region scratch(block: 64 * 1024) {
+  region sec(label: "dial.store.pki_ca_seed", limit: 64 * 1024, zero_on_exit: true) {
     raw := try aead_open_str(&store.master_key, strings.format("pki:ca:{}", ca.name), ca.key_seed_enc)
     if raw.len != 32 { fail .InvalidInput }
     out: [32]u8
@@ -1228,36 +1267,50 @@ pub fn pki_next_serial(store: *const DialStore, ca_name: str) i64!io.IoErr {
   own_tx := !sq.in_transaction(store.db)
   if own_tx { try sq.begin(store.db, .Immediate) }
   upd := sq.cached_str(store.stmts, "UPDATE pki_ca SET serial_seq = serial_seq + 1 WHERE name = ?") catch err {
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
   sq.done(upd)
   sq.bind_str(upd, 1, ca_name) catch err {
     sq.done(upd)
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
   _ = sq.step(upd) catch err {
     sq.done(upd)
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
   sq.done(upd)
   q := sq.cached_str(store.stmts, "SELECT serial_seq FROM pki_ca WHERE name = ?") catch err {
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
   sq.done(q)
   defer sq.done(q)
   sq.bind_str(q, 1, ca_name) catch err {
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }
   if !(sq.next(q) catch err {
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail err
   }) {
-    if own_tx { sq.rollback(store.db) catch {} }
+    if own_tx {
+      sq.rollback(store.db) catch {}
+    }
     fail .NotFound
   }
   ser := sq.integer(q, 0)
@@ -1379,7 +1432,7 @@ fn vault_verify_field_with_key(mk: *const [32]u8, owner: str, id: str, field: st
     try aead_verify_v2(mk, "vault-item", [owner, id, field], enc[8..])
     return
   }
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "dial.store.vault_verify", limit: 64 * 1024) {
     try aead_verify_bound(mk, vault_legacy_aad(owner, id), "vault-item", [owner, id, field], enc)
   }
 }
@@ -1405,7 +1458,7 @@ pub fn vault_upsert_item(store: *const DialStore, item: *const PersonalItemRecor
     id = #cast(str, id_buf)
   }
 
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "dial.store.vault_upsert", block: 64 * 1024) {
     owner: str = item.owner
     oq := try sq.cached_str(store.stmts, "SELECT owner FROM personal_items WHERE id = ?")
     sq.done(oq)

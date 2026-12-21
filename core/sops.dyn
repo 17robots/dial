@@ -76,7 +76,7 @@ fn sops_transform_string(
   inner: str,
   quote: str,
   is_encrypt: bool,
-) !io.IoErr in region {
+) !io.IoErr in region out {
   if is_encrypt {
     if strings.starts_with(inner, "ENC[dial-v1:") && strings.ends_with(inner, "]") {
       strings.push(b, quote)
@@ -84,20 +84,29 @@ fn sops_transform_string(
       strings.push(b, quote)
       return
     }
-    env := try aead_seal_str(key, aad, inner)
-    strings.push(b, quote)
-    strings.push(b, "ENC[")
-    strings.push(b, env)
-    strings.push(b, "]")
-    strings.push(b, quote)
+    region scratch(from: &out, label: "dial.sops.seal") {
+      env := try aead_seal_str(key, aad, inner)
+      in out {
+        strings.push(b, quote)
+        strings.push(b, "ENC[")
+        strings.push(b, env)
+        strings.push(b, "]")
+        strings.push(b, quote)
+      }
+    }
     return
   }
   if strings.starts_with(inner, "ENC[dial-v1:") && strings.ends_with(inner, "]") {
     env := inner[4..inner.len - 1]
-    plain := try aead_open_str(key, aad, env)
-    strings.push(b, quote)
-    strings.push_bytes(b, plain)
-    strings.push(b, quote)
+    region scratch(from: &out, label: "dial.sops.open") {
+      plain := try aead_open_str(key, aad, env)
+      defer zero_bytes(plain)
+      in out {
+        strings.push(b, quote)
+        strings.push_bytes(b, plain)
+        strings.push(b, quote)
+      }
+    }
     return
   }
   strings.push(b, quote)
@@ -227,7 +236,7 @@ fn sops_transform_dcf(key: *const [32]u8, src: str, is_encrypt: bool) str!io.IoE
         continue
       }
       if (expect_val || in_list) && val_key.len > 0 {
-        region scratch(block: 64 * 1024) {
+        region scratch(from: &out, label: "dial.sops.aad") {
           aad := sops_build_aad(blocks[..depth], val_key, if in_list { list_idx } else { -1 })
           in out {
             try sops_transform_string(&b, key, aad, inner, quote, is_encrypt)

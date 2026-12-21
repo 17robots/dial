@@ -299,9 +299,11 @@ pub fn pem_encode(label: str, der: []const u8) str in region {
   if b64_len <= 1024 {
     b64_stack: [1024]u8
     b64 := base64.encode_to(b64_stack[..b64_len], der)
-    return pem_write_into(out, label, b64)
+    res := pem_write_into(out, label, b64)
+    if strings.contains(label, "PRIVATE") { zero_bytes(b64_stack[..b64_len]) }
+    return res
   }
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "dial.pki.pem", block: 64 * 1024) {
     b64 := base64.encode(der)
     return pem_write_into(out, label, b64)
   }
@@ -383,7 +385,7 @@ fn sign_x509_ed25519(
   for s in sans { extra_len += s.len + 4 }
   if extra_len <= 512 {
     der_stack: [4096]u8
-    region scratch(der_stack[..]) {
+    region scratch(der_stack[..], label: "dial.pki.sign_der") {
       der := try sign_x509_ed25519_in_region(serial, issuer_cn, subject_cn, subject_pub, signer_seed, not_before, not_after, is_ca, sans)
       in out {
         copy := #alloc([]u8, der.len)
@@ -392,7 +394,7 @@ fn sign_x509_ed25519(
       }
     }
   }
-  region scratch(block: 64 * 1024) {
+  region scratch(from: &out, label: "dial.pki.sign_der", block: 64 * 1024) {
     der := try sign_x509_ed25519_in_region(serial, issuer_cn, subject_cn, subject_pub, signer_seed, not_before, not_after, is_ca, sans)
     in out {
       copy := #alloc([]u8, der.len)
@@ -470,9 +472,9 @@ pub fn pki_issue_cert(
   fp_bytes: [32]u8
   _ = sha256.sum(fp_bytes[..], der)
   pkcs8_buf: [48]u8
+  defer zero_bytes(pkcs8_buf[..])
   pkcs8 := der_pkcs8_ed25519_into(&pkcs8_buf, &leaf_seed)
   key_pem := pem_encode("PRIVATE KEY", pkcs8)
-  for i in 0..48 { pkcs8_buf[i] = 0 }
 
   return .{
     serial: serial,
@@ -533,7 +535,7 @@ pub fn pki_issue_access_cert(
   ttl := if ttl_secs == 0 { 3600 } else { ttl_secs }
   exp := now + ttl
 
-  region scratch {
+  region scratch(from: &out, label: "dial.pki.access_cert") {
     w := json.region_writer(512)
     json.object_begin(&w)
     json.field(&w, "type", "dial-access-cert-v1")

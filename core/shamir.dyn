@@ -85,8 +85,8 @@ pub fn shamir_split(secret: *const [32]u8, shares_n: u8, threshold_k: u8) []str!
   }
 
   k_len: usize = threshold_k
-  // Build one random degree-(k-1) polynomial per secret byte
-  region scratch(block: 64 * 1024) {
+  // Build one random degree-(k-1) polynomial per secret byte (<= 16.3 KiB, scrubbed on exit)
+  region scratch(label: "dial.shamir.split", limit: 64 * 1024, zero_on_exit: true) {
     polys := #alloc([]u8, 32 * k_len)
     defer zero_bytes(polys)
     rand_coeffs := #alloc([]u8, 32 * (k_len - 1))
@@ -173,7 +173,8 @@ fn shamir_interpolate(parsed: []const ParsedShare, weights: []u8) [32]u8 {
 
 // Reconstructs a 32-byte master key from K distinct Shamir shares using Lagrange interpolation at x = 0.
 pub fn shamir_combine(share_strs: []const str) [32]u8!io.IoErr {
-  if share_strs.len == 0 { fail .InvalidInput }
+  if share_strs.len == 0 || share_strs.len > 255 { fail .InvalidInput }
+  seen: [256]bool
   if share_strs.len <= 16 {
     parsed_stack: [16]ParsedShare
     defer {
@@ -182,23 +183,21 @@ pub fn shamir_combine(share_strs: []const str) [32]u8!io.IoErr {
     weights_stack: [16]u8
     for i in 0..share_strs.len {
       p := try parse_shamir_share(share_strs[i])
-      for j in 0..i {
-        if parsed_stack[j].x == p.x { fail .InvalidInput }
-      }
+      if seen[p.x] { fail .InvalidInput }
+      seen[p.x] = true
       parsed_stack[i] = p
     }
     return shamir_interpolate(parsed_stack[..share_strs.len], weights_stack[..share_strs.len])
   }
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "dial.shamir.combine", limit: 64 * 1024, zero_on_exit: true) {
     parsed := #alloc([]ParsedShare, share_strs.len)
     defer {
       for i in 0..parsed.len { zero_bytes(parsed[i].y[..]) }
     }
     for i in 0..share_strs.len {
       p := try parse_shamir_share(share_strs[i])
-      for j in 0..i {
-        if parsed[j].x == p.x { fail .InvalidInput }
-      }
+      if seen[p.x] { fail .InvalidInput }
+      seen[p.x] = true
       parsed[i] = p
     }
     weights := #alloc([]u8, parsed.len)

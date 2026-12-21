@@ -80,7 +80,7 @@ fn webhook_post(pool: *http.ClientPool, url: str, body: str) bool in region {
 }
 
 fn webhook_worker_main(w: *WebhookWorker) {
-  roots_mem: region
+  roots_mem := region(label: "dial.webhook.roots", limit: 4 * 1024 * 1024)
   roots_loaded := false
   pool := http.ClientPool{
     tls_insecure_skip_verify: false,
@@ -124,7 +124,7 @@ fn webhook_worker_main(w: *WebhookWorker) {
     w.count -= 1
     sync.unlock(&w.lock)
 
-    region work(block: 64 * 1024) {
+    region work(label: "dial.webhook.deliver", limit: 2 * 1024 * 1024, block: 64 * 1024) {
       url := #cast(str, url_buf[..ulen])
       body := #cast(str, body_buf[..blen])
       if !roots_loaded && url.len >= 8 && strings.equal_ascii_fold(url[..8], "https://") {
@@ -268,6 +268,7 @@ const AuditV2Prefix: str = "v2:"
 fn audit_hmac_key_for(store: *const DialStore) hmac.Sha256Key {
   if store.audit_key_ready { return store.audit_hmac_key }
   ak := audit_key_of(&store.master_key)
+  defer zero_bytes(ak[..])
   return hmac.sha256_key(ak[..])
 }
 
@@ -488,7 +489,7 @@ fn audit_append_into_tracked(
     }
     sq.done(hq)
   } else {
-    region scratch(block: 64 * 1024) {
+    region scratch(label: "dial.audit.load_head", limit: 64 * 1024) {
       head := try load_audit_head(store)
       if head.found {
         if head.last_hash.len > prev_buf.len || head.mac.len > mac_buf.len { fail .PermissionDenied }
@@ -891,7 +892,7 @@ pub fn verify_audit_chain_snapshot(
       return audit_broken(mode, 0, 0, "failed to open read-only snapshot connection")
     }
   } else {
-    region scratch(block: 64 * 1024) {
+    region scratch(label: "dial.audit.snap_path", limit: 64 * 1024) {
       pbuf := #alloc([]u8, db_path.len + 1)
       cpath := cffi.string_into(pbuf, db_path) catch {
         return audit_broken(mode, 0, 0, "invalid database path")
@@ -911,6 +912,8 @@ pub fn verify_audit_chain_snapshot(
   sq.begin(ro_db, .Deferred) catch {
     return audit_broken(mode, 0, 0, "failed to begin snapshot read transaction")
   }
-  defer { sq.rollback(ro_db) catch {} }
+  defer {
+    sq.rollback(ro_db) catch {}
+  }
   return verify_audit_chain_on_db(ro_db, false, false, keyed, hk, audit_pinned)
 }

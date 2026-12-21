@@ -1,7 +1,7 @@
 // Mutation fuzz targets for dial's untrusted-input parsers (Shamir shares, Base32/TOTP, SOPS DCF, AEAD envelopes).
 
 fn fuzz_shamir_and_aead_parsers(data: []const u8) {
-  region {
+  region fuzz(label: "dial.fuzz", limit: 4 * 1024 * 1024) {
     s := #cast(str, data)
     empty_k: [32]u8
     empty_b: []u8

@@ -23,104 +23,106 @@ fn split_ns_path(raw: str) NsPath {
   return .{ ns: "default", path: raw }
 }
 
-fn cmd_kv(args: []const str) i32 in region {
-  pos := positional_args(args)
-  if pos.len < 1 {
-    console.eprintln("usage: dial kv set|get|list|versions|rm ...")
+fn cmd_kv(args: []const str) i32 {
+  region cmd(label: "dial.cli.kv", limit: 8 * 1024 * 1024) {
+    pos := positional_args(args)
+    if pos.len < 1 {
+      console.eprintln("usage: dial kv set|get|list|versions|rm ...")
+      return 2
+    }
+    sub := pos[0]
+    srv := resolve_server(args)
+    tok := resolve_token(args)
+    ca := resolve_cacert(args)
+    if sub == "set" {
+      // The value may come from --value-env VAR or --value-file F|- so it stays out of `ps`.
+      sv := secret_arg(args, pos, 2, "value")
+      if sv.error.len > 0 { return 2 }
+      if pos.len < 2 || !sv.given {
+        console.eprintln("usage: dial kv set <ns/path> <value | --value-env VAR | --value-file F|-> [--ttl SECS]")
+        return 2
+      }
+      sp := split_ns_path(pos[1])
+      ttl_f := int_flag(args, "--ttl", 0)
+      if !ttl_f.ok { return 2 }
+      ttl := ttl_f.value
+      body := strings.format("{{\"namespace\":{},\"path\":{},\"value\":{},\"ttl_secs\":{}}}", json.write_string(sp.ns), json.write_string(sp.path), json.write_string(sv.value), ttl)
+      resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/kv", body) catch {
+        console.eprintln("error: cannot reach dial server at {}", srv)
+        return 1
+      }
+      console.println("{}", resp.body)
+      return if resp.ok { 0 } else { 1 }
+    }
+    if sub == "get" {
+      if pos.len < 2 {
+        console.eprintln("usage: dial kv get <ns/path> [--version N] [--json]")
+        return 2
+      }
+      sp := split_ns_path(pos[1])
+      ver_f := int_flag(args, "--version", 0)
+      if !ver_f.ok { return 2 }
+      q := strings.format("/v1/kv/get?ns={}&path={}&version={}", enc(sp.ns), enc(sp.path), ver_f.value)
+      resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", q, "") catch {
+        console.eprintln("error: cannot reach dial server at {}", srv)
+        return 1
+      }
+      if !resp.ok {
+        console.eprintln("{}", resp.body)
+        return 1
+      }
+      if has_flag(args, "--json") {
+        console.println("{}", resp.body)
+        return 0
+      }
+      parsed := json.parse_borrowed_bytes(resp.body) catch {
+        console.println("{}", resp.body)
+        return 0
+      }
+      console.println("{}", json.get<str>(parsed, "value") catch "")
+      return 0
+    }
+    if sub == "versions" {
+      if pos.len < 2 {
+        console.eprintln("usage: dial kv versions <ns/path>")
+        return 2
+      }
+      sp := split_ns_path(pos[1])
+      q := strings.format("/v1/kv/versions?ns={}&path={}", enc(sp.ns), enc(sp.path))
+      resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", q, "") catch {
+        console.eprintln("error: cannot reach dial server at {}", srv)
+        return 1
+      }
+      console.println("{}", resp.body)
+      return if resp.ok { 0 } else { 1 }
+    }
+    if sub == "list" {
+      ns := find_flag(args, "--ns", if pos.len >= 2 { pos[1] } else { "" })
+      q := if ns.len > 0 { strings.format("/v1/kv/list?ns={}", enc(ns)) } else { "/v1/kv/list" }
+      resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", q, "") catch {
+        console.eprintln("error: cannot reach dial server at {}", srv)
+        return 1
+      }
+      console.println("{}", resp.body)
+      return if resp.ok { 0 } else { 1 }
+    }
+    if sub == "rm" {
+      if pos.len < 2 {
+        console.eprintln("usage: dial kv rm <ns/path>")
+        return 2
+      }
+      sp := split_ns_path(pos[1])
+      body := strings.format("{{\"namespace\":{},\"path\":{}}}", json.write_string(sp.ns), json.write_string(sp.path))
+      resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/kv/delete", body) catch {
+        console.eprintln("error: cannot reach dial server at {}", srv)
+        return 1
+      }
+      console.println("{}", resp.body)
+      return if resp.ok { 0 } else { 1 }
+    }
+    console.eprintln("error: unknown kv command '{}'; usage: dial kv set|get|list|versions|rm ...", sub)
     return 2
   }
-  sub := pos[0]
-  srv := resolve_server(args)
-  tok := resolve_token(args)
-  ca := resolve_cacert(args)
-  if sub == "set" {
-    // The value may come from --value-env VAR or --value-file F|- so it stays out of `ps`.
-    sv := secret_arg(args, pos, 2, "value")
-    if sv.error.len > 0 { return 2 }
-    if pos.len < 2 || !sv.given {
-      console.eprintln("usage: dial kv set <ns/path> <value | --value-env VAR | --value-file F|-> [--ttl SECS]")
-      return 2
-    }
-    sp := split_ns_path(pos[1])
-    ttl_f := int_flag(args, "--ttl", 0)
-    if !ttl_f.ok { return 2 }
-    ttl := ttl_f.value
-    body := strings.format("{{\"namespace\":{},\"path\":{},\"value\":{},\"ttl_secs\":{}}}", json.write_string(sp.ns), json.write_string(sp.path), json.write_string(sv.value), ttl)
-    resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/kv", body) catch {
-      console.eprintln("error: cannot reach dial server at {}", srv)
-      return 1
-    }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
-  }
-  if sub == "get" {
-    if pos.len < 2 {
-      console.eprintln("usage: dial kv get <ns/path> [--version N] [--json]")
-      return 2
-    }
-    sp := split_ns_path(pos[1])
-    ver_f := int_flag(args, "--version", 0)
-    if !ver_f.ok { return 2 }
-    q := strings.format("/v1/kv/get?ns={}&path={}&version={}", enc(sp.ns), enc(sp.path), ver_f.value)
-    resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", q, "") catch {
-      console.eprintln("error: cannot reach dial server at {}", srv)
-      return 1
-    }
-    if !resp.ok {
-      console.eprintln("{}", resp.body)
-      return 1
-    }
-    if has_flag(args, "--json") {
-      console.println("{}", resp.body)
-      return 0
-    }
-    parsed := json.parse_borrowed_bytes(resp.body) catch {
-      console.println("{}", resp.body)
-      return 0
-    }
-    console.println("{}", json.get<str>(parsed, "value") catch "")
-    return 0
-  }
-  if sub == "versions" {
-    if pos.len < 2 {
-      console.eprintln("usage: dial kv versions <ns/path>")
-      return 2
-    }
-    sp := split_ns_path(pos[1])
-    q := strings.format("/v1/kv/versions?ns={}&path={}", enc(sp.ns), enc(sp.path))
-    resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", q, "") catch {
-      console.eprintln("error: cannot reach dial server at {}", srv)
-      return 1
-    }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
-  }
-  if sub == "list" {
-    ns := find_flag(args, "--ns", if pos.len >= 2 { pos[1] } else { "" })
-    q := if ns.len > 0 { strings.format("/v1/kv/list?ns={}", enc(ns)) } else { "/v1/kv/list" }
-    resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", q, "") catch {
-      console.eprintln("error: cannot reach dial server at {}", srv)
-      return 1
-    }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
-  }
-  if sub == "rm" {
-    if pos.len < 2 {
-      console.eprintln("usage: dial kv rm <ns/path>")
-      return 2
-    }
-    sp := split_ns_path(pos[1])
-    body := strings.format("{{\"namespace\":{},\"path\":{}}}", json.write_string(sp.ns), json.write_string(sp.path))
-    resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/kv/delete", body) catch {
-      console.eprintln("error: cannot reach dial server at {}", srv)
-      return 1
-    }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
-  }
-  console.eprintln("error: unknown kv command '{}'; usage: dial kv set|get|list|versions|rm ...", sub)
-  return 2
 }
 
 // Doppler-style secret env injection (`dial run --ns prod -- <cmd...>`): zero .env files written to disk!
@@ -171,8 +173,8 @@ fn resolve_dcf_key(args: []const str) DcfKey in region {
 }
 
 fn env_set(env: *[..]str, name: str, value: str) in region {
-  prefix := strings.format("{}=", name)
   entry := strings.format("{}={}", name, value)
+  prefix := entry[..name.len + 1]
   for i in 0..env.len {
     if strings.starts_with(env.*[i], prefix) {
       env.*[i] = entry
@@ -186,7 +188,7 @@ fn dcf_flatten_into_env(env: *[..]str, prefix: str, node: *const dcf.Value) in r
   if node == nil { return }
   child := node.first
   for child != nil {
-    region scratch {
+    region scratch(from: &out, label: "dial.cli.dcf_flatten") {
       k := env_name_upper(child.key)
       full := if prefix.len > 0 { strings.format("{}_{}", prefix, k) } else { k }
       case child.kind {
@@ -216,145 +218,149 @@ fn dcf_flatten_into_env(env: *[..]str, prefix: str, node: *const dcf.Value) in r
   }
 }
 
-fn cmd_run(args: []const str) i32 in region out {
-  srv := resolve_server(args)
-  tok := resolve_token(args)
-  ca := resolve_cacert(args)
-  ns := find_flag(args, "--ns", "default")
-  sops_file := find_flag(args, "--file", "")
-  pass_token := has_flag(args, "--pass-token")
+fn cmd_run(args: []const str) i32 {
+  region cmd(label: "dial.cli.run", limit: 16 * 1024 * 1024) {
+    srv := resolve_server(args)
+    tok := resolve_token(args)
+    ca := resolve_cacert(args)
+    ns := find_flag(args, "--ns", "default")
+    sops_file := find_flag(args, "--file", "")
+    pass_token := has_flag(args, "--pass-token")
 
-  sep_idx: usize = args.len
-  for i in 0..args.len {
-    if args[i] == "--" {
-      sep_idx = i
-      break
-    }
-  }
-  if sep_idx + 1 >= args.len {
-    console.eprintln("usage: dial run [--ns prod | --file secrets.dcf --key-file K] [--pass-token] [--server URL --token TOK] -- <cmd...>")
-    return 2
-  }
-  cmd_args := args[sep_idx + 1..]
-
-  // Inherit full parent environment, stripping dial/door auth tokens by default so child
-  // processes receive only the scoped secrets injected for their namespace/file.
-  env: [..]str
-  parent_env := core.read_process_environ()
-  #reserve(&env, parent_env.len + 16)
-  for entry in parent_env {
-    if !pass_token && (strings.starts_with(entry, "DIAL_TOKEN=") || strings.starts_with(entry, "DOOR_TOKEN=")) {
-      continue
-    }
-    #push(&env, entry)
-  }
-
-  if sops_file.len > 0 {
-    // Mode 1: Decrypt SOPS-encrypted `.dcf` file in memory & inject every key into the child process!
-    dk := resolve_dcf_key(args)
-    if dk.error.len > 0 {
-      console.eprintln("error: {}", dk.error)
-      return 1
-    }
-    key_hex := dk.hex
-    raw_dcf := fs.read_text_bounded(expand_home_path(sops_file), 4 * 1024 * 1024) catch {
-      console.eprintln("error: cannot read secrets file '{}'", sops_file)
-      return 1
-    }
-    plain_dcf: str = raw_dcf
-    if strings.contains(raw_dcf, "ENC[dial-v1:") {
-      kb := core.hex_decode(key_hex) catch {
-        console.eprintln("error: invalid or missing hex key (pass --key or --key-file, or set DIAL_KEY or DIAL_KEY_FILE)")
-        return 1
-      }
-      if kb.len != 32 {
-        console.eprintln("error: key must be 32 bytes (64 hex chars)")
-        return 1
-      }
-      k32: [32]u8
-      defer core.zero_bytes(k32[..])
-      for i in 0..32 { k32[i] = kb[i] }
-      plain_dcf = core.sops_decrypt_dcf(&k32, raw_dcf) catch {
-        console.eprintln("error: failed to decrypt '{}'", sops_file)
-        return 1
+    sep_idx: usize = args.len
+    for i in 0..args.len {
+      if args[i] == "--" {
+        sep_idx = i
+        break
       }
     }
-    tree := dcf.parse_value(plain_dcf) catch {
-      console.eprintln("error: failed to parse DCF secrets file '{}'", sops_file)
-      return 1
+    if sep_idx + 1 >= args.len {
+      console.eprintln("usage: dial run [--ns prod | --file secrets.dcf --key-file K] [--pass-token] [--server URL --token TOK] -- <cmd...>")
+      return 2
     }
-    dcf_flatten_into_env(&env, "", tree)
-  } else {
-    // Mode 2: Live `dial` server KV namespace injection over a single pooled keep-alive client.
-    client := core.dial_client_make(ca, 30) catch {
-      console.eprintln("error: failed to initialize HTTP/TLS client (check --cacert / DIAL_CACERT)")
-      return 1
-    }
-    defer core.dial_client_close(&client)
+    cmd_args := args[sep_idx + 1..]
 
-    q := strings.format("/v1/kv/list?ns={}", enc(ns))
-    lresp := core.dial_client_api_request(&client, srv, tok, "GET", q, "") catch {
-      console.eprintln("error: cannot fetch secrets from {}", srv)
-      return 1
+    // Inherit full parent environment, stripping dial/door auth tokens by default so child
+    // processes receive only the scoped secrets injected for their namespace/file.
+    env: [..]str
+    parent_env := core.read_process_environ()
+    #reserve(&env, parent_env.len + 16)
+    for entry in parent_env {
+      if !pass_token && (strings.starts_with(entry, "DIAL_TOKEN=") || strings.starts_with(entry, "DOOR_TOKEN=")) {
+        continue
+      }
+      #push(&env, entry)
     }
-    if !lresp.ok {
-      console.eprintln("error: {}", lresp.body)
-      return 1
-    }
-    parsed := json.parse_borrowed_bytes(lresp.body) catch {
-      console.eprintln("error: invalid JSON response from {}", srv)
-      return 1
-    }
-    arr := json.object_get(parsed, "secrets")
-    if json.is_array(arr) {
-      it := arr.first
-      for it != nil {
-        if json.is_object(it) {
-          p := json.get<str>(it, "path") catch ""
-          if p.len > 0 {
-            region scratch {
-              gq := strings.format("/v1/kv/get?ns={}&path={}", enc(ns), enc(p))
-              gresp := core.dial_client_api_request(&client, srv, tok, "GET", gq, "") catch {
-                console.eprintln("error: failed to fetch secret '{}/{}' from {}", ns, p, srv)
-                return 1
-              }
-              if !gresp.ok {
-                console.eprintln("error: failed to fetch secret '{}/{}' (HTTP {}): {}", ns, p, gresp.status, gresp.body)
-                return 1
-              }
-              gp := json.parse_borrowed_bytes(gresp.body) catch {
-                console.eprintln("error: invalid JSON reading secret '{}/{}'", ns, p)
-                return 1
-              }
-              val := json.get<str>(gp, "value") catch ""
-              ename := env_name_upper(p)
-              in out {
-                env_set(&env, ename, #clone(val))
+
+    if sops_file.len > 0 {
+      // Mode 1: Decrypt SOPS-encrypted `.dcf` file in memory & inject every key into the child process!
+      raw_dcf := fs.read_text_bounded(expand_home_path(sops_file), 4 * 1024 * 1024) catch {
+        console.eprintln("error: cannot read secrets file '{}'", sops_file)
+        return 1
+      }
+      plain_dcf: str = raw_dcf
+      if strings.contains(raw_dcf, "ENC[dial-v1:") {
+        k32: [32]u8
+        defer core.zero_bytes(k32[..])
+        kbuf: [4096]u8
+        region ksec(kbuf[..], label: "dial.cli.run_key", zero_on_exit: true) {
+          dk := resolve_dcf_key(args)
+          if dk.error.len > 0 {
+            console.eprintln("error: {}", dk.error)
+            return 1
+          }
+          kb := core.hex_decode(dk.hex) catch {
+            console.eprintln("error: invalid or missing hex key (pass --key or --key-file, or set DIAL_KEY or DIAL_KEY_FILE)")
+            return 1
+          }
+          if kb.len != 32 {
+            console.eprintln("error: key must be 32 bytes (64 hex chars)")
+            return 1
+          }
+          for i in 0..32 { k32[i] = kb[i] }
+        }
+        plain_dcf = core.sops_decrypt_dcf(&k32, raw_dcf) catch {
+          console.eprintln("error: failed to decrypt '{}'", sops_file)
+          return 1
+        }
+      }
+      tree := dcf.parse_value(plain_dcf) catch {
+        console.eprintln("error: failed to parse DCF secrets file '{}'", sops_file)
+        return 1
+      }
+      dcf_flatten_into_env(&env, "", tree)
+    } else {
+      // Mode 2: Live `dial` server KV namespace injection over a single pooled keep-alive client.
+      client := core.dial_client_make(ca, 30) catch {
+        console.eprintln("error: failed to initialize HTTP/TLS client (check --cacert / DIAL_CACERT)")
+        return 1
+      }
+      defer core.dial_client_close(&client)
+
+      q := strings.format("/v1/kv/list?ns={}", enc(ns))
+      lresp := core.dial_client_api_request(&client, srv, tok, "GET", q, "") catch {
+        console.eprintln("error: cannot fetch secrets from {}", srv)
+        return 1
+      }
+      if !lresp.ok {
+        console.eprintln("error: {}", lresp.body)
+        return 1
+      }
+      parsed := json.parse_borrowed_bytes(lresp.body) catch {
+        console.eprintln("error: invalid JSON response from {}", srv)
+        return 1
+      }
+      arr := json.object_get(parsed, "secrets")
+      if json.is_array(arr) {
+        it := arr.first
+        for it != nil {
+          if json.is_object(it) {
+            p := json.get<str>(it, "path") catch ""
+            if p.len > 0 {
+              region scratch(from: &cmd, label: "dial.cli.run_kv", limit: 4 * 1024 * 1024) {
+                gq := strings.format("/v1/kv/get?ns={}&path={}", enc(ns), enc(p))
+                gresp := core.dial_client_api_request(&client, srv, tok, "GET", gq, "") catch {
+                  console.eprintln("error: failed to fetch secret '{}/{}' from {}", ns, p, srv)
+                  return 1
+                }
+                if !gresp.ok {
+                  console.eprintln("error: failed to fetch secret '{}/{}' (HTTP {}): {}", ns, p, gresp.status, gresp.body)
+                  return 1
+                }
+                gp := json.parse_borrowed_bytes(gresp.body) catch {
+                  console.eprintln("error: invalid JSON reading secret '{}/{}'", ns, p)
+                  return 1
+                }
+                val := json.get<str>(gp, "value") catch ""
+                ename := env_name_upper(p)
+                in cmd {
+                  env_set(&env, ename, val)
+                }
               }
             }
           }
+          it = it.next
         }
-        it = it.next
       }
     }
-  }
 
-  found_exe := process.find_executable(cmd_args[0]) catch ""
-  exe := if found_exe.len > 0 { found_exe } else { cmd_args[0] }
-  child := process.spawn(exe, cmd_args, .{ environment: env[..], group: false }) catch {
-    console.eprintln("error: failed to spawn '{}'", cmd_args[0])
-    return 1
+    found_exe := process.find_executable(cmd_args[0]) catch ""
+    exe := if found_exe.len > 0 { found_exe } else { cmd_args[0] }
+    child := process.spawn(exe, cmd_args, .{ environment: env[..], group: false }) catch {
+      console.eprintln("error: failed to spawn '{}'", cmd_args[0])
+      return 1
+    }
+    ex := process.wait(child, false) catch {
+      console.eprintln("error: failed waiting for '{}'", cmd_args[0])
+      return 1
+    }
+    if ex.signal > 0 { return 128 + #cast(i32, ex.signal) }
+    return #cast(i32, ex.code)
   }
-  ex := process.wait(child, false) catch {
-    console.eprintln("error: failed waiting for '{}'", cmd_args[0])
-    return 1
-  }
-  if ex.signal > 0 { return 128 + #cast(i32, ex.signal) }
-  return #cast(i32, ex.code)
 }
 
 fn atomic_write_text(path: str, text: str) !io.IoErr {
-  region scratch {
+  region scratch(label: "dial.cli.atomic_write", limit: 64 * 1024) {
     rnd := try core.random_hex(8)
     tmp_path := strings.format("{}.tmp.{}", path, rnd)
     fs.write_text(tmp_path, text) catch err {
@@ -368,191 +374,222 @@ fn atomic_write_text(path: str, text: str) !io.IoErr {
   }
 }
 
-fn cmd_sops(args: []const str, is_encrypt: bool) i32 in region {
-  pos := positional_args(args)
-  if pos.len < 1 {
-    console.eprintln("usage: dial encrypt|decrypt <file.dcf> [--key HEX | --key-file PATH] [-i]")
-    return 2
-  }
-  path := pos[0]
-  dk := resolve_dcf_key(args)
-  if dk.error.len > 0 {
-    console.eprintln("error: {}", dk.error)
-    return 1
-  }
-  key_hex := dk.hex
-  if key_hex.len != 64 {
-    console.eprintln("error: provide a 64-hex-char 32-byte key via --key, --key-file, DIAL_KEY or DIAL_KEY_FILE")
-    return 2
-  }
-  kbytes := core.hex_decode(key_hex) catch {
-    console.eprintln("error: invalid hex key")
-    return 2
-  }
-  key: [32]u8
-  defer core.zero_bytes(key[..])
-  for i in 0..32 { key[i] = kbytes[i] }
+fn cmd_sops(args: []const str, is_encrypt: bool) i32 {
+  region cmd(label: "dial.cli.sops", limit: 64 * 1024 * 1024) {
+    pos := positional_args(args)
+    if pos.len < 1 {
+      console.eprintln("usage: dial encrypt|decrypt <file.dcf> [--key HEX | --key-file PATH] [-i]")
+      return 2
+    }
+    path := pos[0]
+    key: [32]u8
+    defer core.zero_bytes(key[..])
+    kbuf: [4096]u8
+    region ksec(kbuf[..], label: "dial.cli.sops_key", zero_on_exit: true) {
+      dk := resolve_dcf_key(args)
+      if dk.error.len > 0 {
+        console.eprintln("error: {}", dk.error)
+        return 1
+      }
+      key_hex := dk.hex
+      if key_hex.len != 64 {
+        console.eprintln("error: provide a 64-hex-char 32-byte key via --key, --key-file, DIAL_KEY or DIAL_KEY_FILE")
+        return 2
+      }
+      kbytes := core.hex_decode(key_hex) catch {
+        console.eprintln("error: invalid hex key")
+        return 2
+      }
+      for i in 0..32 { key[i] = kbytes[i] }
+    }
 
-  src := fs.read_text_bounded(path, 16 * 1024 * 1024) catch {
-    console.eprintln("error: cannot read '{}'", path)
-    return 1
-  }
-  out := if is_encrypt {
-    core.sops_encrypt_dcf(&key, src) catch {
-      console.eprintln("error: encryption failed")
+    src := fs.read_text_bounded(path, 16 * 1024 * 1024) catch {
+      console.eprintln("error: cannot read '{}'", path)
       return 1
     }
-  } else {
-    core.sops_decrypt_dcf(&key, src) catch {
-      console.eprintln("error: decryption/authentication failed (wrong key or tampered ciphertext)")
-      return 1
-    }
-  }
-  if has_flag(args, "-i") {
-    if is_encrypt {
-      atomic_write_text(path, out) catch {
-        console.eprintln("error: failed to write '{}'", path)
+    out := if is_encrypt {
+      core.sops_encrypt_dcf(&key, src) catch {
+        console.eprintln("error: encryption failed")
         return 1
       }
     } else {
-      // Decrypted secrets written to disk are made 0600 owner-only atomically.
-      core.write_private_file(path, out) catch {
-        console.eprintln("error: failed to write '{}'", path)
+      core.sops_decrypt_dcf(&key, src) catch {
+        console.eprintln("error: decryption/authentication failed (wrong key or tampered ciphertext)")
         return 1
       }
     }
-    console.println("updated '{}'", path)
+    if has_flag(args, "-i") {
+      if is_encrypt {
+        atomic_write_text(path, out) catch {
+          console.eprintln("error: failed to write '{}'", path)
+          return 1
+        }
+      } else {
+        // Decrypted secrets written to disk are made 0600 owner-only atomically.
+        core.write_private_file(path, out) catch {
+          console.eprintln("error: failed to write '{}'", path)
+          return 1
+        }
+      }
+      console.println("updated '{}'", path)
+      return 0
+    }
+    console.print("{}", out)
     return 0
   }
-  console.print("{}", out)
-  return 0
 }
 
-fn cmd_vault(args: []const str) i32 in region {
-  pos := positional_args(args)
-  sub := if pos.len > 0 { pos[0] } else { "list" }
-  srv := resolve_server(args)
-  tok := resolve_token(args)
-  ca := resolve_cacert(args)
-  if sub == "list" {
-    resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/vault/items", "") catch {
-      console.eprintln("error: cannot reach dial server at {}", srv)
-      return 1
+fn cmd_vault(args: []const str) i32 {
+  region cmd(label: "dial.cli.vault", limit: 8 * 1024 * 1024) {
+    pos := positional_args(args)
+    sub := if pos.len > 0 { pos[0] } else { "list" }
+    srv := resolve_server(args)
+    tok := resolve_token(args)
+    ca := resolve_cacert(args)
+    if sub == "list" {
+      resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/vault/items", "") catch {
+        console.eprintln("error: cannot reach dial server at {}", srv)
+        return 1
+      }
+      console.println("{}", resp.body)
+      return if resp.ok { 0 } else { 1 }
     }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
-  }
-  if sub == "add" {
-    pw := secret_arg(args, pos, 2, "value")
-    if pw.error.len > 0 { return 2 }
-    if pos.len < 2 || !pw.given {
-      console.eprintln("usage: dial vault add <title> <password | --value-env VAR | --value-file F|-> [--user U] [--url URL] [--totp SECRET | --totp-env VAR | --totp-file F]")
-      return 2
+    if sub == "add" {
+      pw := secret_arg(args, pos, 2, "value")
+      if pw.error.len > 0 { return 2 }
+      if pos.len < 2 || !pw.given {
+        console.eprintln("usage: dial vault add <title> <password | --value-env VAR | --value-file F|-> [--user U] [--url URL] [--totp SECRET | --totp-env VAR | --totp-file F]")
+        return 2
+      }
+      user := find_flag(args, "--user", "")
+      url := find_flag(args, "--url", "")
+      totp_given := has_flag(args, "--totp")
+      totp_arg := find_flag(args, "--totp", "")
+      if totp_given && totp_arg.len == 0 {
+        console.eprintln("error: --totp needs a Base32 secret or otpauth:// URI")
+        return 2
+      }
+      totp_in := core.read_secret_input(args, "totp", totp_arg, totp_given)
+      if totp_in.error.len > 0 {
+        console.eprintln("error: {}", totp_in.error)
+        return 2
+      }
+      fav_s := if has_flag(args, "--favorite") { "true" } else { "false" }
+      body := strings.format("{{\"title\":{},\"secret\":{},\"username\":{},\"url\":{},\"totp_secret\":{},\"favorite\":{}}}", json.write_string(pos[1]), json.write_string(pw.value), json.write_string(user), json.write_string(url), json.write_string(strings.trim(totp_in.value)), fav_s)
+      resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/vault/items", body) catch {
+        console.eprintln("error: cannot reach dial server at {}", srv)
+        return 1
+      }
+      console.println("{}", resp.body)
+      return if resp.ok { 0 } else { 1 }
     }
-    user := find_flag(args, "--user", "")
-    url := find_flag(args, "--url", "")
-    totp_given := has_flag(args, "--totp")
-    totp_arg := find_flag(args, "--totp", "")
-    if totp_given && totp_arg.len == 0 {
-      console.eprintln("error: --totp needs a Base32 secret or otpauth:// URI")
-      return 2
+    if sub == "get" {
+      if pos.len < 2 {
+        console.eprintln("usage: dial vault get <item-id>")
+        return 2
+      }
+      resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", strings.format("/v1/vault/items/{}/reveal", enc(pos[1])), "") catch {
+        console.eprintln("error: cannot reach dial server at {}", srv)
+        return 1
+      }
+      console.println("{}", resp.body)
+      return if resp.ok { 0 } else { 1 }
     }
-    totp_in := core.read_secret_input(args, "totp", totp_arg, totp_given)
-    if totp_in.error.len > 0 {
-      console.eprintln("error: {}", totp_in.error)
-      return 2
+    if sub == "rm" {
+      if pos.len < 2 {
+        console.eprintln("usage: dial vault rm <item-id>")
+        return 2
+      }
+      resp := core.dial_api_request_with_ca(srv, tok, ca, "DELETE", strings.format("/v1/vault/items/{}", enc(pos[1])), "") catch {
+        console.eprintln("error: cannot reach dial server at {}", srv)
+        return 1
+      }
+      console.println("{}", resp.body)
+      return if resp.ok { 0 } else { 1 }
     }
-    fav_s := if has_flag(args, "--favorite") { "true" } else { "false" }
-    body := strings.format("{{\"title\":{},\"secret\":{},\"username\":{},\"url\":{},\"totp_secret\":{},\"favorite\":{}}}", json.write_string(pos[1]), json.write_string(pw.value), json.write_string(user), json.write_string(url), json.write_string(strings.trim(totp_in.value)), fav_s)
-    resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/vault/items", body) catch {
-      console.eprintln("error: cannot reach dial server at {}", srv)
-      return 1
-    }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
-  }
-  if sub == "get" {
-    if pos.len < 2 {
-      console.eprintln("usage: dial vault get <item-id>")
-      return 2
-    }
-    resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", strings.format("/v1/vault/items/{}/reveal", enc(pos[1])), "") catch {
-      console.eprintln("error: cannot reach dial server at {}", srv)
-      return 1
-    }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
-  }
-  if sub == "rm" {
-    if pos.len < 2 {
-      console.eprintln("usage: dial vault rm <item-id>")
-      return 2
-    }
-    resp := core.dial_api_request_with_ca(srv, tok, ca, "DELETE", strings.format("/v1/vault/items/{}", enc(pos[1])), "") catch {
-      console.eprintln("error: cannot reach dial server at {}", srv)
-      return 1
-    }
-    console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
-  }
-  console.eprintln("error: unknown vault command '{}'; usage: dial vault list|add|get|rm ...", sub)
-  return 2
-}
-
-fn cmd_totp(args: []const str) i32 in region {
-  pos := positional_args(args)
-  ts := secret_arg(args, pos, 0, "value")
-  if ts.error.len > 0 { return 2 }
-  if !ts.given {
-    console.eprintln("usage: dial totp <base32-secret-or-otpauth-uri | --value-env VAR | --value-file F|->")
+    console.eprintln("error: unknown vault command '{}'; usage: dial vault list|add|get|rm ...", sub)
     return 2
   }
-  tc := core.totp_now(strings.trim(ts.value)) catch {
-    console.eprintln("error: invalid Base32 TOTP secret or otpauth:// URI")
-    return 1
-  }
-  console.println("{} ({}s remaining)", tc.code, tc.remaining_secs)
-  return 0
 }
 
-fn cmd_gen(args: []const str) i32 in region {
-  pos := positional_args(args)
-  if has_flag(args, "--hex") {
-    nbytes: usize = 32
-    if pos.len > 0 {
-      n := parse.value<i64>(pos[0]) catch {
-        console.eprintln("error: byte length must be an integer between 1 and 256, got '{}'", pos[0])
-        return 2
-      }
-      if n < 1 || n > 256 {
-        console.eprintln("error: byte length must be between 1 and 256, got {}", n)
-        return 2
-      }
-      nbytes = #cast(usize, n)
+fn cmd_totp(args: []const str) i32 {
+  region sec(label: "dial.cli.totp", limit: 512 * 1024, zero_on_exit: true) {
+    pos := positional_args(args)
+    ts := secret_arg(args, pos, 0, "value")
+    if ts.error.len > 0 { return 2 }
+    if !ts.given {
+      console.eprintln("usage: dial totp <base32-secret-or-otpauth-uri | --value-env VAR | --value-file F|->")
+      return 2
     }
-    hx := core.random_hex(nbytes) catch {
+    tc := core.totp_now(strings.trim(ts.value)) catch {
+      console.eprintln("error: invalid Base32 TOTP secret or otpauth:// URI")
+      return 1
+    }
+    console.println("{} ({}s remaining)", tc.code, tc.remaining_secs)
+    return 0
+  }
+}
+
+fn cmd_gen(args: []const str) i32 {
+  first_pos: str = ""
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--" { break }
+    if is_value_flag(a) {
+      if !strings.contains(a, "=") && i + 1 < args.len {
+        i += 2
+      } else {
+        i += 1
+      }
+      continue
+    }
+    if is_bool_flag(a) {
+      i += 1
+      continue
+    }
+    first_pos = a
+    break
+  }
+  buf: [2048]u8
+  region sec(buf[..], label: "dial.cli.gen", zero_on_exit: true) {
+    if has_flag(args, "--hex") {
+      nbytes: usize = 32
+      if first_pos.len > 0 {
+        n := parse.value<i64>(first_pos) catch {
+          console.eprintln("error: byte length must be an integer between 1 and 256, got '{}'", first_pos)
+          return 2
+        }
+        if n < 1 || n > 256 {
+          console.eprintln("error: byte length must be between 1 and 256, got {}", n)
+          return 2
+        }
+        nbytes = #cast(usize, n)
+      }
+      hx := core.random_hex(nbytes) catch {
+        console.eprintln("error: the system random number generator failed")
+        return 1
+      }
+      console.println("{}", hx)
+      return 0
+    }
+    len: usize = 24
+    if first_pos.len > 0 {
+      n := parse.value<i64>(first_pos) catch {
+        console.eprintln("error: password length must be an integer between 8 and 128, got '{}'", first_pos)
+        return 2
+      }
+      if n < 8 || n > 128 {
+        console.eprintln("error: password length must be between 8 and 128, got {}", n)
+        return 2
+      }
+      len = #cast(usize, n)
+    }
+    pw := core.generate_password(len, !has_flag(args, "--no-symbols")) catch {
       console.eprintln("error: the system random number generator failed")
       return 1
     }
-    console.println("{}", hx)
+    console.println("{}", pw)
     return 0
   }
-  len: usize = 24
-  if pos.len > 0 {
-    n := parse.value<i64>(pos[0]) catch {
-      console.eprintln("error: password length must be an integer between 8 and 128, got '{}'", pos[0])
-      return 2
-    }
-    if n < 8 || n > 128 {
-      console.eprintln("error: password length must be between 8 and 128, got {}", n)
-      return 2
-    }
-    len = #cast(usize, n)
-  }
-  pw := core.generate_password(len, !has_flag(args, "--no-symbols")) catch {
-    console.eprintln("error: the system random number generator failed")
-    return 1
-  }
-  console.println("{}", pw)
-  return 0
 }
