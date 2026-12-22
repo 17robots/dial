@@ -9,7 +9,7 @@
 
 use "core/fmt"
 use "core/io"
-use "heap/strings"
+use "core/strings"
 
 fn sops_is_ident_char(c: u8) bool {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
@@ -115,7 +115,9 @@ fn sops_transform_string(
 }
 
 fn sops_transform_dcf(key: *const [32]u8, src: str, is_encrypt: bool) str!io.IoErr in region out {
-  b := strings.make_builder(if is_encrypt { src.len * 2 + 64 } else { src.len + 64 })
+  init_cap := src.len + 64
+  if is_encrypt { init_cap = src.len * 2 + 64 }
+  b := strings.make_builder(init_cap)
   blocks: [128]str
   depth: usize = 0
   pos: usize = 0
@@ -218,14 +220,23 @@ fn sops_transform_dcf(key: *const [32]u8, src: str, is_encrypt: bool) str!io.IoE
     // Quoted string literal (single-line `"..."` or multiline `"""..."""`)
     if c == '"' {
       is_triple := pos + 2 < src.len && src[pos + 1] == '"' && src[pos + 2] == '"'
-      end := if is_triple { sops_scan_triple_quoted(src, pos) } else { sops_scan_quoted(src, pos) }
+      end: usize = 0
+      if is_triple {
+        end = sops_scan_triple_quoted(src, pos)
+      } else {
+        end = sops_scan_quoted(src, pos)
+      }
       if end > src.len {
         // Unterminated string: copy rest verbatim.
         strings.push(&b, src[pos..])
         break
       }
-      qlen: usize = if is_triple { 3 } else { 1 }
-      quote := if is_triple { "\"\"\"" } else { "\"" }
+      qlen: usize = 1
+      quote := "\""
+      if is_triple {
+        qlen = 3
+        quote = "\"\"\""
+      }
       inner := src[pos + qlen..end - qlen]
       // Check if this quoted string is actually a quoted key (followed by `=` or `{`)
       after := sops_skip_ws_inline(src, end)
@@ -237,7 +248,9 @@ fn sops_transform_dcf(key: *const [32]u8, src: str, is_encrypt: bool) str!io.IoE
       }
       if (expect_val || in_list) && val_key.len > 0 {
         region scratch(from: &out, label: "dial.sops.aad") {
-          aad := sops_build_aad(blocks[..depth], val_key, if in_list { list_idx } else { -1 })
+          eff_idx: i64 = -1
+          if in_list { eff_idx = list_idx }
+          aad := sops_build_aad(blocks[..depth], val_key, eff_idx)
           in out {
             try sops_transform_string(&b, key, aad, inner, quote, is_encrypt)
           }

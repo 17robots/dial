@@ -3,8 +3,8 @@
 // Reads the full current process environment via Apple's _NSGetEnviron on macOS.
 // Resolved via dlopen/dlsym because Dyn's declarative libSystem.tbd omits __NSGetEnviron.
 
-use cffi "heap/c"
-use "heap/strings"
+use cffi "core/c"
+use "core/strings"
 
 extern fn darwin_dlopen "dlopen"(path: *const u8, flags: i32) rawptr
 extern fn darwin_dlsym "dlsym"(handle: rawptr, name: *const u8) rawptr

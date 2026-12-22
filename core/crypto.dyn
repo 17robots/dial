@@ -17,10 +17,10 @@ use "core/fmt"
 use "core/io"
 use "core/parse"
 use "core/slice"
-use "heap/encoding/base64"
-use hex_enc "heap/encoding/hex"
-use urls "heap/net/url"
-use "heap/strings"
+use "core/encoding/base64"
+use hex_enc "core/encoding/hex"
+use urls "core/net/url"
+use "core/strings"
 use "std/crypto/random"
 
 pub fn zero_bytes(buf: []u8) {
@@ -364,10 +364,9 @@ pub fn generate_password(length: usize, symbols: bool) str!io.IoErr in region {
   n := length
   if n < 8 { n = 8 }
   if n > 128 { n = 128 }
-  alphabet := if symbols {
-    "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_=+"
-  } else {
-    "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+  alphabet := "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+  if symbols {
+    alphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_=+"
   }
   limit: usize = 256 - (256 % alphabet.len)
   out := #alloc([]u8, n)
@@ -409,7 +408,8 @@ pub fn sha1_sum(dst: []u8, msg: []const u8) {
   bit_len: u64 = #cast(u64, msg.len) * 8
   // Total padded length: multiple of 64 bytes with 0x80 + zeros + 8-byte big-endian bit length
   rem := (msg.len + 9) % 64
-  pad_zeros: usize = if rem != 0 { 64 - rem } else { 0 }
+  pad_zeros: usize = 0
+  if rem != 0 { pad_zeros = 64 - rem }
   total := msg.len + 1 + pad_zeros + 8
   blocks := total / 64
 
@@ -661,7 +661,8 @@ fn totp_compute_mac(alg: u8, mac_buf: *[64]u8, key: []const u8, ctr: []const u8)
 fn totp_at_into(buf: *[8]u8, secret_or_uri: str, unix_secs: i64) TotpCode!io.IoErr {
   params := try parse_totp_params(secret_or_uri)
   period := params.period
-  eff_secs: i64 = if unix_secs < 0 { 0 } else { unix_secs }
+  eff_secs: i64 = unix_secs
+  if eff_secs < 0 { eff_secs = 0 }
   counter: u64 = #cast(u64, eff_secs / period)
   ctr_bytes: [8]u8
   for i in 0..8 {
@@ -680,9 +681,10 @@ fn totp_at_into(buf: *[8]u8, secret_or_uri: str, unix_secs: i64) TotpCode!io.IoE
     mac_len = totp_compute_mac(params.alg, &mac, key, ctr_bytes[..])
   } else {
     region scratch(label: "dial.crypto.totp", limit: 64 * 1024, zero_on_exit: true) {
-      sec_b32 := if has_pct {
-        urls.percent_decode(params.secret) catch { fail .InvalidInput }
-      } else { params.secret }
+      sec_b32 := params.secret
+      if has_pct {
+        sec_b32 = urls.percent_decode(params.secret) catch { fail .InvalidInput }
+      }
       key := try base32_decode(sec_b32)
       defer zero_bytes(key)
       if key.len == 0 { fail .InvalidInput }
@@ -691,7 +693,12 @@ fn totp_at_into(buf: *[8]u8, secret_or_uri: str, unix_secs: i64) TotpCode!io.IoE
   }
   offset: usize = mac[mac_len - 1] & 0x0F
   bin_code: u32 = ((#cast(u32, mac[offset] & 0x7F)) << 24) | (#cast(u32, mac[offset + 1]) << 16) | (#cast(u32, mac[offset + 2]) << 8) | #cast(u32, mac[offset + 3])
-  mod_v: u32 = if params.digits == 8 { 100000000 } else if params.digits == 7 { 10000000 } else { 1000000 }
+  mod_v: u32 = 1000000
+  if params.digits == 8 {
+    mod_v = 100000000
+  } else if params.digits == 7 {
+    mod_v = 10000000
+  }
   otp := bin_code % mod_v
   v := otp
   for i in 0..params.digits {
@@ -777,5 +784,6 @@ pub const MaxTtlSecs: i64 = 315360000
 // past MaxTtlSecs fails with InvalidInput, so `now + ttl` can never overflow.
 pub fn expiry_from_ttl(now: i64, ttl_secs: i64) i64!io.IoErr {
   if ttl_secs < 0 || ttl_secs > MaxTtlSecs { fail .InvalidInput }
-  return if ttl_secs == 0 { 0 } else { now + ttl_secs }
+  if ttl_secs == 0 { return 0 }
+  return now + ttl_secs
 }

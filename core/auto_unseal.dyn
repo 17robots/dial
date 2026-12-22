@@ -13,7 +13,7 @@
 use "core/bytes"
 use "core/crypto/sha256"
 use "core/io"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/process"
 
@@ -46,13 +46,16 @@ fn derive_wrap_key_from_bytes(raw: []const u8) [32]u8 {
 pub fn load_or_create_keyfile_key(path: str) [32]u8!io.IoErr {
   if path.len == 0 { fail .InvalidInput }
   has_existing := true
-  info := fs.link_metadata(path) catch err {
-    case err {
-      .NotFound => {
-        has_existing = false
-        break fs.Metadata{}
+  info: fs.Metadata
+  for _ in 0..1 {
+    info = fs.link_metadata(path) catch err {
+      case err {
+        .NotFound => {
+          has_existing = false
+          break
+        }
+        _ => { fail err }
       }
-      _ => { fail err }
     }
   }
   if has_existing {
@@ -97,7 +100,8 @@ fn valid_tpm_handle(h: str) bool {
 
 pub fn load_tpm2_unseal_key(handle: str) [32]u8!io.IoErr {
   if !fs.exists("/dev/tpmrm0") && !fs.exists("/dev/tpm0") { fail .NotFound }
-  h := if handle.len == 0 { "0x81000001" } else { handle }
+  h := handle
+  if handle.len == 0 { h = "0x81000001" }
   if !valid_tpm_handle(h) { fail .InvalidInput }
   region sec(label: "dial.autounseal.tpm", limit: 256 * 1024, zero_on_exit: true) {
     env_buf: [1]str
@@ -123,9 +127,11 @@ pub fn bootstrap_auto_unseal(
   tpm_handle: str,
   root_override: str,
 ) AutoUnsealBootResult in region {
-  mode := if use_tpm { "tpm2" } else { "keyfile" }
-  wrap_key := if use_tpm {
-    load_tpm2_unseal_key(tpm_handle) catch {
+  mode := "keyfile"
+  if use_tpm { mode = "tpm2" }
+  wrap_key: [32]u8
+  if use_tpm {
+    wrap_key = load_tpm2_unseal_key(tpm_handle) catch {
       return .{
         ok: false,
         mode: mode,
@@ -133,7 +139,7 @@ pub fn bootstrap_auto_unseal(
       }
     }
   } else {
-    load_or_create_keyfile_key(keyfile_path) catch {
+    wrap_key = load_or_create_keyfile_key(keyfile_path) catch {
       return .{
         ok: false,
         mode: mode,
@@ -168,7 +174,8 @@ pub fn bootstrap_auto_unseal(
       }
     }
     if !ok {
-      msg := if store.unseal_refusal.len > 0 { #clone(store.unseal_refusal) } else { "auto-unseal wrap key did not decrypt vault master key" }
+      msg := "auto-unseal wrap key did not decrypt vault master key"
+      if store.unseal_refusal.len > 0 { msg = #clone(store.unseal_refusal) }
       return .{
         ok: false,
         mode: mode,
@@ -190,13 +197,16 @@ pub fn dev_unseal_path(state_path: str) str in region {
 // temp file and rename. A symbolic link or non-regular file at `path` is refused, never followed.
 pub fn write_private_file(path: str, text: str) !io.IoErr {
   info_ok := true
-  info := fs.link_metadata(path) catch err {
-    case err {
-      .NotFound => {
-        info_ok = false
-        break fs.Metadata{}
+  info: fs.Metadata
+  for _ in 0..1 {
+    info = fs.link_metadata(path) catch err {
+      case err {
+        .NotFound => {
+          info_ok = false
+          break
+        }
+        _ => { fail err }
       }
-      _ => { fail err }
     }
   }
   if info_ok {
@@ -215,9 +225,12 @@ pub fn write_private_file(path: str, text: str) !io.IoErr {
     }
     // Re-check target is not a symlink right before rename.
     re_ok := true
-    re_info := fs.link_metadata(path) catch {
-      re_ok = false
-      break fs.Metadata{}
+    re_info: fs.Metadata
+    for _ in 0..1 {
+      re_info = fs.link_metadata(path) catch {
+        re_ok = false
+        break
+      }
     }
     if re_ok && (fs.is_symbolic_link(re_info) || !fs.is_file(re_info)) {
       fs.remove(tmp_path) catch {}

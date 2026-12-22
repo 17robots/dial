@@ -8,10 +8,10 @@ use "core/fmt"
 use "core/io"
 use "core/slice"
 use atomic "core/sync/atomic"
-use cffi "heap/c"
-use hex_enc "heap/encoding/hex"
-use json "heap/encoding/json"
-use "heap/strings"
+use cffi "core/c"
+use hex_enc "core/encoding/hex"
+use json "core/encoding/json"
+use "core/strings"
 use "std/console"
 use "std/net/http"
 use "std/sync"
@@ -681,14 +681,16 @@ pub fn list_audit(store: *const DialStore, limit: i64) []AuditRecord!io.IoErr in
 
 pub fn list_audit_page(store: *const DialStore, limit: i64, before_id: i64) []AuditRecord!io.IoErr in region {
   try require_unsealed(store)
-  eff_limit := if limit <= 0 { 100 } else { limit }
-  stmt := if before_id > 0 {
-    try sq.cached_str(
+  eff_limit := limit
+  if eff_limit <= 0 { eff_limit = 100 }
+  stmt: *sq.Statement = nil
+  if before_id > 0 {
+    stmt = try sq.cached_str(
       store.stmts,
       "SELECT id, subject, action, path, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log WHERE id < ? ORDER BY id DESC LIMIT ?",
     )
   } else {
-    try sq.cached_str(
+    stmt = try sq.cached_str(
       store.stmts,
       "SELECT id, subject, action, path, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id DESC LIMIT ?",
     )
@@ -702,7 +704,8 @@ pub fn list_audit_page(store: *const DialStore, limit: i64, before_id: i64) []Au
     try sq.bind_i64(stmt, 1, eff_limit)
   }
   rows: [..]AuditRecord
-  cap: usize = if eff_limit > 256 { 256 } else { #cast(usize, eff_limit) }
+  cap: usize = #cast(usize, eff_limit)
+  if eff_limit > 256 { cap = 256 }
   #reserve(&rows, cap)
   for try sq.next(stmt) {
     #push(&rows, .{
@@ -736,7 +739,8 @@ fn verify_audit_chain_on_db(
   hk: *const hmac.Sha256Key,
   audit_pinned: bool,
 ) AuditVerifyResult in region {
-  mode := if keyed { "full" } else { "structure" }
+  mode := "structure"
+  if keyed { mode = "full" }
   q := sq.prepare_str(
     db,
     "SELECT id, subject, action, path, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id ASC",
@@ -836,7 +840,11 @@ fn verify_audit_chain_on_db(
   }
   if !keyed {
     sealed_note := "vault is sealed: checked links, legacy hashes and the head position only; entry and head MACs need the unsealed key"
-    note = if note.len > 0 { strings.format("{}; {}", sealed_note, note) } else { sealed_note }
+    if note.len > 0 {
+      note = strings.format("{}; {}", sealed_note, note)
+    } else {
+      note = sealed_note
+    }
   }
   return .{
     ok: true,
@@ -857,7 +865,7 @@ pub fn verify_audit_chain(store: *const DialStore) AuditVerifyResult in region {
   keyed := !store.sealed
   hk: hmac.Sha256Key
   if keyed { hk = audit_hmac_key_for(store) }
-  defer { hk = hmac.Sha256Key{} }
+  defer { hk = .{} }
   return verify_audit_chain_on_db(
     store.db,
     store.audit_head_table_known,
@@ -876,7 +884,8 @@ pub fn verify_audit_chain_snapshot(
   hk: *const hmac.Sha256Key,
   audit_pinned: bool,
 ) AuditVerifyResult in region {
-  mode := if keyed { "full" } else { "structure" }
+  mode := "structure"
+  if keyed { mode = "full" }
   if db_path.len == 0 || db_path == ":memory:" {
     return audit_broken(mode, 0, 0, "snapshot verification requires a file-backed database")
   }

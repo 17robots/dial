@@ -5,8 +5,8 @@
 use "core/bytes"
 use "core/fmt"
 use "core/io"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/net/http"
 use sq "vendor/sqlite"
 
@@ -94,7 +94,8 @@ fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerStat
       try send_json(res, status, json_err(store_err_msg(status, "failed to save CA")))
       return
     }
-    act := if exists2 { "pki_init_replace" } else { "pki_init" }
+    act := "pki_init"
+    if exists2 { act = "pki_init_replace" }
     staged := stage_audit_in_tx(st.store, tok.subject, act, "default", "ok", ca.fingerprint) catch err {
       sq.rollback(st.store.db) catch {}
       status := store_err_status(st.store, err)
@@ -121,7 +122,8 @@ fn h_pki_ca(res: *http.Response, _req: *const http.Request, st: *DialServerState
     ca := pki_load_ca(st.store, "default") catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
-      msg := if status == 404 { "PKI CA not initialized" } else { store_err_msg(status, "failed to load CA") }
+      msg := store_err_msg(status, "failed to load CA")
+      if status == 404 { msg = "PKI CA not initialized" }
       try send_json(res, status, json_err(msg))
       return
     }
@@ -268,8 +270,10 @@ pub struct AccessCertIdentity {
 // any other subject or principal is PermissionDenied (as is a token with no subject).
 // Admin may issue for anyone.
 pub fn access_cert_identity(tok_subject: str, is_admin: bool, body_subject: str, body_principal: str) AccessCertIdentity!io.IoErr {
-  subj := if body_subject.len > 0 { body_subject } else { tok_subject }
-  princ := if body_principal.len > 0 { body_principal } else { subj }
+  subj := tok_subject
+  if body_subject.len > 0 { subj = body_subject }
+  princ := subj
+  if body_principal.len > 0 { princ = body_principal }
   if !is_admin {
     if tok_subject.len == 0 { fail .PermissionDenied }
     if subj != tok_subject || princ != tok_subject { fail .PermissionDenied }
@@ -442,7 +446,8 @@ fn h_pki_revoke(res: *http.Response, req: *const http.Request, st: *DialServerSt
       sq.rollback(st.store.db) catch {}
       status := store_err_status(st.store, err)
       state_unlock(st)
-      msg := if status == 404 { "certificate not found" } else { store_err_msg(status, "failed to revoke certificate") }
+      msg := store_err_msg(status, "failed to revoke certificate")
+      if status == 404 { msg = "certificate not found" }
       try send_json_err(res, status, msg)
       return
     }

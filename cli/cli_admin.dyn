@@ -1,8 +1,8 @@
 // dial CLI administrative commands: server, init, unseal, seal, status, transit, pki, token, audit.
 
 use "core/parse"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use "std/terminal"
@@ -163,7 +163,7 @@ fn cmd_init(args: []const str) i32 {
       return 1
     }
     console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    return exit_code(resp.ok)
   }
 }
 
@@ -184,7 +184,7 @@ fn cmd_unseal(args: []const str) i32 {
       return 1
     }
     console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    return exit_code(resp.ok)
   }
 }
 
@@ -198,7 +198,7 @@ fn cmd_seal(args: []const str) i32 {
       return 1
     }
     console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    return exit_code(resp.ok)
   }
 }
 
@@ -211,7 +211,7 @@ fn cmd_status(args: []const str) i32 {
       return 1
     }
     console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    return exit_code(resp.ok)
   }
 }
 
@@ -234,7 +234,7 @@ fn cmd_transit(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if pos.len < 2 {
       console.eprintln("usage: dial transit {} <key> [value]", sub)
@@ -249,7 +249,7 @@ fn cmd_transit(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "rotate" {
       resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", strings.format("/v1/transit/keys/{}/rotate", enc(key_name)), "{}") catch {
@@ -257,7 +257,7 @@ fn cmd_transit(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "config" {
       mv_f := int_flag(args, "--min-decryption-version", 0)
@@ -272,7 +272,7 @@ fn cmd_transit(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "verify" {
       if pos.len < 4 {
@@ -285,7 +285,7 @@ fn cmd_transit(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "encrypt" || sub == "decrypt" || sub == "rewrap" || sub == "sign" {
       tv := secret_arg(args, pos, 2, "value")
@@ -313,7 +313,7 @@ fn cmd_transit(args: []const str) i32 {
           }
         }
         console.println("{}", resp.body)
-        return if resp.ok { 0 } else { 1 }
+        return exit_code(resp.ok)
       }
       if sub == "sign" {
         body := strings.format("{{\"input\":{}}}", json.write_string(core.b64_encode(val)))
@@ -333,7 +333,7 @@ fn cmd_transit(args: []const str) i32 {
           }
         }
         console.println("{}", resp.body)
-        return if resp.ok { 0 } else { 1 }
+        return exit_code(resp.ok)
       }
       body := strings.format("{{\"ciphertext\":{}}}", json.write_string(val))
       resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", strings.format("/v1/transit/{}/{}", sub, enc(key_name)), body) catch {
@@ -358,7 +358,7 @@ fn cmd_transit(args: []const str) i32 {
         }
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     console.eprintln("error: unknown transit command '{}'; usage: dial transit list|create|encrypt|decrypt|rotate|rewrap|sign|verify|config ...", sub)
     return 2
@@ -378,14 +378,15 @@ fn cmd_pki(args: []const str) i32 {
     ca := resolve_cacert(args)
     if sub == "init" {
       cn := find_flag(args, "--cn", "Dial Internal Root CA")
-      force_s := if has_flag(args, "--force") { "true" } else { "false" }
+      force_s := "false"
+      if has_flag(args, "--force") { force_s = "true" }
       body := strings.format("{{\"common_name\":{},\"force\":{}}}", json.write_string(cn), force_s)
       resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/pki/init", body) catch {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "ca" {
       resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/pki/ca", "") catch {
@@ -403,7 +404,7 @@ fn cmd_pki(args: []const str) i32 {
         }
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "issue" {
       if pos.len < 2 {
@@ -435,7 +436,7 @@ fn cmd_pki(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "access-cert" {
       subj := find_flag(args, "--subject", "")
@@ -465,7 +466,7 @@ fn cmd_pki(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "certs" {
       resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/pki/certs", "") catch {
@@ -473,7 +474,7 @@ fn cmd_pki(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "revoke" {
       if pos.len < 2 {
@@ -494,7 +495,7 @@ fn cmd_pki(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     console.eprintln("error: unknown pki command '{}'; usage: dial pki init|ca|issue|access-cert|certs|revoke ...", sub)
     return 2
@@ -520,14 +521,15 @@ fn cmd_token(args: []const str) i32 {
         ttl_f := int_flag(args, "--ttl", 0)
         if !ttl_f.ok { return 2 }
         ttl := ttl_f.value
-        shared_s := if has_flag(args, "--shared-subject") { "true" } else { "false" }
+        shared_s := "false"
+        if has_flag(args, "--shared-subject") { shared_s = "true" }
         body := strings.format("{{\"subject\":{},\"policies\":{},\"ttl_secs\":{},\"shared_subject\":{}}}", json.write_string(subj), json.write_string(pols), ttl, shared_s)
         resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/auth/token/create", body) catch {
           console.eprintln("error: cannot reach dial server at {}", srv)
           return 1
         }
         console.println("{}", resp.body)
-        return if resp.ok { 0 } else { 1 }
+        return exit_code(resp.ok)
       }
     }
     if sub == "list" {
@@ -536,7 +538,7 @@ fn cmd_token(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "revoke" {
       if pos.len < 2 {
@@ -549,7 +551,7 @@ fn cmd_token(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     console.eprintln("error: unknown token command '{}'; usage: dial token create|list|revoke ...", sub)
     return 2
@@ -576,7 +578,7 @@ fn cmd_audit(args: []const str) i32 {
       defer core.close_store(&store)
       vr := core.verify_audit_chain(&store)
       console.println("{}", core.audit_verify_json(&vr))
-      return if vr.ok { 0 } else { 1 }
+      return exit_code(vr.ok)
     }
     srv := resolve_server(args)
     tok := resolve_token(args)
@@ -587,22 +589,23 @@ fn cmd_audit(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     lim_f := int_flag(args, "--limit", 100)
     if !lim_f.ok { return 2 }
     bid_f := int_flag(args, "--before-id", 0)
     if !bid_f.ok { return 2 }
-    path := if bid_f.value > 0 {
-      strings.format("/v1/audit?limit={}&before_id={}", lim_f.value, bid_f.value)
+    path := ""
+    if bid_f.value > 0 {
+      path = strings.format("/v1/audit?limit={}&before_id={}", lim_f.value, bid_f.value)
     } else {
-      strings.format("/v1/audit?limit={}", lim_f.value)
+      path = strings.format("/v1/audit?limit={}", lim_f.value)
     }
     resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", path, "") catch {
       console.eprintln("error: cannot reach dial server at {}", srv)
       return 1
     }
     console.println("{}", resp.body)
-    return if resp.ok { 0 } else { 1 }
+    return exit_code(resp.ok)
   }
 }

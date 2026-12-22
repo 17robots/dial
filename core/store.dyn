@@ -8,10 +8,10 @@ use "core/fmt"
 use "core/io"
 use "core/slice"
 use atomic "core/sync/atomic"
-use cffi "heap/c"
-use "heap/encoding/base64"
-use hex_enc "heap/encoding/hex"
-use "heap/strings"
+use cffi "core/c"
+use "core/encoding/base64"
+use hex_enc "core/encoding/hex"
+use "core/strings"
 use "std/crypto/random"
 use "std/fs"
 use sq "vendor/sqlite"
@@ -80,7 +80,8 @@ pub fn store_is_sealed(store: *const DialStore) bool {
 
 fn store_set_sealed(store: *DialStore, sealed: bool) {
   store.sealed = sealed
-  v: u32 = if sealed { 1 } else { 0 }
+  v: u32 = 0
+  if sealed { v = 1 }
   atomic.store_u32(&store.sealed_flag, v, atomic.Release)
 }
 
@@ -97,7 +98,7 @@ fn store_clear_secrets(store: *DialStore) {
   transit_cache_clear(store)
   zero_bytes(store.master_key[..])
   zero_bytes(store.audit_key_cached[..])
-  store.audit_hmac_key = hmac.Sha256Key{}
+  store.audit_hmac_key = .{}
   store.audit_key_ready = false
   store_set_sealed(store, true)
 }
@@ -183,13 +184,16 @@ fn parent_dir_of(path: str) str {
 fn make_store_files_private(db_path: str) !io.IoErr {
   if db_path == ":memory:" || db_path.len == 0 { return }
   has_db := true
-  db_info := fs.link_metadata(db_path) catch err {
-    case err {
-      .NotFound => {
-        has_db = false
-        break fs.Metadata{}
+  db_info: fs.Metadata
+  for _ in 0..1 {
+    db_info = fs.link_metadata(db_path) catch err {
+      case err {
+        .NotFound => {
+          has_db = false
+          break
+        }
+        _ => { fail err }
       }
-      _ => { fail err }
     }
   }
   if !has_db {
@@ -201,13 +205,16 @@ fn make_store_files_private(db_path: str) !io.IoErr {
     region scratch(label: "dial.store.chmod", limit: 64 * 1024) {
       p := strings.format("{}{}", db_path, sfx)
       has_p := true
-      info := fs.link_metadata(p) catch err {
-        case err {
-          .NotFound => {
-            has_p = false
-            break fs.Metadata{}
+      info: fs.Metadata
+      for _ in 0..1 {
+        info = fs.link_metadata(p) catch err {
+          case err {
+            .NotFound => {
+              has_p = false
+              break
+            }
+            _ => { fail err }
           }
-          _ => { fail err }
         }
       }
       if !has_p { continue }
@@ -249,7 +256,9 @@ pub fn open_store(db_path: str) DialStore!io.IoErr {
   store.sealed = true
   store.sealed_flag = atomic.atomic_u32(1)
   store.initialized = initd
-  store.init_flag = atomic.atomic_u32(if initd { 1 } else { 0 })
+  init_v: u32 = 0
+  if initd { init_v = 1 }
+  store.init_flag = atomic.atomic_u32(init_v)
   store.shares_n = sn
   store.shares_n_atomic = atomic.atomic_u32(sn)
   store.threshold_k = tk
@@ -320,32 +329,35 @@ pub fn open_store_read_only(db_path: str) DialStore!io.IoErr {
     db = raw
     sq.busy_timeout(db, 5000) catch {}
     sq.execute_str(db, "PRAGMA query_only = ON;") catch {}
-    q := sq.prepare_str(db, "SELECT shares_n, threshold_k, canary_enc FROM seal_meta WHERE id = 1") catch err {
-      wal_path := strings.format("{}-wal", db_path)
-      if fs.exists(wal_path) {
+    q: sq.Prepared
+    for _ in 0..1 {
+      q = sq.prepare_str(db, "SELECT shares_n, threshold_k, canary_enc FROM seal_meta WHERE id = 1") catch err {
+        wal_path := strings.format("{}-wal", db_path)
+        if fs.exists(wal_path) {
+          sq.close(db)
+          fail err
+        }
         sq.close(db)
-        fail err
+        // A cleanly closed WAL-mode database in a read-only directory cannot create a -shm file;
+        // with no -wal present, opening immutable reads the checkpointed database untouched.
+        uri := sqlite_immutable_uri(db_path)
+        ubuf := #alloc([]u8, uri.len + 1)
+        ucstr := cffi.string_into(ubuf, uri) catch { fail .InvalidInput }
+        raw2: rawptr = nil
+        code2 := dial_sqlite_open_v2(ucstr, &raw2, SqliteOpenReadOnly | SqliteOpenUri, nil)
+        if code2 != 0 {
+          if raw2 != nil { sq.close(raw2) }
+          fail err
+        }
+        db = raw2
+        sq.busy_timeout(db, 5000) catch {}
+        sq.execute_str(db, "PRAGMA query_only = ON;") catch {}
+        q = sq.prepare_str(db, "SELECT shares_n, threshold_k, canary_enc FROM seal_meta WHERE id = 1") catch err2 {
+          sq.close(db)
+          fail err2
+        }
+        break
       }
-      sq.close(db)
-      // A cleanly closed WAL-mode database in a read-only directory cannot create a -shm file;
-      // with no -wal present, opening immutable reads the checkpointed database untouched.
-      uri := sqlite_immutable_uri(db_path)
-      ubuf := #alloc([]u8, uri.len + 1)
-      ucstr := cffi.string_into(ubuf, uri) catch { fail .InvalidInput }
-      raw2: rawptr = nil
-      code2 := dial_sqlite_open_v2(ucstr, &raw2, SqliteOpenReadOnly | SqliteOpenUri, nil)
-      if code2 != 0 {
-        if raw2 != nil { sq.close(raw2) }
-        fail err
-      }
-      db = raw2
-      sq.busy_timeout(db, 5000) catch {}
-      sq.execute_str(db, "PRAGMA query_only = ON;") catch {}
-      q2 := sq.prepare_str(db, "SELECT shares_n, threshold_k, canary_enc FROM seal_meta WHERE id = 1") catch err2 {
-        sq.close(db)
-        fail err2
-      }
-      break q2
     }
     defer sq.finalize(&q.statement)
     if try sq.next(&q.statement) {
@@ -360,7 +372,9 @@ pub fn open_store_read_only(db_path: str) DialStore!io.IoErr {
   store.sealed = true
   store.sealed_flag = atomic.atomic_u32(1)
   store.initialized = initd
-  store.init_flag = atomic.atomic_u32(if initd { 1 } else { 0 })
+  init_v: u32 = 0
+  if initd { init_v = 1 }
+  store.init_flag = atomic.atomic_u32(init_v)
   store.shares_n = sn
   store.shares_n_atomic = atomic.atomic_u32(sn)
   store.threshold_k = tk
@@ -408,7 +422,8 @@ pub fn init_vault(store: *DialStore, shares_n: u8, threshold_k: u8, override_roo
   want: usize = shares_n
   if shares.len != want { fail .InvalidInput }
   canary := try seal_canary_v2(&mk)
-  root_tok := if override_root.len > 0 { override_root } else { try mint_bearer_token(&mk, "root", "root") }
+  root_tok := override_root
+  if root_tok.len == 0 { root_tok = try mint_bearer_token(&mk, "root", "root") }
   th := token_hash(root_tok)
   now := now_unix_secs()
 
@@ -559,7 +574,7 @@ pub fn unseal_vault_with_key(store: *DialStore, key: *const [32]u8) bool!io.IoEr
     ak := audit_key_of(key)
     defer zero_bytes(ak[..])
     hk := hmac.sha256_key(ak[..])
-    defer { hk = hmac.Sha256Key{} }
+    defer { hk = .{} }
     ts := now_unix_secs()
     try sq.begin(store.db, .Immediate)
     set_canary(store, upgraded) catch err {
@@ -782,16 +797,19 @@ pub fn list_tokens(store: *const DialStore) []TokenRecord!io.IoErr in region {
 
 pub fn list_tokens_paged(store: *const DialStore, limit: i64, offset: i64) []TokenRecord!io.IoErr in region {
   try require_unsealed(store)
-  stmt := if limit > 0 {
-    try sq.cached_str(store.stmts, "SELECT id, subject, policies, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC LIMIT ? OFFSET ?")
+  stmt: *sq.Statement = nil
+  if limit > 0 {
+    stmt = try sq.cached_str(store.stmts, "SELECT id, subject, policies, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC LIMIT ? OFFSET ?")
   } else {
-    try sq.cached_str(store.stmts, "SELECT id, subject, policies, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC")
+    stmt = try sq.cached_str(store.stmts, "SELECT id, subject, policies, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC")
   }
   sq.done(stmt)
   defer sq.done(stmt)
   if limit > 0 {
+    off: i64 = 0
+    if offset > 0 { off = offset }
     try sq.bind_i64(stmt, 1, limit)
-    try sq.bind_i64(stmt, 2, if offset > 0 { offset } else { 0 })
+    try sq.bind_i64(stmt, 2, off)
   }
   rows: [..]TokenRecord
   #reserve(&rows, 16)
@@ -1038,10 +1056,11 @@ pub fn kv_put(store: *DialStore, ns: str, path: str, value: str, ttl_secs: i64, 
 
 pub fn kv_get(store: *DialStore, ns: str, path: str, version: i64) KvRecord!io.IoErr in region {
   try require_unsealed(store)
-  stmt := if version > 0 {
-    try sq.cached_str(store.stmts, "SELECT namespace, path, version, value_enc, ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets WHERE namespace = ? AND path = ? AND version = ?")
+  stmt: *sq.Statement = nil
+  if version > 0 {
+    stmt = try sq.cached_str(store.stmts, "SELECT namespace, path, version, value_enc, ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets WHERE namespace = ? AND path = ? AND version = ?")
   } else {
-    try sq.cached_str(store.stmts, "SELECT namespace, path, version, value_enc, ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets WHERE namespace = ? AND path = ? ORDER BY version DESC LIMIT 1")
+    stmt = try sq.cached_str(store.stmts, "SELECT namespace, path, version, value_enc, ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets WHERE namespace = ? AND path = ? ORDER BY version DESC LIMIT 1")
   }
   sq.done(stmt)
   defer sq.done(stmt)
@@ -1097,24 +1116,26 @@ pub fn kv_list(store: *const DialStore, ns_filter: str) []KvRecord!io.IoErr in r
 pub fn kv_list_paged(store: *const DialStore, ns_filter: str, limit: i64, offset: i64) []KvRecord!io.IoErr in region {
   try require_unsealed(store)
   now := now_unix_secs()
-  off := if offset > 0 { offset } else { 0 }
-  stmt := if ns_filter.len > 0 && limit > 0 {
-    try sq.cached_str(
+  off: i64 = 0
+  if offset > 0 { off = offset }
+  stmt: *sq.Statement = nil
+  if ns_filter.len > 0 && limit > 0 {
+    stmt = try sq.cached_str(
       store.stmts,
       "SELECT namespace, path, MAX(version), ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets WHERE namespace = ? GROUP BY namespace, path HAVING deleted = 0 AND (expires_at = 0 OR expires_at >= ?) ORDER BY namespace, path LIMIT ? OFFSET ?",
     )
   } else if ns_filter.len > 0 {
-    try sq.cached_str(
+    stmt = try sq.cached_str(
       store.stmts,
       "SELECT namespace, path, MAX(version), ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets WHERE namespace = ? GROUP BY namespace, path HAVING deleted = 0 AND (expires_at = 0 OR expires_at >= ?) ORDER BY namespace, path",
     )
   } else if limit > 0 {
-    try sq.cached_str(
+    stmt = try sq.cached_str(
       store.stmts,
       "SELECT namespace, path, MAX(version), ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets GROUP BY namespace, path HAVING deleted = 0 AND (expires_at = 0 OR expires_at >= ?) ORDER BY namespace, path LIMIT ? OFFSET ?",
     )
   } else {
-    try sq.cached_str(
+    stmt = try sq.cached_str(
       store.stmts,
       "SELECT namespace, path, MAX(version), ttl_secs, expires_at, deleted, created_by, created_at FROM kv_secrets GROUP BY namespace, path HAVING deleted = 0 AND (expires_at = 0 OR expires_at >= ?) ORDER BY namespace, path",
     )
@@ -1357,16 +1378,19 @@ pub fn pki_list_certs(store: *const DialStore) []PkiCertRecord!io.IoErr in regio
 
 pub fn pki_list_certs_paged(store: *const DialStore, limit: i64, offset: i64) []PkiCertRecord!io.IoErr in region {
   try require_unsealed(store)
-  stmt := if limit > 0 {
-    try sq.cached_str(store.stmts, "SELECT serial, ca_name, common_name, sans, fingerprint, not_before, not_after, revoked, created_at FROM pki_certs ORDER BY serial DESC LIMIT ? OFFSET ?")
+  stmt: *sq.Statement = nil
+  if limit > 0 {
+    stmt = try sq.cached_str(store.stmts, "SELECT serial, ca_name, common_name, sans, fingerprint, not_before, not_after, revoked, created_at FROM pki_certs ORDER BY serial DESC LIMIT ? OFFSET ?")
   } else {
-    try sq.cached_str(store.stmts, "SELECT serial, ca_name, common_name, sans, fingerprint, not_before, not_after, revoked, created_at FROM pki_certs ORDER BY serial DESC")
+    stmt = try sq.cached_str(store.stmts, "SELECT serial, ca_name, common_name, sans, fingerprint, not_before, not_after, revoked, created_at FROM pki_certs ORDER BY serial DESC")
   }
   sq.done(stmt)
   defer sq.done(stmt)
   if limit > 0 {
+    off: i64 = 0
+    if offset > 0 { off = offset }
     try sq.bind_i64(stmt, 1, limit)
-    try sq.bind_i64(stmt, 2, if offset > 0 { offset } else { 0 })
+    try sq.bind_i64(stmt, 2, off)
   }
   rows: [..]PkiCertRecord
   #reserve(&rows, 16)
@@ -1476,9 +1500,12 @@ pub fn vault_upsert_item(store: *const DialStore, item: *const PersonalItemRecor
     sq.done(oq)
 
     sec_enc := try vault_seal_field(store, owner, id, "secret", item.secret)
-    totp_enc := if item.totp_secret.len > 0 { try vault_seal_field(store, owner, id, "totp", item.totp_secret) } else { "" }
-    notes_enc := if item.notes.len > 0 { try vault_seal_field(store, owner, id, "notes", item.notes) } else { "" }
-    fav_i: i64 = if item.favorite { 1 } else { 0 }
+    totp_enc := ""
+    if item.totp_secret.len > 0 { totp_enc = try vault_seal_field(store, owner, id, "totp", item.totp_secret) }
+    notes_enc := ""
+    if item.notes.len > 0 { notes_enc = try vault_seal_field(store, owner, id, "notes", item.notes) }
+    fav_i: i64 = 0
+    if item.favorite { fav_i = 1 }
     stmt := try sq.cached_str(
       store.stmts,
       "INSERT INTO personal_items (id, owner, title, username, url, folder, secret_enc, totp_enc, notes_enc, favorite, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, username=excluded.username, url=excluded.url, folder=excluded.folder, secret_enc=excluded.secret_enc, totp_enc=excluded.totp_enc, notes_enc=excluded.notes_enc, favorite=excluded.favorite, updated_at=excluded.updated_at WHERE personal_items.owner = excluded.owner",
@@ -1512,18 +1539,25 @@ fn vault_row(store: *const DialStore, st: *const sq.Statement, reveal: bool) Per
   corrupt := false
   sec_plain: str = ""
   notes_plain: str = ""
-  totp_plain := vault_open_field(store, ow, id, "totp", sq.borrowed_str(st, 7)) catch {
-    corrupt = true
-    break ""
+  totp_plain: str = ""
+  for _ in 0..1 {
+    totp_plain = vault_open_field(store, ow, id, "totp", sq.borrowed_str(st, 7)) catch {
+      corrupt = true
+      break
+    }
   }
   if reveal {
-    sec_plain = vault_open_field(store, ow, id, "secret", sq.borrowed_str(st, 6)) catch {
-      corrupt = true
-      break ""
+    for _ in 0..1 {
+      sec_plain = vault_open_field(store, ow, id, "secret", sq.borrowed_str(st, 6)) catch {
+        corrupt = true
+        break
+      }
     }
-    notes_plain = vault_open_field(store, ow, id, "notes", sq.borrowed_str(st, 8)) catch {
-      corrupt = true
-      break ""
+    for _ in 0..1 {
+      notes_plain = vault_open_field(store, ow, id, "notes", sq.borrowed_str(st, 8)) catch {
+        corrupt = true
+        break
+      }
     }
     if corrupt { fail .InvalidInput }
   } else {
@@ -1572,18 +1606,25 @@ pub fn vault_decrypt_raw_item(mk: *const [32]u8, raw: *const VaultRawItemRow, re
   corrupt := false
   sec_plain: str = ""
   notes_plain: str = ""
-  totp_plain := vault_open_field_with_key(mk, raw.owner, raw.id, "totp", raw.totp_enc) catch {
-    corrupt = true
-    break ""
+  totp_plain: str = ""
+  for _ in 0..1 {
+    totp_plain = vault_open_field_with_key(mk, raw.owner, raw.id, "totp", raw.totp_enc) catch {
+      corrupt = true
+      break
+    }
   }
   if reveal {
-    sec_plain = vault_open_field_with_key(mk, raw.owner, raw.id, "secret", raw.secret_enc) catch {
-      corrupt = true
-      break ""
+    for _ in 0..1 {
+      sec_plain = vault_open_field_with_key(mk, raw.owner, raw.id, "secret", raw.secret_enc) catch {
+        corrupt = true
+        break
+      }
     }
-    notes_plain = vault_open_field_with_key(mk, raw.owner, raw.id, "notes", raw.notes_enc) catch {
-      corrupt = true
-      break ""
+    for _ in 0..1 {
+      notes_plain = vault_open_field_with_key(mk, raw.owner, raw.id, "notes", raw.notes_enc) catch {
+        corrupt = true
+        break
+      }
     }
     if corrupt { fail .InvalidInput }
   } else {
@@ -1628,24 +1669,26 @@ pub fn vault_decrypt_raw_items(mk: *const [32]u8, raw_rows: []const VaultRawItem
 pub fn vault_list_raw_items_paged(store: *const DialStore, owner: str, see_all: bool, limit: i64, offset: i64) []VaultRawItemRow!io.IoErr in region {
   try require_unsealed(store)
   if owner.len == 0 { fail .PermissionDenied }
-  off := if offset > 0 { offset } else { 0 }
-  stmt := if see_all && limit > 0 {
-    try sq.cached_str(
+  off: i64 = 0
+  if offset > 0 { off = offset }
+  stmt: *sq.Statement = nil
+  if see_all && limit > 0 {
+    stmt = try sq.cached_str(
       store.stmts,
       "SELECT id, owner, title, username, url, folder, secret_enc, totp_enc, notes_enc, favorite, updated_at FROM personal_items ORDER BY favorite DESC, title ASC LIMIT ? OFFSET ?",
     )
   } else if see_all {
-    try sq.cached_str(
+    stmt = try sq.cached_str(
       store.stmts,
       "SELECT id, owner, title, username, url, folder, secret_enc, totp_enc, notes_enc, favorite, updated_at FROM personal_items ORDER BY favorite DESC, title ASC",
     )
   } else if limit > 0 {
-    try sq.cached_str(
+    stmt = try sq.cached_str(
       store.stmts,
       "SELECT id, owner, title, username, url, folder, secret_enc, totp_enc, notes_enc, favorite, updated_at FROM personal_items WHERE owner = ? ORDER BY favorite DESC, title ASC LIMIT ? OFFSET ?",
     )
   } else {
-    try sq.cached_str(
+    stmt = try sq.cached_str(
       store.stmts,
       "SELECT id, owner, title, username, url, folder, secret_enc, totp_enc, notes_enc, favorite, updated_at FROM personal_items WHERE owner = ? ORDER BY favorite DESC, title ASC",
     )
@@ -1700,7 +1743,8 @@ pub fn vault_list_items_paged(store: *const DialStore, owner: str, see_all: bool
 pub fn vault_get_item(store: *const DialStore, id: str, owner: str, see_all: bool) PersonalItemRecord!io.IoErr in region {
   try require_unsealed(store)
   if owner.len == 0 { fail .PermissionDenied }
-  all_i: i64 = if see_all { 1 } else { 0 }
+  all_i: i64 = 0
+  if see_all { all_i = 1 }
   stmt := try sq.cached_str(
     store.stmts,
     "SELECT id, owner, title, username, url, folder, secret_enc, totp_enc, notes_enc, favorite, updated_at FROM personal_items WHERE id = ? AND (owner = ? OR ? = 1)",
@@ -1718,7 +1762,8 @@ pub fn vault_get_item(store: *const DialStore, id: str, owner: str, see_all: boo
 pub fn vault_delete_item(store: *const DialStore, id: str, owner: str, see_all: bool) !io.IoErr {
   try require_unsealed(store)
   if owner.len == 0 { fail .PermissionDenied }
-  all_i: i64 = if see_all { 1 } else { 0 }
+  all_i: i64 = 0
+  if see_all { all_i = 1 }
   stmt := try sq.cached_str(store.stmts, "DELETE FROM personal_items WHERE id = ? AND (owner = ? OR ? = 1)")
   sq.done(stmt)
   defer sq.done(stmt)

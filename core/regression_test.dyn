@@ -7,7 +7,7 @@ use "core/bytes"
 use "core/slice"
 use "std/fs"
 use "std/testing"
-use "heap/strings"
+use "core/strings"
 use sq "vendor/sqlite"
 
 fn exec_sql(store: *const DialStore, sql: str) {
@@ -21,9 +21,11 @@ fn fresh_store() DialStore {
     return #take(&empty)
   }
   region {
-    _ = init_vault(&store, 3, 2, "") catch {
-      testing.expect(false, "init_vault failed")
-      break .{}
+    for _ in 0..1 {
+      _ = init_vault(&store, 3, 2, "") catch {
+        testing.expect(false, "init_vault failed")
+        break
+      }
     }
   }
   return #take(&store)
@@ -113,31 +115,47 @@ fn test_sealed_store_refuses_every_operation() {
 
     refused := 0
     kv_delete(&store, "prod", "x") catch { refused += 1 }
-    _ = create_token_raw(&store, "t1", "eve", "admin", "raw-eve", 0) catch {
-      refused += 1
-      break .{}
+    for _ in 0..1 {
+      _ = create_token_raw(&store, "t1", "eve", "admin", "raw-eve", 0) catch {
+        refused += 1
+        break
+      }
     }
-    vers := kv_versions(&store, "prod", "x") catch {
-      refused += 1
-      break []
+    vers: []KvRecord
+    for _ in 0..1 {
+      vers = kv_versions(&store, "prod", "x") catch {
+        refused += 1
+        break
+      }
     }
-    keys := transit_list_keys(&store) catch {
-      refused += 1
-      break []
+    keys: []TransitKeyRecord
+    for _ in 0..1 {
+      keys = transit_list_keys(&store) catch {
+        refused += 1
+        break
+      }
     }
     pki_revoke_cert(&store, 2) catch { refused += 1 }
     vault_delete_item(&store, "itm_x", "root", true) catch { refused += 1 }
-    aud := list_audit(&store, 10) catch {
-      refused += 1
-      break []
+    aud: []AuditRecord
+    for _ in 0..1 {
+      aud = list_audit(&store, 10) catch {
+        refused += 1
+        break
+      }
     }
-    _ = lookup_token(&store, "anything") catch {
-      refused += 1
-      break .{}
+    for _ in 0..1 {
+      _ = lookup_token(&store, "anything") catch {
+        refused += 1
+        break
+      }
     }
-    kvs := kv_list(&store, "") catch {
-      refused += 1
-      break []
+    kvs: []KvRecord
+    for _ in 0..1 {
+      kvs = kv_list(&store, "") catch {
+        refused += 1
+        break
+      }
     }
     testing.expect(refused == 9 && vers.len == 0 && keys.len == 0 && aud.len == 0 && kvs.len == 0, "sealed store refuses delete, token create, versions, transit list, revoke, vault delete, audit, token lookup and list")
   }
@@ -369,9 +387,11 @@ fn test_audit_chain_written_by_earlier_release_still_verifies() {
         testing.expect(false, "open")
         return
       }
-      _ = init_vault(&st, 1, 1, "") catch {
-        testing.expect(false, "init")
-        break .{}
+      for _ in 0..1 {
+        _ = init_vault(&st, 1, 1, "") catch {
+          testing.expect(false, "init")
+          break
+        }
       }
       mk = st.master_key
       // Make the file look like an earlier release wrote it: a dial-v1 canary and an
@@ -427,9 +447,11 @@ fn test_audit_chain_downgrade_to_unkeyed_is_detected() {
         testing.expect(false, "open")
         return
       }
-      _ = init_vault(&st, 1, 1, "") catch {
-        testing.expect(false, "init")
-        break .{}
+      for _ in 0..1 {
+        _ = init_vault(&st, 1, 1, "") catch {
+          testing.expect(false, "init")
+          break
+        }
       }
       mk = st.master_key
       record_audit(&st, "alice", "kv_read", "prod/a", "ok", "v1") catch {}
@@ -509,21 +531,26 @@ fn test_transit_enforces_key_types() {
     own_env := aead_seal_bound(&sig_seed, "transit-data", ["k-sig", "1"], "payload") catch ""
     own_ct := strings.format("vault:v1:{}", b64_encode(own_env))
     unsupported := false
-    d2 := transit_decrypt(&store, "k-sig", own_ct) catch err {
-      case err {
-        .Unsupported => { unsupported = true }
-        _ => {}
+    d2 := ""
+    for _ in 0..1 {
+      d2 = transit_decrypt(&store, "k-sig", own_ct) catch err {
+        case err {
+          .Unsupported => { unsupported = true }
+          _ => {}
+        }
+        break
       }
-      break ""
     }
     testing.expect(own_env.len > 0 && d2.len == 0 && unsupported, "a signing key does not decrypt, even its own dial-v2 envelope")
     sig := transit_sign(&store, "k-sig", msg) catch ""
     ok := transit_verify(&store, "k-sig", msg, sig) catch false
     testing.expect(ok, "ed25519 sign/verify works")
     vbad := true
-    _ = transit_verify(&store, "k-enc", msg, sig) catch {
-      vbad = false
-      break false
+    for _ in 0..1 {
+      _ = transit_verify(&store, "k-enc", msg, sig) catch {
+        vbad = false
+        break
+      }
     }
     testing.expect(!vbad, "an encryption key does not verify")
 
@@ -649,9 +676,11 @@ fn test_totp_secret_parameter_and_password_alphabet() {
     alphabet := "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     all_in := pw.len == 64
     for c in pw {
-      _ = strings.find_byte(alphabet, c) catch {
-        all_in = false
-        break 0
+      for _ in 0..1 {
+        _ = strings.find_byte(alphabet, c) catch {
+          all_in = false
+          break
+        }
       }
     }
     testing.expect(all_in, "password has the requested length and alphabet")
@@ -702,9 +731,12 @@ fn test_one_undecryptable_vault_item_does_not_break_the_list() {
     bad := make_corrupt_item(&store, "alice", good, "Bad")
     testing.expect(good.len > 0 && bad.len > 0, "items created")
 
-    items := vault_list_items(&store, "alice", false, false) catch {
-      testing.expect(false, "listing fails because of one bad item")
-      break []
+    items: []PersonalItemRecord
+    for _ in 0..1 {
+      items = vault_list_items(&store, "alice", false, false) catch {
+        testing.expect(false, "listing fails because of one bad item")
+        break
+      }
     }
     testing.expect(items.len == 2, "both items are listed")
     for it in items {
@@ -715,12 +747,14 @@ fn test_one_undecryptable_vault_item_does_not_break_the_list() {
     testing.expect(all.len == 2, "an admin listing survives the bad item too")
 
     bad_err := false
-    _ = vault_get_item(&store, bad, "alice", false) catch err {
-      case err {
-        .InvalidInput => { bad_err = true }
-        _ => {}
+    for _ in 0..1 {
+      _ = vault_get_item(&store, bad, "alice", false) catch err {
+        case err {
+          .InvalidInput => { bad_err = true }
+          _ => {}
+        }
+        break
       }
-      break .{}
     }
     testing.expect(bad_err, "revealing the bad item is a hard error")
     ok_get := vault_get_item(&store, good, "alice", false) catch .{}
@@ -815,9 +849,12 @@ fn test_unseal_state_changes_only_after_the_canary_upgrade_commits() {
     store.audit_pinned = false
     exec_sql(&store, "CREATE TRIGGER no_canary_update BEFORE UPDATE ON seal_meta BEGIN SELECT RAISE(ABORT, 'read-only'); END;")
     failed := false
-    ok := unseal_vault_with_key(&store, &mk) catch {
-      failed = true
-      break false
+    ok := false
+    for _ in 0..1 {
+      ok = unseal_vault_with_key(&store, &mk) catch {
+        failed = true
+        break
+      }
     }
     zero := true
     for b in store.master_key {
@@ -998,9 +1035,11 @@ fn test_sops_comments_nested_blocks_arrays_and_swap_protection() {
     prod_tok := strings.cut(prod_enc_s, "]\"").before
     swapped := strings.format("staging {{\n  password = \"ENC[{}]\"\n}}\nprod {{\n  password = \"ENC[{}]\"\n}}\n", prod_tok, stg_tok)
     swap_failed := false
-    _ = sops_decrypt_dcf(&k, swapped) catch {
-      swap_failed = true
-      break ""
+    for _ in 0..1 {
+      _ = sops_decrypt_dcf(&k, swapped) catch {
+        swap_failed = true
+        break
+      }
     }
     testing.expect(swap_failed, "swapping ciphertexts between staging.password and prod.password fails authentication")
   }
@@ -1065,9 +1104,11 @@ fn test_secret_input_equals_syntax_and_bind_ipv4_and_auth_check() {
     }
     testing.expect(a1.bytes[4] == 10 && a1.bytes[5] == 20 && a1.bytes[6] == 30 && a1.bytes[7] == 40, "exact bind IPv4 octets")
     bad_bind := false
-    _ = parse_bind_ipv4("not-an-ip", 8200) catch {
-      bad_bind = true
-      break a1
+    for _ in 0..1 {
+      _ = parse_bind_ipv4("not-an-ip", 8200) catch {
+        bad_bind = true
+        break
+      }
     }
     testing.expect(bad_bind, "invalid bind IP rejected")
 
@@ -1108,9 +1149,11 @@ fn test_secret_input_equals_syntax_and_bind_ipv4_and_auth_check() {
     _ = transit_rotate_key(&store, "k-min") catch .{}
     _ = transit_update_min_decryption_version(&store, "k-min", 2) catch .{}
     blocked := false
-    _ = transit_decrypt(&store, "k-min", e_empty.ciphertext) catch err {
-      if err == .PermissionDenied { blocked = true }
-      break ""
+    for _ in 0..1 {
+      _ = transit_decrypt(&store, "k-min", e_empty.ciphertext) catch err {
+        if err == .PermissionDenied { blocked = true }
+        break
+      }
     }
     testing.expect(blocked, "min_decryption_version blocks decrypting v1 ciphertext")
   }

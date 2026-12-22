@@ -11,8 +11,8 @@ use "core/bytes"
 use "core/crypto/hmac"
 use "core/io"
 use atomic "core/sync/atomic"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/net"
 use "std/net/http"
@@ -261,15 +261,19 @@ fn test_hex_round_trip_and_bad_input() {
     back := hex_decode("007FA0ff") catch empty_b
     testing.expect(bytes.equal(back, raw[..]), "hex_decode reads either case")
     odd_refused := false
-    _ = hex_decode("abc") catch {
-      odd_refused = true
-      break empty_b
+    for _ in 0..1 {
+      _ = hex_decode("abc") catch {
+        odd_refused = true
+        break
+      }
     }
     testing.expect(odd_refused, "an odd number of digits is refused")
     bad_refused := false
-    _ = hex_decode("0g") catch {
-      bad_refused = true
-      break empty_b
+    for _ in 0..1 {
+      _ = hex_decode("0g") catch {
+        bad_refused = true
+        break
+      }
     }
     testing.expect(bad_refused, "a non-hex digit is refused")
   }
@@ -610,7 +614,7 @@ fn test_audit_verify_snapshot_wal_and_tamper() {
 
     // Snapshot verification reads active WAL frames on its own read-only connection.
     hk := audit_hmac_key_for(&store)
-    defer { hk = hmac.Sha256Key{} }
+    defer { hk = .{} }
     vr := verify_audit_chain_snapshot(db_path, true, &hk, store.audit_pinned)
     testing.expect(vr.ok && vr.head_verified && vr.mode == "full" && vr.checked == 41, vr.error)
 
@@ -678,7 +682,7 @@ fn test_http_server_optimizations_end_to_end() {
     spawner := posix.spawner()
     router := http.router(dial_routes[..], &st)
     router.fallback = h_fallback
-    pool := tasks.open(tasks.Options{ workers: 2, capacity: 16, stack_size: 256 * 1024, spawner: &spawner }) catch {
+    pool := tasks.open(.{ workers: 2, capacity: 16, stack_size: 256 * 1024, spawner: &spawner }) catch {
       testing.expect(false, "tasks.open")
       return
     }

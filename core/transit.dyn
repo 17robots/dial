@@ -7,9 +7,9 @@ use "core/crypto/ed25519"
 use "core/fmt"
 use "core/io"
 use "core/slice"
-use "heap/encoding/base64"
-use json "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/base64"
+use json "core/encoding/json"
+use "core/strings"
 use sq "vendor/sqlite"
 
 pub struct TransitKeyRecord {
@@ -199,7 +199,8 @@ fn transit_copy_version(store: *DialStore, slot: usize, target_ver: i64) Transit
     res.is_signing = e.is_signing
     res.latest_version = e.latest_version
     res.min_decryption_version = e.min_decryption_version
-    want := if target_ver > 0 { target_ver } else { e.latest_version }
+    want := e.latest_version
+    if target_ver > 0 { want = target_ver }
     for i in 0..e.versions.len {
       if e.versions[i].version == want {
         res.found = true
@@ -240,10 +241,11 @@ fn transit_get_cached(store: *DialStore, name: str) usize!io.IoErr {
     rotated_at := sq.integer(stmt, 6)
     is_signing := key_type == TransitTypeEd25519
 
-    plain := if strings.starts_with(enc, "dial-v2:") {
-      try aead_open_v2(&store.master_key, "transit-key", [rec_name], enc[8..])
+    plain: []u8
+    if strings.starts_with(enc, "dial-v2:") {
+      plain = try aead_open_v2(&store.master_key, "transit-key", [rec_name], enc[8..])
     } else {
-      try aead_open_str(&store.master_key, transit_key_aad_legacy(rec_name), enc)
+      plain = try aead_open_str(&store.master_key, transit_key_aad_legacy(rec_name), enc)
     }
     defer zero_bytes(plain)
     vobj := json.parse_borrowed_bytes(plain) catch { fail .InvalidInput }
@@ -322,11 +324,13 @@ pub fn transit_create_key(store: *DialStore, name: str, key_type: str) TransitKe
   try require_unsealed(store)
   try validate_path_name(name, false)
   kt := try transit_validate_type(key_type)
-  not_found := TransitCacheCap
-  existing := transit_get_cached(store, name) catch err {
-    case err {
-      .NotFound => { break (not_found) }
-      _ => { fail err }
+  existing := TransitCacheCap
+  for _ in 0..1 {
+    existing = transit_get_cached(store, name) catch err {
+      case err {
+        .NotFound => { break }
+        _ => { fail err }
+      }
     }
   }
   if existing < TransitCacheCap {
@@ -412,16 +416,19 @@ pub fn transit_list_keys(store: *const DialStore) []TransitKeyRecord!io.IoErr in
 
 pub fn transit_list_keys_paged(store: *const DialStore, limit: i64, offset: i64) []TransitKeyRecord!io.IoErr in region {
   try require_unsealed(store)
-  stmt := if limit > 0 {
-    try sq.cached_str(store.stmts, "SELECT name, key_type, latest_version, min_decryption_version, created_at, rotated_at FROM transit_keys ORDER BY name LIMIT ? OFFSET ?")
+  stmt: *sq.Statement = nil
+  if limit > 0 {
+    stmt = try sq.cached_str(store.stmts, "SELECT name, key_type, latest_version, min_decryption_version, created_at, rotated_at FROM transit_keys ORDER BY name LIMIT ? OFFSET ?")
   } else {
-    try sq.cached_str(store.stmts, "SELECT name, key_type, latest_version, min_decryption_version, created_at, rotated_at FROM transit_keys ORDER BY name")
+    stmt = try sq.cached_str(store.stmts, "SELECT name, key_type, latest_version, min_decryption_version, created_at, rotated_at FROM transit_keys ORDER BY name")
   }
   sq.done(stmt)
   defer sq.done(stmt)
   if limit > 0 {
+    off: i64 = 0
+    if offset > 0 { off = offset }
     try sq.bind_i64(stmt, 1, limit)
-    try sq.bind_i64(stmt, 2, if offset > 0 { offset } else { 0 })
+    try sq.bind_i64(stmt, 2, off)
   }
   rows: [..]TransitKeyRecord
   #reserve(&rows, 16)
@@ -625,15 +632,19 @@ fn transit_open_env_to(dst: []u8, key: *const [32]u8, name: str, ver: i64, env: 
 // Callers must zero the returned key material with `transit_zero_resolved`.
 fn transit_resolve_encrypt_key(store: *DialStore, name: str) TransitResolvedVersion!io.IoErr {
   try require_unsealed(store)
-  slot := transit_get_cached(store, name) catch err {
-    case err {
-      .NotFound => {
-        region scratch(label: "dial.transit.autocreate", limit: 64 * 1024) {
-          _ = try transit_create_key(store, name, TransitTypeAead)
+  slot: usize = 0
+  for _ in 0..1 {
+    slot = transit_get_cached(store, name) catch err {
+      case err {
+        .NotFound => {
+          region scratch(label: "dial.transit.autocreate", limit: 64 * 1024) {
+            _ = try transit_create_key(store, name, TransitTypeAead)
+          }
+          slot = try transit_get_cached(store, name)
+          break
         }
-        break try transit_get_cached(store, name)
+        _ => { fail err }
       }
-      _ => { fail err }
     }
   }
   rv := transit_copy_version(store, slot, 0)
@@ -786,7 +797,8 @@ fn transit_resolve_rewrap_keys(store: *DialStore, name: str, ciphertext: str) Tr
   if wire.payload.len % 4 != 0 { fail .InvalidInput }
   slot := try transit_get_cached(store, name)
   rv := transit_copy_version(store, slot, wire.version)
-  rv_latest := if rv.latest_version == wire.version { rv } else { transit_copy_version(store, slot, 0) }
+  rv_latest := rv
+  if rv.latest_version != wire.version { rv_latest = transit_copy_version(store, slot, 0) }
   return .{ old_ver: rv, latest_ver: rv_latest, wire: wire }
 }
 

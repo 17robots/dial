@@ -2,7 +2,7 @@
 // Pre-gzipped to keep `.rodata` small; regenerate after editing `core/web_ui.html`:
 //   deck web-ui   (or: gzip -n -9 -c core/web_ui.html > core/web_ui.html.gz)
 use "core/parse"
-use gzip "heap/compress/gzip"
+use gzip "core/compress/gzip"
 
 pub const DialWebUiHtmlGz: []const u8 = #load("web_ui.html.gz")
 
