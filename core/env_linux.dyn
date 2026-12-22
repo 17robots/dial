@@ -1,7 +1,7 @@
 #target(kernel: linux)
 // Reads the full current process environment from /proc/self/environ on Linux.
 
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 
 pub fn read_process_environ() []str in region out {

@@ -3,8 +3,8 @@
 // and `cli_vault.dyn` (kv, run, sops encrypt/decrypt, personal vault, totp, gen).
 
 use "core/parse"
-use urls "heap/net/url"
-use "heap/strings"
+use urls "core/net/url"
+use "core/strings"
 use "std/console"
 use core "../core"
 use kit "../deps/kit"
@@ -23,7 +23,8 @@ fn enc(s: str) str in region {
 
 fn find_flag(args: []const str, flag: str, fallback: str) str {
   v := core.find_flag_or_eq(args, flag)
-  return if v.len > 0 { v } else { fallback }
+  if v.len > 0 { return v }
+  return fallback
 }
 
 // The integer after `flag`, or `fallback` when the flag is absent. A value that is not an
@@ -52,24 +53,33 @@ fn has_flag(args: []const str, flag: str) bool {
   return core.has_flag_or_eq(args, flag)
 }
 
+fn exit_code(ok: bool) i32 {
+  if ok { return 0 }
+  return 1
+}
+
 fn env_or(key: str, fallback: str) str in region {
   v := strings.trim(kit.env_or(key, ""))
-  return if v.len > 0 { v } else { fallback }
+  if v.len > 0 { return v }
+  return fallback
 }
 
 fn resolve_server(args: []const str) str in region {
   s := find_flag(args, "--server", "")
-  return if s.len > 0 { s } else { env_or("DIAL_ADDR", "http://127.0.0.1:8200") }
+  if s.len > 0 { return s }
+  return env_or("DIAL_ADDR", "http://127.0.0.1:8200")
 }
 
 fn resolve_token(args: []const str) str in region {
   t := find_flag(args, "--token", "")
-  return if t.len > 0 { t } else { env_or("DIAL_TOKEN", "") }
+  if t.len > 0 { return t }
+  return env_or("DIAL_TOKEN", "")
 }
 
 fn resolve_cacert(args: []const str) str in region {
   c := find_flag(args, "--cacert", "")
-  return if c.len > 0 { c } else { env_or("DIAL_CACERT", "") }
+  if c.len > 0 { return c }
+  return env_or("DIAL_CACERT", "")
 }
 
 // `dial self-update <VERSION>` below 0.3.0 installs a release that cannot unseal a vault
@@ -282,7 +292,8 @@ fn positional_args(args: []const str) []str in region {
 // Prints the error and returns `given: false` with a non-empty error when the input is unusable.
 fn secret_arg(args: []const str, pos_args: []const str, idx: usize, name: str) core.SecretInput in region {
   has_pos := idx < pos_args.len
-  pos := if has_pos { pos_args[idx] } else { "" }
+  pos := ""
+  if has_pos { pos = pos_args[idx] }
   si := core.read_secret_input(args, name, pos, has_pos)
   if si.error.len > 0 { console.eprintln("error: {}", si.error) }
   return si

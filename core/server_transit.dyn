@@ -5,17 +5,17 @@
 use "core/bytes"
 use "core/fmt"
 use "core/io"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/net/http"
 use sq "vendor/sqlite"
 
 fn transit_err_text(err: io.IoErr, fallback: str) str {
-  return case err {
-    .NotFound => "transit key or key version not found"
-    .Unsupported => "operation not supported by this key's type (chacha20-poly1305 keys encrypt; ed25519 keys sign)"
-    .InvalidInput => "malformed input (expected base64 data and a vault:v<N>: value)"
-    _ => fallback
+  case err {
+    .NotFound => { return "transit key or key version not found" }
+    .Unsupported => { return "operation not supported by this key's type (chacha20-poly1305 keys encrypt; ed25519 keys sign)" }
+    .InvalidInput => { return "malformed input (expected base64 data and a vault:v<N>: value)" }
+    _ => { return fallback }
   }
 }
 
@@ -110,7 +110,8 @@ fn h_transit_create(res: *http.Response, req: *const http.Request, st: *DialServ
       transit_cache_invalidate(st.store, name)
       status := store_err_status(st.store, err)
       state_unlock(st)
-      msg := if status == 409 { "transit key already exists with a different type" } else { "failed to create transit key" }
+      msg := "failed to create transit key"
+      if status == 409 { msg = "transit key already exists with a different type" }
       try send_json_err(res, status, store_err_msg(status, msg))
       return
     }
@@ -177,7 +178,8 @@ fn h_transit_config(res: *http.Response, req: *const http.Request, st: *DialServ
       transit_cache_invalidate(st.store, name)
       status := store_err_status(st.store, err)
       state_unlock(st)
-      msg := if status == 404 { "transit key not found" } else { store_err_msg(status, "invalid min_decryption_version (must be <= latest_version)") }
+      msg := store_err_msg(status, "invalid min_decryption_version (must be <= latest_version)")
+      if status == 404 { msg = "transit key not found" }
       try send_json_err(res, status, msg)
       return
     }
@@ -274,14 +276,11 @@ fn h_transit_encrypt(res: *http.Response, req: *const http.Request, st: *DialSer
       try send_json_err(res, 400, BadTransitName)
       return
     }
-    json_ok := true
     has_pt := false
     pt_b64: str = ""
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      json_ok = false
-      break nil
-    }
-    if json_ok && parsed != nil {
+    parsed := json.parse_borrowed_bytes(req.body) catch nil
+    json_ok := parsed != nil
+    if json_ok {
       pv := json.object_get(parsed, "plaintext")
       if !json.is_missing(pv) && json.is_string(pv) {
         has_pt = true
@@ -339,13 +338,10 @@ fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialSer
       try send_json_err(res, 400, BadTransitName)
       return
     }
-    json_ok := true
     ct: str = ""
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      json_ok = false
-      break nil
-    }
-    if json_ok && parsed != nil {
+    parsed := json.parse_borrowed_bytes(req.body) catch nil
+    json_ok := parsed != nil
+    if json_ok {
       ct = json.get<str>(parsed, "ciphertext") catch ""
     }
     tp_buf: [520]u8
@@ -395,13 +391,10 @@ fn h_transit_rewrap(res: *http.Response, req: *const http.Request, st: *DialServ
       try send_json_err(res, 400, BadTransitName)
       return
     }
-    json_ok := true
     ct: str = ""
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      json_ok = false
-      break nil
-    }
-    if json_ok && parsed != nil {
+    parsed := json.parse_borrowed_bytes(req.body) catch nil
+    json_ok := parsed != nil
+    if json_ok {
       ct = json.get<str>(parsed, "ciphertext") catch ""
     }
     tp_buf: [520]u8
@@ -452,13 +445,10 @@ fn h_transit_sign(res: *http.Response, req: *const http.Request, st: *DialServer
       try send_json_err(res, 400, BadTransitName)
       return
     }
-    json_ok := true
     inp: str = ""
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      json_ok = false
-      break nil
-    }
-    if json_ok && parsed != nil {
+    parsed := json.parse_borrowed_bytes(req.body) catch nil
+    json_ok := parsed != nil
+    if json_ok {
       inp = json.get<str>(parsed, "input") catch ""
     }
     tp_buf: [520]u8
@@ -506,14 +496,11 @@ fn h_transit_verify(res: *http.Response, req: *const http.Request, st: *DialServ
       try send_json_err(res, 400, BadTransitName)
       return
     }
-    json_ok := true
     inp: str = ""
     sig: str = ""
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      json_ok = false
-      break nil
-    }
-    if json_ok && parsed != nil {
+    parsed := json.parse_borrowed_bytes(req.body) catch nil
+    json_ok := parsed != nil
+    if json_ok {
       inp = json.get<str>(parsed, "input") catch ""
       sig = json.get<str>(parsed, "signature") catch ""
     }
@@ -547,9 +534,17 @@ fn h_transit_verify(res: *http.Response, req: *const http.Request, st: *DialServ
     }
     transit_zero_resolved(&resolved.rv)
 
+    outcome := "denied"
+    detail := "invalid"
+    resp_body := "{\"data\":{\"valid\":false}}"
+    if valid {
+      outcome = "ok"
+      detail = "valid"
+      resp_body = "{\"data\":{\"valid\":true}}"
+    }
     state_lock(st)
-    record_audit(st.store, tok.subject, "transit_verify", name, if valid { "ok" } else { "denied" }, if valid { "valid" } else { "invalid" }) catch {}
+    record_audit(st.store, tok.subject, "transit_verify", name, outcome, detail) catch {}
     state_unlock(st)
-    try send_json(res, 200, if valid { "{\"data\":{\"valid\":true}}" } else { "{\"data\":{\"valid\":false}}" })
+    try send_json(res, 200, resp_body)
   }
 }

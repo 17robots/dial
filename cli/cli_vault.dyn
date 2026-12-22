@@ -3,8 +3,8 @@
 
 use "core/io"
 use "core/parse"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use "std/process"
@@ -52,7 +52,7 @@ fn cmd_kv(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "get" {
       if pos.len < 2 {
@@ -94,17 +94,20 @@ fn cmd_kv(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "list" {
-      ns := find_flag(args, "--ns", if pos.len >= 2 { pos[1] } else { "" })
-      q := if ns.len > 0 { strings.format("/v1/kv/list?ns={}", enc(ns)) } else { "/v1/kv/list" }
+      ns_fallback := ""
+      if pos.len >= 2 { ns_fallback = pos[1] }
+      ns := find_flag(args, "--ns", ns_fallback)
+      q := "/v1/kv/list"
+      if ns.len > 0 { q = strings.format("/v1/kv/list?ns={}", enc(ns)) }
       resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", q, "") catch {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "rm" {
       if pos.len < 2 {
@@ -118,7 +121,7 @@ fn cmd_kv(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     console.eprintln("error: unknown kv command '{}'; usage: dial kv set|get|list|versions|rm ...", sub)
     return 2
@@ -190,7 +193,8 @@ fn dcf_flatten_into_env(env: *[..]str, prefix: str, node: *const dcf.Value) in r
   for child != nil {
     region scratch(from: &out, label: "dial.cli.dcf_flatten") {
       k := env_name_upper(child.key)
-      full := if prefix.len > 0 { strings.format("{}_{}", prefix, k) } else { k }
+      full := k
+      if prefix.len > 0 { full = strings.format("{}_{}", prefix, k) }
       case child.kind {
         .Table => {
           in out {
@@ -206,8 +210,10 @@ fn dcf_flatten_into_env(env: *[..]str, prefix: str, node: *const dcf.Value) in r
         }
         .Bool => {
           if full.len > 0 {
+            bval := "false"
+            if child.boolean { bval = "true" }
             in out {
-              env_set(env, full, if child.boolean { "true" } else { "false" })
+              env_set(env, full, bval)
             }
           }
         }
@@ -345,7 +351,8 @@ fn cmd_run(args: []const str) i32 {
     }
 
     found_exe := process.find_executable(cmd_args[0]) catch ""
-    exe := if found_exe.len > 0 { found_exe } else { cmd_args[0] }
+    exe := cmd_args[0]
+    if found_exe.len > 0 { exe = found_exe }
     child := process.spawn(exe, cmd_args, .{ environment: env[..], group: false }) catch {
       console.eprintln("error: failed to spawn '{}'", cmd_args[0])
       return 1
@@ -407,13 +414,14 @@ fn cmd_sops(args: []const str, is_encrypt: bool) i32 {
       console.eprintln("error: cannot read '{}'", path)
       return 1
     }
-    out := if is_encrypt {
-      core.sops_encrypt_dcf(&key, src) catch {
+    out := ""
+    if is_encrypt {
+      out = core.sops_encrypt_dcf(&key, src) catch {
         console.eprintln("error: encryption failed")
         return 1
       }
     } else {
-      core.sops_decrypt_dcf(&key, src) catch {
+      out = core.sops_decrypt_dcf(&key, src) catch {
         console.eprintln("error: decryption/authentication failed (wrong key or tampered ciphertext)")
         return 1
       }
@@ -442,7 +450,8 @@ fn cmd_sops(args: []const str, is_encrypt: bool) i32 {
 fn cmd_vault(args: []const str) i32 {
   region cmd(label: "dial.cli.vault", limit: 8 * 1024 * 1024) {
     pos := positional_args(args)
-    sub := if pos.len > 0 { pos[0] } else { "list" }
+    sub := "list"
+    if pos.len > 0 { sub = pos[0] }
     srv := resolve_server(args)
     tok := resolve_token(args)
     ca := resolve_cacert(args)
@@ -452,7 +461,7 @@ fn cmd_vault(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "add" {
       pw := secret_arg(args, pos, 2, "value")
@@ -474,14 +483,15 @@ fn cmd_vault(args: []const str) i32 {
         console.eprintln("error: {}", totp_in.error)
         return 2
       }
-      fav_s := if has_flag(args, "--favorite") { "true" } else { "false" }
+      fav_s := "false"
+      if has_flag(args, "--favorite") { fav_s = "true" }
       body := strings.format("{{\"title\":{},\"secret\":{},\"username\":{},\"url\":{},\"totp_secret\":{},\"favorite\":{}}}", json.write_string(pos[1]), json.write_string(pw.value), json.write_string(user), json.write_string(url), json.write_string(strings.trim(totp_in.value)), fav_s)
       resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/vault/items", body) catch {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "get" {
       if pos.len < 2 {
@@ -493,7 +503,7 @@ fn cmd_vault(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     if sub == "rm" {
       if pos.len < 2 {
@@ -505,7 +515,7 @@ fn cmd_vault(args: []const str) i32 {
         return 1
       }
       console.println("{}", resp.body)
-      return if resp.ok { 0 } else { 1 }
+      return exit_code(resp.ok)
     }
     console.eprintln("error: unknown vault command '{}'; usage: dial vault list|add|get|rm ...", sub)
     return 2

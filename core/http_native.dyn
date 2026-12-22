@@ -6,7 +6,7 @@
 
 use kit "../deps/kit"
 use "core/io"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/net/http"
 use "std/net/tls13"
@@ -26,13 +26,15 @@ pub nocopy struct DialHttpClient {
 }
 
 pub fn dial_client_make(cacert_path: str, timeout_secs: i64) DialHttpClient!io.IoErr {
-  t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
+  t_ns := 30 * time.Second
+  if timeout_secs > 0 { t_ns = timeout_secs * time.Second }
   c: DialHttpClient
   c.pool.tls_insecure_skip_verify = false
   c.pool.timeout_ns = t_ns
   ca := strings.trim(cacert_path)
   region scratch(label: "dial.http_client.ca_load", limit: 8 * 1024 * 1024) {
-    eff_ca := if ca.len > 0 { ca } else { kit.env_or("DIAL_CACERT", "") }
+    eff_ca := ca
+    if eff_ca.len == 0 { eff_ca = kit.env_or("DIAL_CACERT", "") }
     if eff_ca.len > 0 {
       raw := fs.read_all(eff_ca, 4 * 1024 * 1024) catch { fail .NotFound }
       in c.roots_mem {
@@ -92,7 +94,8 @@ fn wrap_client_resp(resp: http.ClientResponse) NativeHttpResp {
 
 fn clone_client_resp(resp: *const http.ClientResponse) NativeHttpResp in region {
   raw := #clone(resp.raw)
-  head_len := if resp.raw.len >= resp.body.len { resp.raw.len - resp.body.len } else { resp.raw.len }
+  head_len := resp.raw.len
+  if resp.raw.len >= resp.body.len { head_len = resp.raw.len - resp.body.len }
   return .{
     status: resp.status,
     raw: raw,
@@ -173,7 +176,8 @@ pub fn native_http_do(
   tls_verify: bool,
   timeout_secs: i64,
 ) NativeHttpResp!io.IoErr in region {
-  t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
+  t_ns := 30 * time.Second
+  if timeout_secs > 0 { t_ns = timeout_secs * time.Second }
   pool := http.ClientPool{
     tls_insecure_skip_verify: !tls_verify,
     timeout_ns: t_ns,

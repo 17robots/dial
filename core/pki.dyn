@@ -9,9 +9,9 @@ use "core/crypto/x509"
 use "core/fmt"
 use "core/io"
 use "core/slice"
-use "heap/encoding/base64"
-use json "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/base64"
+use json "core/encoding/json"
+use "core/strings"
 use "std/crypto/random"
 use "std/net/dns"
 use "std/time"
@@ -218,18 +218,22 @@ fn der_ext_san(sans: []const str) []const u8 in region {
     if t.len == 0 { continue }
     entries += 1
     ip4_ok := true
-    _ = dns.parse_ipv4_literal(t) catch {
-      ip4_ok = false
-      break dns.Ipv4{}
+    for _ in 0..1 {
+      _ = dns.parse_ipv4_literal(t) catch {
+        ip4_ok = false
+        break
+      }
     }
     if ip4_ok {
       total += 6
       continue
     }
     ip6_ok := true
-    _ = dns.parse_ipv6_literal(t) catch {
-      ip6_ok = false
-      break dns.Ipv6{}
+    for _ in 0..1 {
+      _ = dns.parse_ipv6_literal(t) catch {
+        ip6_ok = false
+        break
+      }
     }
     if ip6_ok {
       total += 18
@@ -243,9 +247,12 @@ fn der_ext_san(sans: []const str) []const u8 in region {
     t := strings.trim(s)
     if t.len == 0 { continue }
     ip4_ok := true
-    ip4 := dns.parse_ipv4_literal(t) catch {
-      ip4_ok = false
-      break dns.Ipv4{}
+    ip4: dns.Ipv4
+    for _ in 0..1 {
+      ip4 = dns.parse_ipv4_literal(t) catch {
+        ip4_ok = false
+        break
+      }
     }
     if ip4_ok {
       // GeneralName iPAddress [7] IMPLICIT OCTET STRING -> tag 0x87
@@ -253,9 +260,12 @@ fn der_ext_san(sans: []const str) []const u8 in region {
       continue
     }
     ip6_ok := true
-    ip6 := dns.parse_ipv6_literal(t) catch {
-      ip6_ok = false
-      break dns.Ipv6{}
+    ip6: dns.Ipv6
+    for _ in 0..1 {
+      ip6 = dns.parse_ipv6_literal(t) catch {
+        ip6_ok = false
+        break
+      }
     }
     if ip6_ok {
       strings.push_bytes(&b, [0x87, 0x10])
@@ -293,7 +303,8 @@ fn pem_write_into(dst: []u8, label: str, b64: []const u8) str {
 
 pub fn pem_encode(label: str, der: []const u8) str in region {
   b64_len := base64.encoded_len(der.len)
-  lines: usize = if b64_len == 0 { 0 } else { (b64_len + 63) / 64 }
+  lines: usize = 0
+  if b64_len != 0 { lines = (b64_len + 63) / 64 }
   total := 17 + label.len + b64_len + lines + 15 + label.len
   out := #alloc([]u8, total)
   if b64_len <= 1024 {
@@ -334,9 +345,17 @@ fn sign_x509_ed25519_in_region(
 
   exts: [6][]const u8
   en: usize = 0
-  exts[en] = if is_ca { DerExtBasicConstraintsCa[..] } else { DerExtBasicConstraintsLeaf[..] }
+  if is_ca {
+    exts[en] = DerExtBasicConstraintsCa[..]
+  } else {
+    exts[en] = DerExtBasicConstraintsLeaf[..]
+  }
   en += 1
-  exts[en] = if is_ca { DerExtKeyUsageCa[..] } else { DerExtKeyUsageLeaf[..] }
+  if is_ca {
+    exts[en] = DerExtKeyUsageCa[..]
+  } else {
+    exts[en] = DerExtKeyUsageLeaf[..]
+  }
   en += 1
   ski_buf: [31]u8
   exts[en] = der_ext_ski_into(&ski_buf, subject_pub)
@@ -411,7 +430,8 @@ fn random_ca_serial() i64!io.IoErr {
   for b in raw { v = (v << 8) | b }
   // Positive 63-bit serial, never 0.
   s: i64 = v & 0x7FFFFFFFFFFFFFFF
-  return if s == 0 { 1 } else { s }
+  if s == 0 { return 1 }
+  return s
 }
 
 // Generates a new self-signed Ed25519 Root Certificate Authority valid for `ttl_days`
@@ -424,7 +444,8 @@ pub fn pki_generate_ca(name: str, common_name: str, ttl_days: i64) PkiCaBundle!i
 
   if ttl_days < 0 || ttl_days > PkiMaxCaDays { fail .InvalidInput }
   now := now_unix_secs()
-  days := if ttl_days == 0 { 3650 } else { ttl_days }
+  days := ttl_days
+  if days == 0 { days = 3650 }
   ca_serial := try random_ca_serial()
   der := try sign_x509_ed25519(ca_serial, common_name, common_name, &pub_k, &seed, now - 60, now + days * 86400, true, [])
   fp_bytes: [32]u8
@@ -458,7 +479,8 @@ pub fn pki_issue_cert(
 
   if ttl_secs < 0 || ttl_secs > MaxTtlSecs { fail .InvalidInput }
   now := now_unix_secs()
-  ttl := if ttl_secs == 0 { 86400 } else { ttl_secs }
+  ttl := ttl_secs
+  if ttl == 0 { ttl = 86400 }
   eff_sans: []str
   if sans.len > 0 {
     eff_sans = #alloc([]str, sans.len)
@@ -532,7 +554,8 @@ pub fn pki_issue_access_cert(
 ) str!io.IoErr in region out {
   if ttl_secs < 0 || ttl_secs > MaxTtlSecs { fail .InvalidInput }
   now := now_unix_secs()
-  ttl := if ttl_secs == 0 { 3600 } else { ttl_secs }
+  ttl := ttl_secs
+  if ttl == 0 { ttl = 3600 }
   exp := now + ttl
 
   region scratch(from: &out, label: "dial.pki.access_cert") {

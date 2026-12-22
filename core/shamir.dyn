@@ -5,8 +5,8 @@
 use "core/fmt"
 use "core/io"
 use "core/slice"
-use hex_enc "heap/encoding/hex"
-use "heap/strings"
+use hex_enc "core/encoding/hex"
+use "core/strings"
 use "std/crypto/random"
 
 fn gf_mul(a_in: u8, b_in: u8) u8 {
@@ -37,11 +37,13 @@ fn gf_pow(base: u8, exp: u8) u8 {
 
 fn gf_inv(a: u8) u8 {
   // In GF(256), a^(2^8 - 2) = a^254 = a^(-1)
-  return if a == 0 { 0 } else { gf_pow(a, 254) }
+  if a == 0 { return 0 }
+  return gf_pow(a, 254)
 }
 
 fn gf_div(a: u8, b: u8) u8 {
-  return if b == 0 { 0 } else { gf_mul(a, gf_inv(b)) }
+  if b == 0 { return 0 }
+  return gf_mul(a, gf_inv(b))
 }
 
 fn poly_eval(coeffs: []const u8, x: u8) u8 {

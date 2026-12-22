@@ -1,7 +1,7 @@
 // Pure-Dyn static documentation site generator for Dial.
 // Usage: dial-site ROOT OUTPUT
 
-use "heap/strings"
+use "core/strings"
 use kitsite "../deps/kit/site"
 
 const Tagline: str = "Pure-Dyn Secrets Manager, Vault-Compatible Transit KMS, Internal Ed25519 PKI CA, SOPS-style DCF encryption, and Personal Password & 2FA TOTP Vault."
