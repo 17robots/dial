@@ -44,7 +44,7 @@ const VaultListDefaultLimit: i64 = 500
 // Lock-free fixed-window rate limiter for unauthenticated `auth_denied` audit writes.
 // Packs (window_bucket: 48 bits, count_in_window: 16 bits) into a single AtomicU64 so
 // missing-token floods never serialize on `state_lock` or saturate SQLite WAL fsyncs.
-pub struct AuthAuditLimiter {
+pub nocopy struct AuthAuditLimiter {
   state: atomic.AtomicU64,
   suppressed: atomic.AtomicU64,
 }
@@ -1327,7 +1327,7 @@ pub fn audit_verify_json(vr: *const AuditVerifyResult) str in region {
   )
 }
 
-struct AuditVerifyJob {
+nocopy struct AuditVerifyJob {
   db_path: [512]u8,
   db_path_len: usize,
   hk: hmac.Sha256Key,

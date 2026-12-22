@@ -83,6 +83,7 @@ fn test_pki_ed25519_ca_and_x509_validation() {
       testing.expect(false, "pki_generate_ca failed")
       return
     }
+    defer pki_ca_bundle_zero(&ca)
     testing.expect(strings.contains(ca.cert_pem, "BEGIN CERTIFICATE"), "CA PEM generated")
 
     leaf := pki_issue_cert(ca.common_name, ca.cert_pem, &ca.private_key_seed, 2, "api.home.arpa", ["api.home.arpa", "vault.home.arpa"], 3600) catch {

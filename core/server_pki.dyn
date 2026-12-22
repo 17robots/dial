@@ -64,7 +64,7 @@ fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerStat
       try send_json(res, 500, json_err("failed to generate CA"))
       return
     }
-    defer zero_bytes(ca.private_key_seed[..])
+    defer pki_ca_bundle_zero(&ca)
 
     state_lock(st)
     sq.begin(st.store.db, .Immediate) catch err {
