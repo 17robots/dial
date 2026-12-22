@@ -59,7 +59,7 @@ struct WebhookSlot {
   body_len: usize,
 }
 
-struct WebhookWorker {
+nocopy struct WebhookWorker {
   thread: *posix.Thread,
   store: *DialStore,
   lock: sync.Mutex,

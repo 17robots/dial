@@ -37,7 +37,7 @@ struct TransitCachedVersion {
   has_pub_key: bool,
 }
 
-struct TransitCachedKey {
+nocopy struct TransitCachedKey {
   used: bool,
   name: str,
   key_type: str,
@@ -49,7 +49,7 @@ struct TransitCachedKey {
   versions: []TransitCachedVersion,
 }
 
-struct TransitKeyCache {
+nocopy struct TransitKeyCache {
   entries: [TransitCacheCap]TransitCachedKey,
   count: usize,
   next_evict: usize,

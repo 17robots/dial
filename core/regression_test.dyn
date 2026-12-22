@@ -487,6 +487,7 @@ fn test_pki_dates_from_2050_use_generalized_time() {
       testing.expect(false, "long CA")
       return
     }
+    defer pki_ca_bundle_zero(&ca)
     testing.expect(bytes.contains(ca.cert_der, [0x18, 0x0f, '2', '0']), "notAfter after 2049 is GeneralizedTime")
     testing.expect(bytes.contains(ca.cert_der, [0x17, 0x0d]), "notBefore before 2050 stays UTCTime")
     leaf := pki_issue_cert(ca.common_name, ca.cert_pem, &ca.private_key_seed, 2, "h.home.arpa", [], 3600) catch {
@@ -582,8 +583,10 @@ fn test_ttls_are_bounded() {
     v := kv_put(&store, "prod", "x", "v", -1, "root") catch 0
     testing.expect(v == 0, "negative KV TTL rejected")
     ca := pki_generate_ca("default", "CA", 1000000000000) catch .{}
+    defer pki_ca_bundle_zero(&ca)
     testing.expect(ca.cert_der.len == 0, "huge CA lifetime rejected")
     ca2 := pki_generate_ca("default", "CA", 30) catch .{}
+    defer pki_ca_bundle_zero(&ca2)
     leaf := pki_issue_cert(ca2.common_name, ca2.cert_pem, &ca2.private_key_seed, 2, "h", [], -1) catch .{}
     testing.expect(leaf.cert_der.len == 0, "negative leaf TTL rejected")
     acc := pki_issue_access_cert(&ca2.private_key_seed, "s", "p", [], 9223372036854775807) catch ""
@@ -653,6 +656,7 @@ fn test_aead_bindings_are_unambiguous_and_old_ciphertexts_open() {
       testing.expect(false, "ca")
       return
     }
+    defer pki_ca_bundle_zero(&ca)
     seed_enc := aead_seal_str(&store.master_key, "pki:ca:legacy", ca.private_key_seed[..]) catch ""
     exec_sql(&store, strings.format("INSERT INTO pki_ca (name, common_name, cert_pem, cert_der_b64, key_seed_enc, pub_key_b64, fingerprint, created_at) VALUES ('legacy', 'Legacy CA', '', '', '{}', '', '', 0);", seed_enc))
     rec := pki_load_ca(&store, "legacy") catch .{}
@@ -1051,10 +1055,12 @@ fn test_pki_ip_sans_extensions_and_unique_ca_serials() {
       testing.expect(false, "ca1")
       return
     }
+    defer pki_ca_bundle_zero(&ca1)
     ca2 := pki_generate_ca("default", "Test CA", 365) catch {
       testing.expect(false, "ca2")
       return
     }
+    defer pki_ca_bundle_zero(&ca2)
     testing.expect(!bytes.equal(ca1.cert_der, ca2.cert_der), "distinct CAs generated")
 
     leaf := pki_issue_cert(ca1.common_name, ca1.cert_pem, &ca1.private_key_seed, 2, "api.local", ["api.local", "127.0.0.1", "::1"], 3600) catch {

@@ -16,7 +16,7 @@ use "std/crypto/random"
 use "std/net/dns"
 use "std/time"
 
-pub struct PkiCaBundle {
+pub nocopy struct PkiCaBundle {
   name: str,
   common_name: str,
   cert_der: []const u8,
@@ -24,6 +24,11 @@ pub struct PkiCaBundle {
   private_key_seed: [32]u8,
   public_key: [32]u8,
   fingerprint: str,
+}
+
+// Zeroes the Ed25519 CA private key seed in place. Callers must invoke this via `defer`.
+pub fn pki_ca_bundle_zero(ca: *PkiCaBundle) {
+  zero_bytes(ca.private_key_seed[..])
 }
 
 pub struct PkiIssuedCert {
