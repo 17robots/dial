@@ -283,7 +283,7 @@ pub fn access_cert_identity(tok_subject: str, is_admin: bool, body_subject: str,
 }
 
 fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(label: "dial.http.pki_access_cert", limit: 512 * 1024, block: 64 * 1024) {
+  region req_mem(label: "dial.http.pki_access_cert", limit: 512 * 1024, zero_on_exit: true) {
     parsed := json.parse_borrowed_bytes(req.body) catch {
       try send_json(res, 400, json_err("invalid JSON"))
       return

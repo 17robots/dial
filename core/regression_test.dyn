@@ -1164,3 +1164,74 @@ fn test_secret_input_equals_syntax_and_bind_ipv4_and_auth_check() {
     testing.expect(blocked, "min_decryption_version blocks decrypting v1 ciphertext")
   }
 }
+
+fn test_fs_root_private_reads_refuse_symlinks_and_deep_sops() {
+  region {
+    dir := scratch_dir("dial-fsroot-test")
+    defer remove_scratch_dir(dir)
+
+    // 1. Keyfile, read_private_file, and open_store (db + sidecar) all refuse symlinks via fs.Root.
+    victim := strings.format("{}/victim.key", dir)
+    fs.write_text(victim, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n") catch {}
+    kf_link := strings.format("{}/unseal.key", dir)
+    fs.symbolic_link("victim.key", kf_link) catch { testing.expect(false, "symlink keyfile") }
+
+    kf_refused := false
+    for _ in 0..1 {
+      _ = load_or_create_keyfile_key(kf_link) catch err {
+        if err == .PermissionDenied { kf_refused = true }
+        break
+      }
+    }
+    testing.expect(kf_refused, "load_or_create_keyfile_key refuses symlink via fs.Root")
+
+    priv_refused := false
+    for _ in 0..1 {
+      _ = read_private_file(kf_link, 4096) catch err {
+        if err == .PermissionDenied { priv_refused = true }
+        break
+      }
+    }
+    testing.expect(priv_refused, "read_private_file refuses symlink via fs.Root")
+
+    db_real := strings.format("{}/real.db", dir)
+    db_wal_link := strings.format("{}/real.db-wal", dir)
+    fs.symbolic_link("victim.key", db_wal_link) catch { testing.expect(false, "symlink wal") }
+    db_refused := false
+    for _ in 0..1 {
+      s := open_store(db_real) catch err {
+        if err == .PermissionDenied { db_refused = true }
+        break
+      }
+      close_store(&s)
+    }
+    testing.expect(db_refused, "open_store refuses symlinked -wal sidecar via fs.Root")
+
+    // 2. Process environ read via fs.Root("/proc/self") succeeds.
+    env_entries := read_process_environ()
+    testing.expect(env_entries.len > 0, "read_process_environ returns non-empty environment")
+
+    // 3. SOPS DCF block nesting past 128 levels keeps outer block AAD intact.
+    k := generate_key32() catch {
+      testing.expect(false, "key")
+      return
+    }
+    defer zero_bytes(k[..])
+    sb: strings.Builder
+    strings.push(&sb, "outer {\n")
+    for _ in 0..135 { strings.push(&sb, "n { ") }
+    strings.push(&sb, "inner = \"deep\"\n")
+    for _ in 0..135 { strings.push(&sb, "} ") }
+    strings.push(&sb, "\nafter = \"still-in-outer\"\n}\n")
+    deep_src := strings.text(&sb)
+    enc := sops_encrypt_dcf(&k, deep_src) catch {
+      testing.expect(false, "sops encrypt deep")
+      return
+    }
+    dec := sops_decrypt_dcf(&k, enc) catch {
+      testing.expect(false, "sops decrypt deep")
+      return
+    }
+    testing.expect(dec == deep_src, "deep >128 nested SOPS DCF round-trips without corrupting outer AAD")
+  }
+}

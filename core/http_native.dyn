@@ -9,7 +9,7 @@ use "core/io"
 use "core/strings"
 use "std/fs"
 use "std/net/http"
-use "std/net/tls13"
+use "std/net/tls"
 use "std/time"
 
 pub struct NativeHttpResp {
@@ -38,7 +38,7 @@ pub fn dial_client_make(cacert_path: str, timeout_secs: i64) DialHttpClient!io.I
     if eff_ca.len > 0 {
       raw := fs.read_all(eff_ca, 4 * 1024 * 1024) catch { fail .NotFound }
       in c.roots_mem {
-        anchors := tls13.load_pem_roots(raw) catch { fail .InvalidInput }
+        anchors := tls.load_pem_roots(raw) catch { fail .InvalidInput }
         if anchors.len == 0 { fail .InvalidInput }
         c.pool.tls_anchors = anchors
         c.roots_loaded = true
