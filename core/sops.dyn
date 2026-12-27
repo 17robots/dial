@@ -40,6 +40,22 @@ fn sops_scan_quoted(src: str, start: usize) usize {
   return src.len + 1
 }
 
+fn sops_build_aad_into(dst: []u8, stack: []const str, leaf: str, list_idx: i64) str! {
+  fb := fmt.buffer(dst)
+  fmt.write_str(&fb, "sops:dcf:")
+  for s in stack {
+    fmt.write_str(&fb, s)
+    fmt.write_byte(&fb, '.')
+  }
+  fmt.write_str(&fb, leaf)
+  if list_idx >= 0 {
+    fmt.write_byte(&fb, '[')
+    fmt.write_i64(&fb, list_idx)
+    fmt.write_byte(&fb, ']')
+  }
+  return #cast(str, try fmt.finish(&fb))
+}
+
 // Formats the hierarchical key path: `stack[0].stack[1]...leaf` (or `leaf` if stack empty),
 // plus optional `[idx]` when `list_idx >= 0`.
 fn sops_build_aad(stack: []const str, leaf: str, list_idx: i64) str in region {
@@ -84,6 +100,16 @@ fn sops_transform_string(
       strings.push(b, quote)
       return
     }
+    if aead_envelope_len(8, inner.len) <= 1024 {
+      ebuf: [1024]u8
+      env := try aead_seal_prefixed_to(ebuf[..], "dial-v1:", key, aad, inner)
+      strings.push(b, quote)
+      strings.push(b, "ENC[")
+      strings.push(b, env)
+      strings.push(b, "]")
+      strings.push(b, quote)
+      return
+    }
     region scratch(from: &out, label: "dial.sops.seal") {
       env := try aead_seal_str(key, aad, inner)
       in out {
@@ -98,6 +124,15 @@ fn sops_transform_string(
   }
   if strings.starts_with(inner, "ENC[dial-v1:") && strings.ends_with(inner, "]") {
     env := inner[4..inner.len - 1]
+    if env.len <= 1024 {
+      pbuf: [1024]u8
+      plain := try aead_open_prefixed_to(pbuf[..], key, aad, env[8..])
+      defer zero_bytes(pbuf[..plain.len])
+      strings.push(b, quote)
+      strings.push_bytes(b, plain)
+      strings.push(b, quote)
+      return
+    }
     region scratch(from: &out, label: "dial.sops.open") {
       plain := try aead_open_str(key, aad, env)
       defer zero_bytes(plain)
@@ -120,6 +155,7 @@ fn sops_transform_dcf(key: *const [32]u8, src: str, is_encrypt: bool) str!io.IoE
   b := strings.make_builder(init_cap)
   blocks: [128]str
   depth: usize = 0
+  extra_depth: usize = 0
   pos: usize = 0
   last_ident: str = ""
   expect_val := false
@@ -161,6 +197,8 @@ fn sops_transform_dcf(key: *const [32]u8, src: str, is_encrypt: bool) str!io.IoE
       if depth < 128 {
         blocks[depth] = bname
         depth += 1
+      } else {
+        extra_depth += 1
       }
       last_ident = ""
       strings.push_byte(&b, c)
@@ -168,7 +206,9 @@ fn sops_transform_dcf(key: *const [32]u8, src: str, is_encrypt: bool) str!io.IoE
       continue
     }
     if c == '}' {
-      if depth > 0 {
+      if extra_depth > 0 {
+        extra_depth -= 1
+      } else if depth > 0 {
         depth -= 1
       }
       expect_val = false
@@ -247,12 +287,18 @@ fn sops_transform_dcf(key: *const [32]u8, src: str, is_encrypt: bool) str!io.IoE
         continue
       }
       if (expect_val || in_list) && val_key.len > 0 {
-        region scratch(from: &out, label: "dial.sops.aad") {
-          eff_idx: i64 = -1
-          if in_list { eff_idx = list_idx }
-          aad := sops_build_aad(blocks[..depth], val_key, eff_idx)
-          in out {
-            try sops_transform_string(&b, key, aad, inner, quote, is_encrypt)
+        eff_idx: i64 = -1
+        if in_list { eff_idx = list_idx }
+        aad_buf: [256]u8
+        aad := sops_build_aad_into(aad_buf[..], blocks[..depth], val_key, eff_idx) catch ""
+        if aad.len > 0 {
+          try sops_transform_string(&b, key, aad, inner, quote, is_encrypt)
+        } else {
+          region scratch(from: &out, label: "dial.sops.aad") {
+            aad_h := sops_build_aad(blocks[..depth], val_key, eff_idx)
+            in out {
+              try sops_transform_string(&b, key, aad_h, inner, quote, is_encrypt)
+            }
           }
         }
         if !in_list { expect_val = false }

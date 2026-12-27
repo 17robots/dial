@@ -151,7 +151,7 @@ fn transit_cache_store_entry(
       }
     }
     vers := #alloc([]TransitCachedVersion, versions.len)
-    for i in 0..versions.len { vers[i] = versions[i] }
+    _ = slice.copy(vers, versions)
     store.transit_cache.entries[slot] = .{
       used: true,
       name: #clone(name),
@@ -273,8 +273,8 @@ fn transit_get_cached(store: *DialStore, name: str) usize!io.IoErr {
         defer zero_bytes(raw_buf[..])
         raw := base64.decode_to(raw_buf[..], it.text) catch { fail .InvalidInput }
         if raw.len != 32 { fail .InvalidInput }
-        v := TransitCachedVersion{ version: ver }
-        for j in 0..32 { v.key[j] = raw_buf[j] }
+        v := TransitCachedVersion{ version: ver, key: raw_buf }
+        defer zero_bytes(v.key[..])
         if is_signing {
           ed25519.public_key(v.pub_key[..], v.key[..]) catch { fail .InvalidInput }
           v.has_pub_key = true
@@ -499,7 +499,7 @@ pub fn transit_rotate_key(store: *DialStore, name: str) TransitKeyRecord!io.IoEr
     }
     in store.transit_mem {
       e := &store.transit_cache.entries[slot]
-      for i in 0..old_len { new_vers[i] = e.versions[i] }
+      _ = slice.copy(new_vers[..old_len], e.versions[..old_len])
     }
 
     nk := try generate_key32()
@@ -532,6 +532,7 @@ pub fn transit_rotate_key(store: *DialStore, name: str) TransitKeyRecord!io.IoEr
     _ = try sq.step(upd)
 
     nv := TransitCachedVersion{ version: next_ver, key: nk }
+    defer zero_bytes(nv.key[..])
     if is_signing {
       ed25519.public_key(nv.pub_key[..], nv.key[..]) catch { fail .InvalidInput }
       nv.has_pub_key = true
@@ -552,7 +553,7 @@ fn transit_extract_version_key(vobj: *const json.Value, ver: i64) [32]u8!io.IoEr
     raw := try b64_decode(kb64)
     if raw.len != 32 { fail .InvalidInput }
     out: [32]u8
-    for i in 0..32 { out[i] = raw[i] }
+    _ = slice.copy(out[..], raw)
     return out
   }
 }
@@ -648,14 +649,9 @@ fn transit_resolve_encrypt_key(store: *DialStore, name: str) TransitResolvedVers
     }
   }
   rv := transit_copy_version(store, slot, 0)
-  if rv.is_signing {
-    transit_zero_resolved(&rv)
-    fail .Unsupported
-  }
-  if !rv.found {
-    transit_zero_resolved(&rv)
-    fail .NotFound
-  }
+  defer transit_zero_resolved(&rv)
+  if rv.is_signing { fail .Unsupported }
+  if !rv.found { fail .NotFound }
   return rv
 }
 
@@ -665,8 +661,8 @@ fn transit_encrypt_with_key(rv: *const TransitResolvedVersion, name: str, plaint
   max_p := (plaintext_b64.len / 4) * 3
   if max_p <= 256 {
     pbuf: [256]u8
+    defer zero_bytes(pbuf[..])
     plain := base64.decode_to(pbuf[..], plaintext_b64) catch { fail .InvalidInput }
-    defer zero_bytes(pbuf[..plain.len])
     in out {
       ct := try transit_encrypt_raw(&rv.ver.key, name, rv.latest_version, plain)
       return .{ ciphertext: ct, key_version: rv.latest_version }
@@ -674,8 +670,8 @@ fn transit_encrypt_with_key(rv: *const TransitResolvedVersion, name: str, plaint
   }
   if max_p <= 1024 {
     pbuf: [1024]u8
+    defer zero_bytes(pbuf[..])
     plain := base64.decode_to(pbuf[..], plaintext_b64) catch { fail .InvalidInput }
-    defer zero_bytes(pbuf[..plain.len])
     in out {
       ct := try transit_encrypt_raw(&rv.ver.key, name, rv.latest_version, plain)
       return .{ ciphertext: ct, key_version: rv.latest_version }
@@ -712,11 +708,13 @@ fn transit_resolve_decrypt_key(store: *DialStore, name: str, ciphertext: str) Tr
   if wire.payload.len % 4 != 0 { fail .InvalidInput }
   slot := try transit_get_cached(store, name)
   rv := transit_copy_version(store, slot, wire.version)
+  defer transit_zero_resolved(&rv)
   return .{ rv: rv, wire: wire }
 }
 
 // Pure base64 + AEAD decrypt using a copied TransitResolvedVersion (safe to run outside `state_lock`).
-fn transit_decrypt_with_key(rv: *const TransitResolvedVersion, name: str, wire: VaultWire) str!io.IoErr in region out {
+// Returns mutable base64 plaintext bytes so callers can volatile-zero them after sending.
+fn transit_decrypt_bytes_with_key(rv: *const TransitResolvedVersion, name: str, wire: VaultWire) []u8!io.IoErr in region out {
   ver := wire.version
   max_e := (wire.payload.len / 4) * 3
   if max_e <= 512 {
@@ -727,10 +725,10 @@ fn transit_decrypt_with_key(rv: *const TransitResolvedVersion, name: str, wire: 
     if ver < rv.min_decryption_version { fail .PermissionDenied }
     if !rv.found { fail .NotFound }
     pbuf: [384]u8
+    defer zero_bytes(pbuf[..])
     plain := try transit_open_env_to(pbuf[..], &rv.ver.key, name, ver, env)
-    defer zero_bytes(pbuf[..plain.len])
     in out {
-      return b64_encode(plain)
+      return base64.encode(plain)
     }
   }
   if max_e <= 1536 {
@@ -741,10 +739,10 @@ fn transit_decrypt_with_key(rv: *const TransitResolvedVersion, name: str, wire: 
     if ver < rv.min_decryption_version { fail .PermissionDenied }
     if !rv.found { fail .NotFound }
     pbuf: [1536]u8
+    defer zero_bytes(pbuf[..])
     plain := try transit_open_env_to(pbuf[..], &rv.ver.key, name, ver, env)
-    defer zero_bytes(pbuf[..plain.len])
     in out {
-      return b64_encode(plain)
+      return base64.encode(plain)
     }
   }
 
@@ -764,8 +762,14 @@ fn transit_decrypt_with_key(rv: *const TransitResolvedVersion, name: str, wire: 
     }
     defer zero_bytes(plain)
     in out {
-      return b64_encode(plain)
+      return base64.encode(plain)
     }
+  }
+}
+
+fn transit_decrypt_with_key(rv: *const TransitResolvedVersion, name: str, wire: VaultWire) str!io.IoErr in region out {
+  in out {
+    return #cast(str, try transit_decrypt_bytes_with_key(rv, name, wire))
   }
 }
 
@@ -797,8 +801,10 @@ fn transit_resolve_rewrap_keys(store: *DialStore, name: str, ciphertext: str) Tr
   if wire.payload.len % 4 != 0 { fail .InvalidInput }
   slot := try transit_get_cached(store, name)
   rv := transit_copy_version(store, slot, wire.version)
-  rv_latest := rv
-  if rv.latest_version != wire.version { rv_latest = transit_copy_version(store, slot, 0) }
+  defer transit_zero_resolved(&rv)
+  if rv.latest_version == wire.version { return .{ old_ver: rv, latest_ver: rv, wire: wire } }
+  rv_latest := transit_copy_version(store, slot, 0)
+  defer transit_zero_resolved(&rv_latest)
   return .{ old_ver: rv, latest_ver: rv_latest, wire: wire }
 }
 
@@ -819,8 +825,8 @@ fn transit_rewrap_with_keys(keys: *const TransitRewrapResolved, name: str) Trans
     if rv_latest.is_signing { fail .Unsupported }
     if !rv_latest.found { fail .NotFound }
     pbuf: [1536]u8
+    defer zero_bytes(pbuf[..])
     plain := try transit_open_env_to(pbuf[..], &rv.ver.key, name, ver, env)
-    defer zero_bytes(pbuf[..plain.len])
     in out {
       ct := try transit_encrypt_raw(&rv_latest.ver.key, name, rv_latest.latest_version, plain)
       return .{ ciphertext: ct, key_version: rv_latest.latest_version }
@@ -864,14 +870,9 @@ fn transit_resolve_sign_key(store: *DialStore, name: str) TransitResolvedVersion
   try require_unsealed(store)
   slot := try transit_get_cached(store, name)
   rv := transit_copy_version(store, slot, 0)
-  if !rv.is_signing {
-    transit_zero_resolved(&rv)
-    fail .Unsupported
-  }
-  if !rv.found {
-    transit_zero_resolved(&rv)
-    fail .NotFound
-  }
+  defer transit_zero_resolved(&rv)
+  if !rv.is_signing { fail .Unsupported }
+  if !rv.found { fail .NotFound }
   return rv
 }
 
@@ -881,11 +882,13 @@ fn transit_sign_with_key(rv: *const TransitResolvedVersion, input_b64: str) str!
   sig: [64]u8
   if (input_b64.len / 4) * 3 <= 1024 {
     mbuf: [1024]u8
+    defer zero_bytes(mbuf[..])
     msg := base64.decode_to(mbuf[..], input_b64) catch { fail .InvalidInput }
     ed25519.sign(sig[..], msg, rv.ver.key[..]) catch { fail .InvalidInput }
   } else {
     region scratch(label: "dial.transit.sign_buf", block: 64 * 1024) {
       msg := base64.decode_str(input_b64) catch { fail .InvalidInput }
+      defer zero_bytes(msg)
       ed25519.sign(sig[..], msg, rv.ver.key[..]) catch { fail .InvalidInput }
     }
   }
@@ -918,10 +921,8 @@ fn transit_resolve_verify_key(store: *DialStore, name: str, signature: str) Tran
   slot := try transit_get_cached(store, name)
   wire := try parse_vault_wire(signature)
   rv := transit_copy_version(store, slot, wire.version)
-  if !rv.is_signing {
-    transit_zero_resolved(&rv)
-    fail .Unsupported
-  }
+  defer transit_zero_resolved(&rv)
+  if !rv.is_signing { fail .Unsupported }
   return .{ rv: rv, wire: wire }
 }
 

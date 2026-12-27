@@ -62,7 +62,9 @@ pub fn sha256_hex_into(dst: *[64]u8, data: []const u8) str {
   return #cast(str, dst.*[..])
 }
 
-pub fn constant_time_equal(a: []const u8, b: []const u8) bool { return kit.constant_time_equal(a, b) }
+pub fn constant_time_equal(a: []const u8, b: []const u8) bool {
+  return crypto_core.equal_constant_time(a, b)
+}
 
 pub fn generate_key32() [32]u8!io.IoErr {
   key: [32]u8
@@ -283,6 +285,7 @@ fn aead_verify_poly1305(key: *const [32]u8, nonce: []const u8, tag: []const u8, 
   defer zero_bytes(first[..])
   chacha.block(first[..], key.*[..], nonce, 0) catch { fail .InvalidInput }
   state := poly.make(first[..32]) catch { fail .InvalidInput }
+  defer crypto_core.zeroize_value(&state)
   zero: [16]u8
   poly.update(&state, aad)
   if aad.len % 16 != 0 {
@@ -374,7 +377,10 @@ pub fn generate_password(length: usize, symbols: bool) str!io.IoErr in region {
   defer zero_bytes(rbuf[..])
   filled: usize = 0
   for filled < n {
-    random.fill(rbuf[..]) catch { fail .InvalidInput }
+    random.fill(rbuf[..]) catch {
+      zero_bytes(out)
+      fail .InvalidInput
+    }
     for rb in rbuf {
       if filled >= n { break }
       v: usize = rb
@@ -389,13 +395,11 @@ pub fn generate_password(length: usize, symbols: bool) str!io.IoErr in region {
 // --- Pure-Dyn RFC 3174 SHA-1 + HMAC-SHA1 + RFC 6238 TOTP (Google Authenticator / Bitwarden compatible) ---
 
 fn rol32(v: u32, bits: u32) u32 {
-  shift_r := 32 - bits
-  lo := (#cast(u64, v) << #cast(u64, bits)) & 0xFFFFFFFF
-  return (lo | (v >> shift_r)) & 0xFFFFFFFF
+  return #wrapping(v << bits) | (v >> (32 - bits))
 }
 
 fn add32_wrap(a: u32, b: u32) u32 {
-  return (#cast(u64, a) + #cast(u64, b)) & 0xFFFFFFFF
+  return #wrapping(a + b)
 }
 
 pub fn sha1_sum(dst: []u8, msg: []const u8) {
@@ -414,24 +418,30 @@ pub fn sha1_sum(dst: []u8, msg: []const u8) {
   blocks := total / 64
 
   w: [80]u32
+  defer crypto_core.zeroize_value(&w)
   blk: [64]u8
+  defer zero_bytes(blk[..])
   for b_idx in 0..blocks {
     base := b_idx * 64
-    for j in 0..64 {
-      pos := base + j
-      if pos < msg.len {
-        blk[j] = msg[pos]
-      } else if pos == msg.len {
-        blk[j] = 0x80
-      } else if pos >= total - 8 {
-        shift := #cast(u64, (total - 1 - pos) * 8)
-        blk[j] = (bit_len >> shift) & 0xFF
-      } else {
-        blk[j] = 0
+    if base + 64 <= msg.len {
+      _ = slice.copy(blk[..], msg[base..base + 64])
+    } else {
+      for j in 0..64 {
+        pos := base + j
+        if pos < msg.len {
+          blk[j] = msg[pos]
+        } else if pos == msg.len {
+          blk[j] = 0x80
+        } else if pos >= total - 8 {
+          shift := #cast(u64, (total - 1 - pos) * 8)
+          blk[j] = (bit_len >> shift) & 0xFF
+        } else {
+          blk[j] = 0
+        }
       }
     }
     for i in 0..16 {
-      w[i] = (#cast(u32, blk[i * 4]) << 24) | (#cast(u32, blk[i * 4 + 1]) << 16) | (#cast(u32, blk[i * 4 + 2]) << 8) | #cast(u32, blk[i * 4 + 3])
+      w[i] = binary.load_u32_be(blk[i * 4..i * 4 + 4])
     }
     for i in 16..80 {
       x := w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]
@@ -475,10 +485,7 @@ pub fn sha1_sum(dst: []u8, msg: []const u8) {
 
   hs: [5]u32 = [h0, h1, h2, h3, h4]
   for i in 0..5 {
-    dst[i * 4] = (hs[i] >> 24) & 0xFF
-    dst[i * 4 + 1] = (hs[i] >> 16) & 0xFF
-    dst[i * 4 + 2] = (hs[i] >> 8) & 0xFF
-    dst[i * 4 + 3] = hs[i] & 0xFF
+    binary.store_u32_be(dst[i * 4..i * 4 + 4], hs[i])
   }
 }
 
@@ -488,7 +495,7 @@ pub fn hmac_sha1(dst: []u8, key: []const u8, msg: []const u8) {
   if key.len > 64 {
     sha1_sum(kblk[..20], key)
   } else {
-    for i in 0..key.len { kblk[i] = key[i] }
+    _ = slice.copy(kblk[..key.len], key)
   }
   ihash: [20]u8
   defer zero_bytes(ihash[..])
@@ -496,14 +503,14 @@ pub fn hmac_sha1(dst: []u8, key: []const u8, msg: []const u8) {
     inner_stack: [128]u8
     defer zero_bytes(inner_stack[..])
     for i in 0..64 { inner_stack[i] = kblk[i] ^ 0x36 }
-    for i in 0..msg.len { inner_stack[64 + i] = msg[i] }
+    _ = slice.copy(inner_stack[64..64 + msg.len], msg)
     sha1_sum(ihash[..], inner_stack[..64 + msg.len])
   } else {
     region scratch(label: "dial.crypto.hmac_sha1", block: 64 * 1024) {
       inner := #alloc([]u8, 64 + msg.len)
       defer zero_bytes(inner)
       for i in 0..64 { inner[i] = kblk[i] ^ 0x36 }
-      for i in 0..msg.len { inner[64 + i] = msg[i] }
+      _ = slice.copy(inner[64..], msg)
       sha1_sum(ihash[..], inner)
     }
   }
@@ -511,7 +518,7 @@ pub fn hmac_sha1(dst: []u8, key: []const u8, msg: []const u8) {
   outer: [84]u8
   defer zero_bytes(outer[..])
   for i in 0..64 { outer[i] = kblk[i] ^ 0x5C }
-  for i in 0..20 { outer[64 + i] = ihash[i] }
+  _ = slice.copy(outer[64..84], ihash[..])
   sha1_sum(dst, outer[..])
 }
 
@@ -521,7 +528,7 @@ pub fn hmac_sha512(dst: []u8, key: []const u8, msg: []const u8) {
   if key.len > 128 {
     _ = sha512.sum(kblk[..64], key)
   } else {
-    for i in 0..key.len { kblk[i] = key[i] }
+    _ = slice.copy(kblk[..key.len], key)
   }
   ipad: [128]u8
   opad: [128]u8
@@ -532,6 +539,7 @@ pub fn hmac_sha512(dst: []u8, key: []const u8, msg: []const u8) {
     opad[i] = kblk[i] ^ 0x5C
   }
   ist := sha512.make()
+  defer crypto_core.zeroize_value(&ist)
   sha512.update(&ist, ipad[..])
   sha512.update(&ist, msg)
   ihash: [64]u8
@@ -539,6 +547,7 @@ pub fn hmac_sha512(dst: []u8, key: []const u8, msg: []const u8) {
   _ = sha512.finish(&ist, ihash[..])
 
   ost := sha512.make()
+  defer crypto_core.zeroize_value(&ost)
   sha512.update(&ost, opad[..])
   sha512.update(&ost, ihash[..])
   _ = sha512.finish(&ost, dst)
@@ -558,13 +567,17 @@ fn base32_decode_to(out: []u8, input: str) []u8!io.IoErr {
     } else if c >= '2' && c <= '7' {
       val = c - '2' + 26
     } else {
+      zero_bytes(out[..n])
       fail .InvalidInput
     }
     acc = ((acc & 0xFFFF) << 5) | val
     bits += 5
     if bits >= 8 {
       bits -= 8
-      if n >= out.len { fail .InvalidInput }
+      if n >= out.len {
+        zero_bytes(out[..n])
+        fail .InvalidInput
+      }
       out[n] = (acc >> bits) & 0xFF
       n += 1
     }
@@ -716,6 +729,7 @@ fn totp_at_into(buf: *[8]u8, secret_or_uri: str, unix_secs: i64) TotpCode!io.IoE
 // Computes an RFC 6238 TOTP code (6-8 digits, SHA1/SHA256/SHA512, configurable period) at `unix_secs`.
 pub fn totp_at(secret_or_uri: str, unix_secs: i64) TotpCode!io.IoErr in region {
   buf: [8]u8
+  defer zero_bytes(buf[..])
   tc := try totp_at_into(&buf, secret_or_uri, unix_secs)
   return .{
     code: #clone(tc.code),

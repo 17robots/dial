@@ -13,6 +13,7 @@
 use "core/bytes"
 use "core/crypto/sha256"
 use "core/io"
+use "core/slice"
 use "core/strings"
 use "std/fs"
 use "std/process"
@@ -34,7 +35,7 @@ fn derive_wrap_key_from_bytes(raw: []const u8) [32]u8 {
     region sec(buf[..], label: "dial.autounseal.hex", zero_on_exit: true) {
       dec := hex_decode(#cast(str, trimmed)) catch []
       if dec.len == 32 {
-        for i in 0..32 { out[i] = dec[i] }
+        _ = slice.copy(out[..], dec)
         return out
       }
     }
@@ -43,12 +44,76 @@ fn derive_wrap_key_from_bytes(raw: []const u8) [32]u8 {
   return out
 }
 
+struct SplitPath {
+  dir: str,
+  base: str,
+}
+
+fn split_parent_and_base(path: str) SplitPath!io.IoErr {
+  if path.len == 0 || path == ":memory:" { fail .InvalidInput }
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' {
+      if i + 1 >= path.len { fail .InvalidInput }
+      dir := "/"
+      if i > 0 { dir = path[..i] }
+      return .{ dir: dir, base: path[i + 1..] }
+    }
+  }
+  return .{ dir: ".", base: path }
+}
+
+// Opens a regular file inside its parent directory using a kernel-jailed `fs.Root`
+// (`openat2` RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS on Linux 5.6+,
+// `O_NOFOLLOW` elsewhere). Refuses symlinks, directories, FIFOs, and device nodes
+// without following symlinks or blocking on a FIFO.
+fn open_regular_in_root(root: fs.Root, name: str) fs.File!io.IoErr {
+  meta := fs.metadata_in(root, name) catch err {
+    case err {
+      .NotFound => { fail .NotFound }
+      .InvalidInput => { fail .PermissionDenied }
+      _ => { fail err }
+    }
+  }
+  if !fs.is_file(meta) { fail .PermissionDenied }
+  f := fs.open_in(root, name) catch err {
+    case err {
+      .NotFound => { fail .NotFound }
+      .InvalidInput => { fail .PermissionDenied }
+      _ => { fail err }
+    }
+  }
+  finfo := fs.file_metadata(&f) catch err {
+    fs.close(&f)
+    fail err
+  }
+  if !fs.is_file(finfo) {
+    fs.close(&f)
+    fail .PermissionDenied
+  }
+  return #take(&f)
+}
+
+fn open_regular_in_parent(path: str) fs.File!io.IoErr {
+  sp := split_parent_and_base(path) catch { fail .PermissionDenied }
+  return try open_regular_in_root(fs.Root{ path: sp.dir }, sp.base)
+}
+
+// Reads a private regular file (e.g., dev-unseal key) via a kernel-jailed `fs.Root`,
+// never following symlinks.
+pub fn read_private_file(path: str, max_bytes: usize) str!io.IoErr in region {
+  f := try open_regular_in_parent(path)
+  defer fs.close(&f)
+  return #cast(str, try fs.read_contents(&f, max_bytes))
+}
+
 pub fn load_or_create_keyfile_key(path: str) [32]u8!io.IoErr {
   if path.len == 0 { fail .InvalidInput }
   has_existing := true
-  info: fs.Metadata
+  f: fs.File
   for _ in 0..1 {
-    info = fs.link_metadata(path) catch err {
+    f = open_regular_in_parent(path) catch err {
       case err {
         .NotFound => {
           has_existing = false
@@ -59,17 +124,14 @@ pub fn load_or_create_keyfile_key(path: str) [32]u8!io.IoErr {
     }
   }
   if has_existing {
-    if fs.is_symbolic_link(info) || !fs.is_file(info) { fail .PermissionDenied }
+    defer fs.close(&f)
+    info := fs.file_metadata(&f) catch { fail .PermissionDenied }
+    if !fs.is_file(info) { fail .PermissionDenied }
     if (info.mode & 0o077) != 0 {
-      f := fs.open(path) catch { fail .PermissionDenied }
-      fs.set_permissions(&f, 0o600) catch {
-        fs.close(&f)
-        fail .PermissionDenied
-      }
-      fs.close(&f)
+      fs.set_permissions(&f, 0o600) catch { fail .PermissionDenied }
     }
     region sec(label: "dial.autounseal.keyfile_read", limit: 128 * 1024, zero_on_exit: true) {
-      raw := try fs.read_all(path, 65536)
+      raw := try fs.read_contents(&f, 65536)
       defer zero_bytes(raw)
       if bytes.trim(raw).len == 0 { fail .InvalidInput }
       return derive_wrap_key_from_bytes(raw)
@@ -80,6 +142,7 @@ pub fn load_or_create_keyfile_key(path: str) [32]u8!io.IoErr {
     try fs.make_directory_all(dir)
   }
   fresh := try generate_key32()
+  defer zero_bytes(fresh[..])
   buf: [512]u8
   region sec(buf[..], label: "dial.autounseal.keyfile_write", zero_on_exit: true) {
     hex := strings.format("{}\n", hex_encode(fresh[..]))
@@ -193,48 +256,48 @@ pub fn dev_unseal_path(state_path: str) str in region {
   return strings.format("{}.dev-unseal", state_path)
 }
 
-// Atomically writes `text` to an owner-only (0600) file at `path` via a private sibling
-// temp file and rename. A symbolic link or non-regular file at `path` is refused, never followed.
-pub fn write_private_file(path: str, text: str) !io.IoErr {
+fn check_private_target_in_root(root: fs.Root, base: str) !io.IoErr {
   info_ok := true
   info: fs.Metadata
   for _ in 0..1 {
-    info = fs.link_metadata(path) catch err {
+    info = fs.metadata_in(root, base) catch err {
       case err {
         .NotFound => {
           info_ok = false
           break
         }
+        .InvalidInput => { fail .PermissionDenied }
         _ => { fail err }
       }
     }
   }
-  if info_ok {
-    if fs.is_symbolic_link(info) || !fs.is_file(info) { fail .PermissionDenied }
-  }
+  if info_ok && !fs.is_file(info) { fail .PermissionDenied }
+}
+
+// Atomically writes `text` to an owner-only (0600) file at `path` via a private sibling
+// temp file and rename. A symbolic link or non-regular file at `path` is refused, never followed.
+pub fn write_private_file(path: str, text: str) !io.IoErr {
+  sp := split_parent_and_base(path) catch { fail .PermissionDenied }
+  root := fs.Root{ path: sp.dir }
+  try check_private_target_in_root(root, sp.base)
   region scratch(label: "dial.fs.write_private", limit: 64 * 1024) {
     rnd := try random_hex(8)
     tmp_path := strings.format("{}.tmp.{}", path, rnd)
     f := try fs.create_private(tmp_path)
     write_ok := true
     io.write_str(fs.writer(&f), text) catch { write_ok = false }
+    if write_ok {
+      fs.sync(&f) catch {}
+    }
     fs.close(&f)
     if !write_ok {
       fs.remove(tmp_path) catch {}
       fail .InvalidInput
     }
-    // Re-check target is not a symlink right before rename.
-    re_ok := true
-    re_info: fs.Metadata
-    for _ in 0..1 {
-      re_info = fs.link_metadata(path) catch {
-        re_ok = false
-        break
-      }
-    }
-    if re_ok && (fs.is_symbolic_link(re_info) || !fs.is_file(re_info)) {
+    // Re-check target is not a symlink or non-regular file right before rename.
+    check_private_target_in_root(root, sp.base) catch err {
       fs.remove(tmp_path) catch {}
-      fail .PermissionDenied
+      fail err
     }
     fs.rename(tmp_path, path) catch err {
       fs.remove(tmp_path) catch {}

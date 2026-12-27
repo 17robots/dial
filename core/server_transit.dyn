@@ -5,6 +5,7 @@
 use "core/bytes"
 use "core/fmt"
 use "core/io"
+use "core/slice"
 use json "core/encoding/json"
 use "core/strings"
 use "std/net/http"
@@ -368,20 +369,35 @@ fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialSer
     state_unlock(st)
 
     // Run base64 + ChaCha20-Poly1305 decryption outside the global store lock.
-    pt_b64 := transit_decrypt_with_key(&resolved.rv, name, resolved.wire) catch err {
+    pt_b64_bytes := transit_decrypt_bytes_with_key(&resolved.rv, name, resolved.wire) catch err {
       status := store_err_status(st.store, err)
       if status == 403 { status = 400 }
       try send_json_err(res, status, store_err_msg(status, transit_err_text(err, "transit decrypt failed")))
       return
     }
+    defer zero_bytes(pt_b64_bytes)
     transit_zero_resolved(&resolved.rv)
 
     state_lock(st)
     record_audit(st.store, tok.subject, "transit_decrypt", name, "ok", "ok") catch {}
     state_unlock(st)
-    resp_buf: [512]u8
-    body := fmt.format_to(resp_buf[..], "{{\"data\":{{\"plaintext\":\"{}\"}}}}", pt_b64) catch strings.format("{{\"data\":{{\"plaintext\":{}}}}}", json.write_string(pt_b64))
-    try send_json(res, 200, body)
+    // pt_b64_bytes is pure RFC 4648 base64 (`[A-Za-z0-9+/=]`), so it needs no JSON escaping.
+    resp_len := 22 + pt_b64_bytes.len + 3
+    if resp_len <= 512 {
+      resp_buf: [512]u8
+      defer zero_bytes(resp_buf[..resp_len])
+      _ = slice.copy(resp_buf[0..22], "{\"data\":{\"plaintext\":\"")
+      _ = slice.copy(resp_buf[22..22 + pt_b64_bytes.len], pt_b64_bytes)
+      _ = slice.copy(resp_buf[22 + pt_b64_bytes.len..resp_len], "\"}}")
+      try send_json(res, 200, #cast(str, resp_buf[..resp_len]))
+      return
+    }
+    resp_heap := #alloc([]u8, resp_len)
+    defer zero_bytes(resp_heap)
+    _ = slice.copy(resp_heap[0..22], "{\"data\":{\"plaintext\":\"")
+    _ = slice.copy(resp_heap[22..22 + pt_b64_bytes.len], pt_b64_bytes)
+    _ = slice.copy(resp_heap[22 + pt_b64_bytes.len..resp_len], "\"}}")
+    try send_json(res, 200, #cast(str, resp_heap))
   }
 }
 

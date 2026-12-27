@@ -163,7 +163,7 @@ pub fn run(args: []const str) i32 {
 }
 
 // One line per command, printed by `dial help` and, filtered to one command, by `dial CMD --help`.
-usage_lines: [19]str = [
+const usage_lines: [19]str = [
   "  dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--state PATH] [--ui | --no-ui] [--auto-unseal-keyfile P | --auto-unseal-tpm]",
   "  dial init     [--shares 5] [--threshold min(3,shares)] [--server URL]",
   "  dial unseal   <share | --value-env VAR | --value-file F|-> [--server URL]",

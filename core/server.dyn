@@ -10,6 +10,7 @@
 
 use kit "../deps/kit"
 use "core/bytes"
+use crypto_core "core/crypto/core"
 use "core/crypto/hmac"
 use "core/fmt"
 use "core/io"
@@ -95,40 +96,40 @@ nocopy struct DialServerState {
   gate: sq.Gate,
 }
 
-dial_routes: [33]http.Route<DialServerState> = [
-  http.get("/ui", h_web_ui),
-  http.get("/ui/", h_web_ui),
-  http.get("/ui/style.css", h_web_ui_css),
-  http.get("/ui/console.js", h_web_ui_js),
-  http.get("/v1/sys/health", h_health),
-  http.post("/v1/sys/init", h_init),
-  http.post("/v1/sys/unseal", h_unseal),
-  http.post("/v1/sys/seal", h_seal),
-  http.get("/metrics", h_metrics),
-  http.get("/v1/kv/list", h_kv_list),
-  http.get("/v1/kv/get", h_kv_get),
-  http.get("/v1/kv/versions", h_kv_versions),
-  http.post("/v1/kv", h_kv_put),
-  http.post("/v1/kv/delete", h_kv_delete),
-  http.get("/v1/transit/keys", h_transit_list),
-  http.post("/v1/transit/keys/:name", h_transit_create),
-  http.post("/v1/transit/keys/:name/rotate", h_transit_rotate),
-  http.post("/v1/transit/keys/:name/config", h_transit_config),
-  http.post("/v1/transit/encrypt/:name", h_transit_encrypt),
-  http.post("/v1/transit/decrypt/:name", h_transit_decrypt),
-  http.post("/v1/transit/rewrap/:name", h_transit_rewrap),
-  http.post("/v1/transit/sign/:name", h_transit_sign),
-  http.post("/v1/transit/verify/:name", h_transit_verify),
-  http.post("/v1/pki/init", h_pki_init),
-  http.get("/v1/pki/ca", h_pki_ca),
-  http.post("/v1/pki/issue", h_pki_issue),
-  http.post("/v1/pki/access-cert", h_pki_access_cert),
-  http.get("/v1/pki/certs", h_pki_certs),
-  http.post("/v1/pki/revoke", h_pki_revoke),
-  http.get("/v1/auth/tokens", h_tokens_list),
-  http.post("/v1/auth/token/create", h_token_create),
-  http.post("/v1/auth/token/revoke", h_token_revoke),
-  http.get("/v1/auth/token/lookup-self", h_token_lookup_self),
+const dial_routes: [33]http.Route<DialServerState> = [
+  .{ method: "GET", pattern: "/ui", handler: h_web_ui },
+  .{ method: "GET", pattern: "/ui/", handler: h_web_ui },
+  .{ method: "GET", pattern: "/ui/style.css", handler: h_web_ui_css },
+  .{ method: "GET", pattern: "/ui/console.js", handler: h_web_ui_js },
+  .{ method: "GET", pattern: "/v1/sys/health", handler: h_health },
+  .{ method: "POST", pattern: "/v1/sys/init", handler: h_init },
+  .{ method: "POST", pattern: "/v1/sys/unseal", handler: h_unseal },
+  .{ method: "POST", pattern: "/v1/sys/seal", handler: h_seal },
+  .{ method: "GET", pattern: "/metrics", handler: h_metrics },
+  .{ method: "GET", pattern: "/v1/kv/list", handler: h_kv_list },
+  .{ method: "GET", pattern: "/v1/kv/get", handler: h_kv_get },
+  .{ method: "GET", pattern: "/v1/kv/versions", handler: h_kv_versions },
+  .{ method: "POST", pattern: "/v1/kv", handler: h_kv_put },
+  .{ method: "POST", pattern: "/v1/kv/delete", handler: h_kv_delete },
+  .{ method: "GET", pattern: "/v1/transit/keys", handler: h_transit_list },
+  .{ method: "POST", pattern: "/v1/transit/keys/:name", handler: h_transit_create },
+  .{ method: "POST", pattern: "/v1/transit/keys/:name/rotate", handler: h_transit_rotate },
+  .{ method: "POST", pattern: "/v1/transit/keys/:name/config", handler: h_transit_config },
+  .{ method: "POST", pattern: "/v1/transit/encrypt/:name", handler: h_transit_encrypt },
+  .{ method: "POST", pattern: "/v1/transit/decrypt/:name", handler: h_transit_decrypt },
+  .{ method: "POST", pattern: "/v1/transit/rewrap/:name", handler: h_transit_rewrap },
+  .{ method: "POST", pattern: "/v1/transit/sign/:name", handler: h_transit_sign },
+  .{ method: "POST", pattern: "/v1/transit/verify/:name", handler: h_transit_verify },
+  .{ method: "POST", pattern: "/v1/pki/init", handler: h_pki_init },
+  .{ method: "GET", pattern: "/v1/pki/ca", handler: h_pki_ca },
+  .{ method: "POST", pattern: "/v1/pki/issue", handler: h_pki_issue },
+  .{ method: "POST", pattern: "/v1/pki/access-cert", handler: h_pki_access_cert },
+  .{ method: "GET", pattern: "/v1/pki/certs", handler: h_pki_certs },
+  .{ method: "POST", pattern: "/v1/pki/revoke", handler: h_pki_revoke },
+  .{ method: "GET", pattern: "/v1/auth/tokens", handler: h_tokens_list },
+  .{ method: "POST", pattern: "/v1/auth/token/create", handler: h_token_create },
+  .{ method: "POST", pattern: "/v1/auth/token/revoke", handler: h_token_revoke },
+  .{ method: "GET", pattern: "/v1/auth/token/lookup-self", handler: h_token_lookup_self },
 ]
 
 fn state_lock(st: *DialServerState) { sq.checkout(&st.gate) }
@@ -842,6 +843,17 @@ fn h_kv_list(res: *http.Response, req: *const http.Request, st: *DialServerState
   }
 }
 
+fn write_kv_get_json(w: *json.Writer, rec: *const KvMutableRecord) {
+  json.object_begin(w)
+  json.field(w, "namespace", rec.namespace)
+  json.field(w, "path", rec.path)
+  json.field(w, "version", rec.version)
+  json.field(w, "value", #cast(str, rec.value_bytes))
+  json.field(w, "ttl_secs", rec.ttl_secs)
+  json.field(w, "expires_at", rec.expires_at)
+  json.object_end(w)
+}
+
 fn h_kv_get(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(label: "dial.http.kv_get", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     ns_buf: [256]u8
@@ -874,7 +886,7 @@ fn h_kv_get(res: *http.Response, req: *const http.Request, st: *DialServerState)
       return
     }
     tok := auth.token
-    rec := kv_get(st.store, ns, path, ver) catch err {
+    rec := kv_get_mutable(st.store, ns, path, ver) catch err {
       status := store_err_status(st.store, err)
       state_unlock(st)
       msg := store_err_msg(status, "secret could not be read")
@@ -882,19 +894,29 @@ fn h_kv_get(res: *http.Response, req: *const http.Request, st: *DialServerState)
       try send_json_err(res, status, msg)
       return
     }
+    defer zero_bytes(rec.value_bytes)
     vbuf: [24]u8
     record_audit(st.store, tok.subject, "kv_read", full_p, "ok", fmt_ver_into(&vbuf, rec.version)) catch {}
     state_unlock(st)
-    w := json.region_writer(512)
-    json.object_begin(&w)
-    json.field(&w, "namespace", rec.namespace)
-    json.field(&w, "path", rec.path)
-    json.field(&w, "version", rec.version)
-    json.field(&w, "value", rec.value)
-    json.field(&w, "ttl_secs", rec.ttl_secs)
-    json.field(&w, "expires_at", rec.expires_at)
-    json.object_end(&w)
-    try send_json(res, 200, json.finish(&w) catch "{}")
+    if rec.value_bytes.len <= 256 * 1024 {
+      region resp_sec(label: "dial.http.kv_get.resp", limit: 768 * 1024, zero_on_exit: true) {
+        w := json.region_writer(rec.value_bytes.len + rec.namespace.len + rec.path.len + 192)
+        write_kv_get_json(&w, &rec)
+        try send_json(res, 200, json.finish(&w) catch "{}")
+        return
+      }
+    }
+    buf := #alloc([]u8, rec.value_bytes.len * 2 + rec.namespace.len + rec.path.len + 256)
+    defer zero_bytes(buf)
+    w := json.writer(buf)
+    write_kv_get_json(&w, &rec)
+    body := json.finish(&w) catch {
+      rw := json.region_writer(rec.value_bytes.len * 2 + 512)
+      write_kv_get_json(&rw, &rec)
+      try send_json(res, 200, json.finish(&rw) catch "{}")
+      return
+    }
+    try send_json(res, 200, body)
   }
 }
 
@@ -1283,15 +1305,40 @@ fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *DialServer
 
 // Vault-compatible lookup-self: who the presented token is. Any valid token may ask.
 fn h_token_lookup_self(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
-  region req_mem(label: "dial.http.token_lookup", limit: 256 * 1024, block: 64 * 1024) {
+  region req_mem(label: "dial.http.token_lookup", limit: 256 * 1024, zero_on_exit: true) {
+    if store_is_sealed(st.store) {
+      try send_json_err(res, 503, "vault is sealed")
+      return
+    }
     raw := extract_req_token(req)
-    state_lock(st)
-    tok := lookup_token(st.store, raw) catch .{}
-    state_unlock(st)
-    if tok.id.len == 0 {
+    if raw.len == 0 {
       try send_json_err(res, 401, "unauthorized")
       return
     }
+    th_buf: [64]u8
+    th := sha256_hex_into(&th_buf, raw)
+    state_lock(st)
+    if st.store.sealed {
+      state_unlock(st)
+      try send_json_err(res, 503, "vault is sealed")
+      return
+    }
+    chk := check_token_authorized_hash(st.store, th, "", "") catch {
+      sealed := st.store.sealed
+      state_unlock(st)
+      if sealed {
+        try send_json_err(res, 503, "vault is sealed")
+      } else {
+        try send_json_err(res, 401, "unauthorized")
+      }
+      return
+    }
+    state_unlock(st)
+    if !chk.authenticated {
+      try send_json_err(res, 401, "unauthorized")
+      return
+    }
+    tok := chk.token
     w := json.region_writer(256)
     json.object_begin(&w)
     json.key(&w, "data")
@@ -1339,7 +1386,7 @@ nocopy struct AuditVerifyJob {
 }
 
 fn audit_verify_job_work(job: *AuditVerifyJob) {
-  defer { job.hk = .{} }
+  defer crypto_core.zeroize_value(&job.hk)
   region work(label: "dial.job.audit_verify", limit: 2 * 1024 * 1024, block: 64 * 1024) {
     db_path := #cast(str, job.db_path[..job.db_path_len])
     vr := verify_audit_chain_snapshot(db_path, job.keyed, &job.hk, job.audit_pinned)
@@ -1421,11 +1468,16 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       keyed := !st.store.sealed
       hk: hmac.Sha256Key
       if keyed { hk = audit_hmac_key_for(st.store) }
-      defer { hk = .{} }
+      defer crypto_core.zeroize_value(&hk)
       audit_pinned := st.store.audit_pinned
+      db_path_buf: [512]u8
       db_path: str = ""
       in st.store.mem {
-        if st.store.db_path.len > 0 {
+        p_len := st.store.db_path.len
+        if p_len > 0 && p_len <= db_path_buf.len {
+          _ = slice.copy(db_path_buf[..p_len], st.store.db_path)
+          db_path = #cast(str, db_path_buf[..p_len])
+        } else if p_len > 0 {
           in req_mem {
             db_path = #clone(st.store.db_path)
           }
@@ -1446,12 +1498,12 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
             run_ok := true
             run_busy := false
             evented.run(res, job, audit_verify_job_work, audit_verify_job_finish) catch err {
-              job.hk = .{}
+              crypto_core.zeroize_value(&job.hk)
               run_ok = false
               if err == .Capacity { run_busy = true }
             }
             if run_ok {
-              hk = .{}
+              crypto_core.zeroize_value(&hk)
               return
             }
             if run_busy {
@@ -1512,130 +1564,133 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       defer zero_bytes(mk[..])
       state_unlock(st)
 
-      // Perform per-row AEAD decryption/verification outside the global store lock.
-      items := vault_decrypt_raw_items(&mk, raw_rows, false) catch {
-        zero_bytes(mk[..])
-        try send_json_err(res, 500, "failed to read vault items")
-        return
-      }
-      zero_bytes(mk[..])
+      // Stream per-row AEAD decryption/verification and TOTP evaluation outside `state_lock`,
+      // scrubbing each decrypted `totp_secret` immediately in a scoped `zero_on_exit` region.
+      now := now_unix_secs()
+      tcode_buf: [8]u8
+      defer zero_bytes(tcode_buf[..])
       has_totp := false
-      for it in items {
-        if it.totp_secret.len > 0 {
-          has_totp = true
-          break
+      w := json.region_writer(raw_rows.len * 240 + 32)
+      json.object_begin(&w)
+      json.key(&w, "items")
+      json.array_begin(&w)
+      for i in 0..raw_rows.len {
+        region item_sec(label: "dial.http.vault_item_sec", limit: 64 * 1024, zero_on_exit: true) {
+          it := vault_decrypt_raw_item(&mk, &raw_rows[i], false) catch {
+            zero_bytes(mk[..])
+            try send_json_err(res, 500, "failed to read vault items")
+            return
+          }
+          tcode: str = ""
+          trem: i64 = 0
+          if it.totp_secret.len > 0 {
+            has_totp = true
+            tc := totp_at_into(&tcode_buf, it.totp_secret, now) catch .{}
+            tcode = tc.code
+            trem = tc.remaining_secs
+          }
+          in req_mem {
+            json.object_begin(&w)
+            json.field(&w, "id", it.id)
+            json.field(&w, "owner", it.owner)
+            json.field(&w, "title", it.title)
+            json.field(&w, "username", it.username)
+            json.field(&w, "url", it.url)
+            json.field(&w, "folder", it.folder)
+            json.field(&w, "favorite", it.favorite)
+            json.field(&w, "totp_code", tcode)
+            json.field(&w, "totp_remaining", trem)
+            json.field(&w, "updated_at", it.updated_at)
+            if it.corrupt { json.field(&w, "corrupt", true) }
+            json.object_end(&w)
+          }
         }
       }
+      zero_bytes(mk[..])
+      json.array_end(&w)
+      json.object_end(&w)
       if has_totp {
         state_lock(st)
         record_audit(st.store, tok.subject, "vault_list", "vault", "ok", "totp") catch {}
         state_unlock(st)
       }
-      now := now_unix_secs()
-      tcode_buf: [8]u8
-      w := json.region_writer(items.len * 240 + 32)
-      json.object_begin(&w)
-      json.key(&w, "items")
-      json.array_begin(&w)
-      for it in items {
-        tcode: str = ""
-        trem: i64 = 0
-        if it.totp_secret.len > 0 {
-          tc := totp_at_into(&tcode_buf, it.totp_secret, now) catch .{}
-          tcode = tc.code
-          trem = tc.remaining_secs
-        }
-        json.object_begin(&w)
-        json.field(&w, "id", it.id)
-        json.field(&w, "owner", it.owner)
-        json.field(&w, "title", it.title)
-        json.field(&w, "username", it.username)
-        json.field(&w, "url", it.url)
-        json.field(&w, "folder", it.folder)
-        json.field(&w, "favorite", it.favorite)
-        json.field(&w, "totp_code", tcode)
-        json.field(&w, "totp_remaining", trem)
-        json.field(&w, "updated_at", it.updated_at)
-        if it.corrupt { json.field(&w, "corrupt", true) }
-        json.object_end(&w)
-      }
-      json.array_end(&w)
-      json.object_end(&w)
       try send_json(res, 200, json.finish(&w) catch "{}")
       return
     }
 
     if p == "/v1/vault/items" && req.method == "POST" {
-      parsed := json.parse_borrowed_bytes(req.body) catch {
-        try send_json(res, 400, json_err("invalid JSON"))
-        return
-      }
-      if !json.is_object(parsed) {
-        try send_json(res, 400, json_err("expected a JSON object"))
-        return
-      }
-      rec := PersonalItemRecord{
-        id: json.get<str>(parsed, "id") catch "",
-        owner: "",
-        title: json.get<str>(parsed, "title") catch "",
-        username: json.get<str>(parsed, "username") catch "",
-        url: json.get<str>(parsed, "url") catch "",
-        folder: json.get<str>(parsed, "folder") catch "General",
-        secret: json.get<str>(parsed, "secret") catch "",
-        totp_secret: json.get<str>(parsed, "totp_secret") catch "",
-        notes: json.get<str>(parsed, "notes") catch "",
-        favorite: json.get<bool>(parsed, "favorite") catch false,
-      }
-      if rec.title.len == 0 {
-        try send_json(res, 400, json_err("missing title"))
-        return
-      }
-      auth := lock_and_authorize(req, st, "write", "vault")
-      if auth.status != 200 {
-        try send_json_err(res, auth.status, auth.msg)
-        return
-      }
-      tok := auth.token
-      if tok.subject.len == 0 {
+      region post_sec(label: "dial.http.vault_post", limit: 768 * 1024, zero_on_exit: true) {
+        parsed := json.parse_borrowed_bytes(req.body) catch {
+          try send_json(res, 400, json_err("invalid JSON"))
+          return
+        }
+        if !json.is_object(parsed) {
+          try send_json(res, 400, json_err("expected a JSON object"))
+          return
+        }
+        rec := PersonalItemRecord{
+          id: json.get<str>(parsed, "id") catch "",
+          owner: "",
+          title: json.get<str>(parsed, "title") catch "",
+          username: json.get<str>(parsed, "username") catch "",
+          url: json.get<str>(parsed, "url") catch "",
+          folder: json.get<str>(parsed, "folder") catch "General",
+          secret: json.get<str>(parsed, "secret") catch "",
+          totp_secret: json.get<str>(parsed, "totp_secret") catch "",
+          notes: json.get<str>(parsed, "notes") catch "",
+          favorite: json.get<bool>(parsed, "favorite") catch false,
+        }
+        if rec.title.len == 0 {
+          try send_json(res, 400, json_err("missing title"))
+          return
+        }
+        auth := lock_and_authorize(req, st, "write", "vault")
+        if auth.status != 200 {
+          try send_json_err(res, auth.status, auth.msg)
+          return
+        }
+        tok := auth.token
+        if tok.subject.len == 0 {
+          state_unlock(st)
+          try send_json(res, 403, json_err(NoSubjectVault))
+          return
+        }
+        rec.owner = tok.subject
+        see_all := policy_allows(tok.policies, "admin", "vault")
+        sq.begin(st.store.db, .Immediate) catch err {
+          status := store_err_status(st.store, err)
+          state_unlock(st)
+          try send_json(res, status, json_err(store_err_msg(status, "write failed")))
+          return
+        }
+        id := vault_upsert_item(st.store, &rec, see_all) catch err {
+          sq.rollback(st.store.db) catch {}
+          status := store_err_status(st.store, err)
+          state_unlock(st)
+          msg := "write failed"
+          if status == 403 { msg = "item belongs to another owner" }
+          try send_json(res, status, json_err(store_err_msg(status, msg)))
+          return
+        }
+        staged := stage_audit_in_tx(st.store, tok.subject, "vault_upsert", id, "ok", rec.title) catch err {
+          sq.rollback(st.store.db) catch {}
+          status := store_err_status(st.store, err)
+          state_unlock(st)
+          try send_json(res, status, json_err(store_err_msg(status, "write failed")))
+          return
+        }
+        sq.commit(st.store.db) catch err {
+          sq.rollback(st.store.db) catch {}
+          status := store_err_status(st.store, err)
+          state_unlock(st)
+          try send_json(res, status, json_err(store_err_msg(status, "write failed")))
+          return
+        }
+        finish_staged_audit(st.store, &staged, tok.subject, "vault_upsert", id, "ok", rec.title)
         state_unlock(st)
-        try send_json(res, 403, json_err(NoSubjectVault))
+        try send_json(res, 200, strings.format("{{\"ok\":true,\"id\":{}}}", json.write_string(id)))
         return
       }
-      rec.owner = tok.subject
-      see_all := policy_allows(tok.policies, "admin", "vault")
-      sq.begin(st.store.db, .Immediate) catch err {
-        status := store_err_status(st.store, err)
-        state_unlock(st)
-        try send_json(res, status, json_err(store_err_msg(status, "write failed")))
-        return
-      }
-      id := vault_upsert_item(st.store, &rec, see_all) catch err {
-        sq.rollback(st.store.db) catch {}
-        status := store_err_status(st.store, err)
-        state_unlock(st)
-        msg := "write failed"
-        if status == 403 { msg = "item belongs to another owner" }
-        try send_json(res, status, json_err(store_err_msg(status, msg)))
-        return
-      }
-      staged := stage_audit_in_tx(st.store, tok.subject, "vault_upsert", id, "ok", rec.title) catch err {
-        sq.rollback(st.store.db) catch {}
-        status := store_err_status(st.store, err)
-        state_unlock(st)
-        try send_json(res, status, json_err(store_err_msg(status, "write failed")))
-        return
-      }
-      sq.commit(st.store.db) catch err {
-        sq.rollback(st.store.db) catch {}
-        status := store_err_status(st.store, err)
-        state_unlock(st)
-        try send_json(res, status, json_err(store_err_msg(status, "write failed")))
-        return
-      }
-      finish_staged_audit(st.store, &staged, tok.subject, "vault_upsert", id, "ok", rec.title)
-      state_unlock(st)
-      try send_json(res, 200, strings.format("{{\"ok\":true,\"id\":{}}}", json.write_string(id)))
-      return
     }
 
     if strings.starts_with(p, "/v1/vault/items/") {
@@ -1697,47 +1752,51 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
           try send_json(res, 200, "{\"ok\":true}")
           return
         }
-        it := vault_get_item(st.store, id, tok.subject, see_all) catch err {
-          status := store_err_status(st.store, err)
-          state_unlock(st)
-          msg: str = "item not found"
-          if status == 400 {
-            // A field failed to authenticate: the item is damaged, not the request.
-            status = 409
-            msg = strings.format("item {} cannot be decrypted; delete it and re-create it", id)
-          } else if status != 404 {
-            msg = store_err_msg(status, "item could not be read")
+        region reveal_sec(label: "dial.http.vault_reveal", limit: 768 * 1024, zero_on_exit: true) {
+          it := vault_get_item(st.store, id, tok.subject, see_all) catch err {
+            status := store_err_status(st.store, err)
+            state_unlock(st)
+            msg: str = "item not found"
+            if status == 400 {
+              // A field failed to authenticate: the item is damaged, not the request.
+              status = 409
+              msg = strings.format("item {} cannot be decrypted; delete it and re-create it", id)
+            } else if status != 404 {
+              msg = store_err_msg(status, "item could not be read")
+            }
+            try send_json(res, status, json_err(msg))
+            return
           }
-          try send_json(res, status, json_err(msg))
+          record_audit(st.store, tok.subject, "vault_reveal", id, "ok", it.title) catch {}
+          state_unlock(st)
+          tcode_buf: [8]u8
+          defer zero_bytes(tcode_buf[..])
+          tcode: str = ""
+          trem: i64 = 0
+          if it.totp_secret.len > 0 {
+            tc := totp_at_into(&tcode_buf, it.totp_secret, now_unix_secs()) catch .{}
+            tcode = tc.code
+            trem = tc.remaining_secs
+          }
+          w := json.region_writer(it.secret.len + it.totp_secret.len + it.notes.len + 512)
+          json.object_begin(&w)
+          json.field(&w, "id", it.id)
+          json.field(&w, "owner", it.owner)
+          json.field(&w, "title", it.title)
+          json.field(&w, "username", it.username)
+          json.field(&w, "url", it.url)
+          json.field(&w, "folder", it.folder)
+          json.field(&w, "favorite", it.favorite)
+          json.field(&w, "secret", it.secret)
+          json.field(&w, "totp_secret", it.totp_secret)
+          json.field(&w, "totp_code", tcode)
+          json.field(&w, "totp_remaining", trem)
+          json.field(&w, "notes", it.notes)
+          json.field(&w, "updated_at", it.updated_at)
+          json.object_end(&w)
+          try send_json(res, 200, json.finish(&w) catch "{}")
           return
         }
-        record_audit(st.store, tok.subject, "vault_reveal", id, "ok", it.title) catch {}
-        state_unlock(st)
-        tcode: str = ""
-        trem: i64 = 0
-        if it.totp_secret.len > 0 {
-          tc := totp_now(it.totp_secret) catch .{}
-          tcode = tc.code
-          trem = tc.remaining_secs
-        }
-        w := json.region_writer(512)
-        json.object_begin(&w)
-        json.field(&w, "id", it.id)
-        json.field(&w, "owner", it.owner)
-        json.field(&w, "title", it.title)
-        json.field(&w, "username", it.username)
-        json.field(&w, "url", it.url)
-        json.field(&w, "folder", it.folder)
-        json.field(&w, "favorite", it.favorite)
-        json.field(&w, "secret", it.secret)
-        json.field(&w, "totp_secret", it.totp_secret)
-        json.field(&w, "totp_code", tcode)
-        json.field(&w, "totp_remaining", trem)
-        json.field(&w, "notes", it.notes)
-        json.field(&w, "updated_at", it.updated_at)
-        json.object_end(&w)
-        try send_json(res, 200, json.finish(&w) catch "{}")
-        return
       }
     }
 

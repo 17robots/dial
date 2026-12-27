@@ -2,13 +2,13 @@
 // legacy unkeyed rows it still verifies, the async SIEM webhook, and the chain verifier.
 
 use kit "../deps/kit"
+use crypto_core "core/crypto/core"
 use "core/crypto/hmac"
 use "core/crypto/sha256"
 use "core/fmt"
 use "core/io"
 use "core/slice"
 use atomic "core/sync/atomic"
-use cffi "core/c"
 use hex_enc "core/encoding/hex"
 use json "core/encoding/json"
 use "core/strings"
@@ -59,17 +59,26 @@ struct WebhookSlot {
   body_len: usize,
 }
 
-nocopy struct WebhookWorker {
-  thread: *posix.Thread,
-  store: *DialStore,
-  lock: sync.Mutex,
-  cond: sync.Condition,
-  slots: []WebhookSlot,
+struct WebhookQueue {
+  slots: [WebhookQueueCap]WebhookSlot,
   head: usize,
   tail: usize,
   count: usize,
   stopping: bool,
   stop_deadline_ns: i64,
+}
+
+nocopy struct WebhookShared {
+  queue: sync.Locked<WebhookQueue>,
+  wake: sync.Semaphore,
+  sent: *const atomic.AtomicU64,
+  failed: *const atomic.AtomicU64,
+  dropped: *const atomic.AtomicU64,
+}
+
+nocopy struct WebhookWorker {
+  thread: *posix.Thread,
+  shared: WebhookShared,
 }
 
 // Single-hop POST for SIEM audit webhooks: does not follow redirects (preventing SSRF
@@ -79,7 +88,7 @@ fn webhook_post(pool: *http.ClientPool, url: str, body: str) bool in region {
   return resp.status >= 200 && resp.status < 300
 }
 
-fn webhook_worker_main(w: *WebhookWorker) {
+fn webhook_worker_main(s: *const WebhookShared) {
   roots_mem := region(label: "dial.webhook.roots", limit: 4 * 1024 * 1024)
   roots_loaded := false
   pool := http.ClientPool{
@@ -95,34 +104,34 @@ fn webhook_worker_main(w: *WebhookWorker) {
   url_buf: [512]u8
   body_buf: [4096]u8
   for {
-    sync.lock(&w.lock)
-    for w.count == 0 && !w.stopping {
-      sync.condition_wait(&w.cond, &w.lock)
+    sync.semaphore_wait(&s.wake)
+    q := sync.acquire(&s.queue)
+    if q.count == 0 {
+      done := q.stopping
+      sync.release(&s.queue)
+      if done { break }
+      continue
     }
-    if w.stopping {
-      if w.count == 0 {
-        sync.unlock(&w.lock)
+    if q.stopping && q.stop_deadline_ns > 0 {
+      now_m := time.monotonic_now()
+      now_ns := now_m.seconds * time.Second + now_m.nanoseconds
+      if now_ns >= q.stop_deadline_ns {
+        dropped := #cast(u64, q.count)
+        q.count = 0
+        q.head = q.tail
+        sync.release(&s.queue)
+        _ = atomic.fetch_add_u64(s.dropped, dropped, atomic.Relaxed)
         break
       }
-      if w.stop_deadline_ns > 0 && time.monotonic_now().seconds * time.Second + time.monotonic_now().nanoseconds >= w.stop_deadline_ns {
-        dropped := #cast(u64, w.count)
-        w.count = 0
-        w.head = w.tail
-        sync.unlock(&w.lock)
-        if w.store != nil {
-          _ = atomic.fetch_add_u64(&w.store.webhook_dropped, dropped, atomic.Relaxed)
-        }
-        break
-      }
     }
-    slot := &w.slots[w.head]
+    slot := &q.slots[q.head]
     ulen := slot.url_len
     blen := slot.body_len
     _ = slice.copy(url_buf[..ulen], slot.url[..ulen])
     _ = slice.copy(body_buf[..blen], slot.body[..blen])
-    w.head = (w.head + 1) % WebhookQueueCap
-    w.count -= 1
-    sync.unlock(&w.lock)
+    q.head = (q.head + 1) % WebhookQueueCap
+    q.count -= 1
+    sync.release(&s.queue)
 
     region work(label: "dial.webhook.deliver", limit: 2 * 1024 * 1024, block: 64 * 1024) {
       url := #cast(str, url_buf[..ulen])
@@ -135,14 +144,12 @@ fn webhook_worker_main(w: *WebhookWorker) {
         if loaded { roots_loaded = true }
       }
       ok := webhook_post(&pool, url, body)
-      if w.store != nil {
-        if ok {
-          _ = atomic.fetch_add_u64(&w.store.webhook_sent, 1, atomic.Relaxed)
-        } else {
-          n_fail := atomic.fetch_add_u64(&w.store.webhook_failed, 1, atomic.Relaxed) + 1
-          if n_fail == 1 || n_fail % 100 == 0 {
-            console.eprintln("warning: audit webhook delivery failed ({} total failures)", n_fail)
-          }
+      if ok {
+        _ = atomic.fetch_add_u64(s.sent, 1, atomic.Relaxed)
+      } else {
+        n_fail := atomic.fetch_add_u64(s.failed, 1, atomic.Relaxed) + 1
+        if n_fail == 1 || n_fail % 100 == 0 {
+          console.eprintln("warning: audit webhook delivery failed ({} total failures)", n_fail)
         }
       }
     }
@@ -154,12 +161,12 @@ pub fn audit_webhook_start(store: *DialStore) {
   started := false
   in store.webhook_mem {
     store.webhook_worker = #alloc(WebhookWorker)
-    store.webhook_worker.store = store
-    store.webhook_worker.lock = sync.mutex()
-    store.webhook_worker.cond = sync.condition()
-    store.webhook_worker.slots = #alloc([]WebhookSlot, WebhookQueueCap)
+    store.webhook_worker.shared.wake = sync.semaphore(0)
+    store.webhook_worker.shared.sent = &store.webhook_sent
+    store.webhook_worker.shared.failed = &store.webhook_failed
+    store.webhook_worker.shared.dropped = &store.webhook_dropped
     no_t: *posix.Thread = nil
-    th := posix.spawn<WebhookWorker>(webhook_worker_main, store.webhook_worker, .{ stack_size: 256 * 1024 }) catch no_t
+    th := posix.spawn_shared<WebhookShared>(webhook_worker_main, &store.webhook_worker.shared, .{ stack_size: 256 * 1024 }) catch no_t
     if th != nil {
       store.webhook_worker.thread = th
       started = true
@@ -178,11 +185,11 @@ pub fn audit_webhook_shutdown(store: *DialStore) {
     w := store.webhook_worker
     now_m := time.monotonic_now()
     deadline := now_m.seconds * time.Second + now_m.nanoseconds + 5 * time.Second
-    sync.lock(&w.lock)
-    w.stopping = true
-    w.stop_deadline_ns = deadline
-    sync.condition_signal(&w.cond)
-    sync.unlock(&w.lock)
+    q := sync.acquire(&w.shared.queue)
+    q.stopping = true
+    q.stop_deadline_ns = deadline
+    sync.release(&w.shared.queue)
+    sync.semaphore_post(&w.shared.wake)
     posix.join(w.thread) catch {}
   }
   store.webhook_worker = nil
@@ -233,19 +240,21 @@ fn emit_audit_webhook(store: *DialStore, subject: str, action: str, path: str, o
   in store.webhook_mem {
     worker := store.webhook_worker
     if worker != nil {
-      sync.lock(&worker.lock)
-      if !worker.stopping && worker.count < WebhookQueueCap {
-        slot := &worker.slots[worker.tail]
+      q := sync.acquire(&worker.shared.queue)
+      if !q.stopping && q.count < WebhookQueueCap {
+        slot := &q.slots[q.tail]
         _ = slice.copy(slot.url[..ulen], url_buf[..ulen])
         slot.url_len = ulen
         _ = slice.copy(slot.body[..body.len], body)
         slot.body_len = body.len
-        worker.tail = (worker.tail + 1) % WebhookQueueCap
-        worker.count += 1
+        q.tail = (q.tail + 1) % WebhookQueueCap
+        q.count += 1
         enqueued = true
-        sync.condition_signal(&worker.cond)
       }
-      sync.unlock(&worker.lock)
+      sync.release(&worker.shared.queue)
+      if enqueued {
+        sync.semaphore_post(&worker.shared.wake)
+      }
     }
   }
   if !enqueued {
@@ -295,8 +304,10 @@ fn sha256_update_lp_i64(st: *sha256.State, v: i64) {
 
 fn hmac_finish_with(key: *const hmac.Sha256Key, inner: *sha256.State, dst: []u8) {
   inner_digest: [32]u8
+  defer zero_bytes(inner_digest[..])
   _ = sha256.finish(inner, inner_digest[..])
   outer := key.outer
+  defer crypto_core.zeroize_value(&outer)
   sha256.update(&outer, inner_digest[..])
   _ = sha256.finish(&outer, dst)
 }
@@ -314,6 +325,7 @@ fn audit_v2_hash_into(
   detail: str,
 ) str {
   inner := key.inner
+  defer crypto_core.zeroize_value(&inner)
   sha256.update(&inner, "dial-audit-v2")
   sha256_update_lp_i64(&inner, id)
   sha256_update_lp(&inner, prev_hash)
@@ -334,6 +346,7 @@ fn audit_v2_hash_into(
 
 fn audit_v2_hash(key: *const [32]u8, id: i64, prev_hash: str, ts: i64, subject: str, action: str, path: str, outcome: str, detail: str) str in region {
   hk := hmac.sha256_key(key.*[..])
+  defer crypto_core.zeroize_value(&hk)
   buf: [67]u8
   return #clone(audit_v2_hash_into(&buf, &hk, id, prev_hash, ts, subject, action, path, outcome, detail))
 }
@@ -370,6 +383,7 @@ fn audit_legacy_hash(prev_hash: str, ts: i64, subject: str, action: str, path: s
 
 fn audit_head_mac_into(dst: *[64]u8, key: *const hmac.Sha256Key, last_id: i64, last_hash: str, count: i64) str {
   inner := key.inner
+  defer crypto_core.zeroize_value(&inner)
   sha256.update(&inner, "dial-audit-head-v2")
   sha256_update_lp_i64(&inner, last_id)
   sha256_update_lp(&inner, last_hash)
@@ -595,11 +609,19 @@ pub fn record_audit(store: *DialStore, subject: str, action: str, path: str, out
     }
     return
   }
-  hk := audit_hmac_key_for(store)
+  hk_tmp: hmac.Sha256Key
+  hk_ptr: *const hmac.Sha256Key = &store.audit_hmac_key
+  if !store.audit_key_ready {
+    hk_tmp = audit_hmac_key_for(store)
+    hk_ptr = &hk_tmp
+  }
+  defer {
+    if !store.audit_key_ready { crypto_core.zeroize_value(&hk_tmp) }
+  }
   own_tx := !sq.in_transaction(store.db)
   if own_tx { try sq.begin(store.db, .Immediate) }
   eh_buf: [67]u8
-  eh := audit_append_into(&eh_buf, store, &hk, subject, action, path, outcome, detail, ts) catch ""
+  eh := audit_append_into(&eh_buf, store, hk_ptr, subject, action, path, outcome, detail, ts) catch ""
   if eh.len == 0 {
     if own_tx {
       sq.rollback(store.db) catch {}
@@ -642,9 +664,17 @@ pub fn stage_audit_in_tx(
     out.emit_webhook = store.audit_webhook_url.len > 0
     return out
   }
-  hk := audit_hmac_key_for(store)
+  hk_tmp: hmac.Sha256Key
+  hk_ptr: *const hmac.Sha256Key = &store.audit_hmac_key
+  if !store.audit_key_ready {
+    hk_tmp = audit_hmac_key_for(store)
+    hk_ptr = &hk_tmp
+  }
+  defer {
+    if !store.audit_key_ready { crypto_core.zeroize_value(&hk_tmp) }
+  }
   wrote := false
-  eh := audit_append_into_tracked(&out.eh_buf, store, &hk, subject, action, path, outcome, detail, ts, &wrote) catch err {
+  eh := audit_append_into_tracked(&out.eh_buf, store, hk_ptr, subject, action, path, outcome, detail, ts, &wrote) catch err {
     if !wrote {
       case err {
         .PermissionDenied => {
@@ -863,15 +893,21 @@ fn verify_audit_chain_on_db(
 // and says so in `note`.
 pub fn verify_audit_chain(store: *const DialStore) AuditVerifyResult in region {
   keyed := !store.sealed
-  hk: hmac.Sha256Key
-  if keyed { hk = audit_hmac_key_for(store) }
-  defer { hk = .{} }
+  hk_tmp: hmac.Sha256Key
+  hk_ptr: *const hmac.Sha256Key = &store.audit_hmac_key
+  if keyed && !store.audit_key_ready {
+    hk_tmp = audit_hmac_key_for(store)
+    hk_ptr = &hk_tmp
+  }
+  defer {
+    if keyed && !store.audit_key_ready { crypto_core.zeroize_value(&hk_tmp) }
+  }
   return verify_audit_chain_on_db(
     store.db,
     store.audit_head_table_known,
     store.audit_head_table_exists,
     keyed,
-    &hk,
+    hk_ptr,
     store.audit_pinned,
   )
 }
@@ -889,31 +925,10 @@ pub fn verify_audit_chain_snapshot(
   if db_path.len == 0 || db_path == ":memory:" {
     return audit_broken(mode, 0, 0, "snapshot verification requires a file-backed database")
   }
-  raw: rawptr = nil
-  if db_path.len < 1024 {
-    pbuf: [1024]u8
-    cpath := cffi.string_into(pbuf[..], db_path) catch {
-      return audit_broken(mode, 0, 0, "invalid database path")
-    }
-    code := dial_sqlite_open_v2(cpath, &raw, SqliteOpenReadOnly | SqliteOpenNoMutex, nil)
-    if code != 0 {
-      if raw != nil { sq.close(raw) }
-      return audit_broken(mode, 0, 0, "failed to open read-only snapshot connection")
-    }
-  } else {
-    region scratch(label: "dial.audit.snap_path", limit: 64 * 1024) {
-      pbuf := #alloc([]u8, db_path.len + 1)
-      cpath := cffi.string_into(pbuf, db_path) catch {
-        return audit_broken(mode, 0, 0, "invalid database path")
-      }
-      code := dial_sqlite_open_v2(cpath, &raw, SqliteOpenReadOnly | SqliteOpenNoMutex, nil)
-      if code != 0 {
-        if raw != nil { sq.close(raw) }
-        return audit_broken(mode, 0, 0, "failed to open read-only snapshot connection")
-      }
-    }
+  ro_db := sqlite_open_ro_flags(db_path, SqliteOpenReadOnly | SqliteOpenNoMutex) catch err {
+    if err == .InvalidInput { return audit_broken(mode, 0, 0, "invalid database path") }
+    return audit_broken(mode, 0, 0, "failed to open read-only snapshot connection")
   }
-  ro_db: sq.Database = raw
   defer sq.close(ro_db)
   sq.busy_timeout(ro_db, 5000) catch {}
   sq.execute_str(ro_db, "PRAGMA query_only = ON;") catch {}

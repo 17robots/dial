@@ -1,0 +1,39 @@
+#raw
+// Isolated FFI wrapper for sqlite3_open_v2 read-only flags (vendor/sqlite only exposes READWRITE|CREATE).
+
+use cffi "core/c"
+use "core/io"
+use sq "vendor/sqlite"
+
+#link("sqlite3")
+extern fn dial_sqlite_open_v2 "sqlite3_open_v2"(name: cffi.string, database: *rawptr, flags: i32, vfs: cffi.string) i32
+
+// SQLITE_OPEN_READONLY: no write, no create, no journal or schema change.
+const SqliteOpenReadOnly: i32 = 0x1
+const SqliteOpenUri: i32 = 0x40
+const SqliteOpenNoMutex: i32 = 0x8000
+
+fn sqlite_open_ro_flags(path_or_uri: str, flags: i32) sq.Database!io.IoErr {
+  if path_or_uri.len == 0 { fail .InvalidInput }
+  raw: rawptr = nil
+  if path_or_uri.len < 1024 {
+    pbuf: [1024]u8
+    cpath := cffi.string_into(pbuf[..], path_or_uri) catch { fail .InvalidInput }
+    code := dial_sqlite_open_v2(cpath, &raw, flags, nil)
+    if code != 0 {
+      if raw != nil { sq.close(raw) }
+      fail .PermissionDenied
+    }
+    return raw
+  }
+  region scratch(label: "dial.sqlite.open_ro", limit: 64 * 1024) {
+    pbuf := #alloc([]u8, path_or_uri.len + 1)
+    cpath := cffi.string_into(pbuf, path_or_uri) catch { fail .InvalidInput }
+    code := dial_sqlite_open_v2(cpath, &raw, flags, nil)
+    if code != 0 {
+      if raw != nil { sq.close(raw) }
+      fail .PermissionDenied
+    }
+  }
+  return raw
+}

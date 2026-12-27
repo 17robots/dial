@@ -3,6 +3,7 @@
 
 use "core/io"
 use "core/parse"
+use "core/slice"
 use json "core/encoding/json"
 use "core/strings"
 use "std/console"
@@ -259,93 +260,101 @@ fn cmd_run(args: []const str) i32 {
     }
 
     if sops_file.len > 0 {
-      // Mode 1: Decrypt SOPS-encrypted `.dcf` file in memory & inject every key into the child process!
-      raw_dcf := fs.read_text_bounded(expand_home_path(sops_file), 4 * 1024 * 1024) catch {
-        console.eprintln("error: cannot read secrets file '{}'", sops_file)
-        return 1
-      }
-      plain_dcf: str = raw_dcf
-      if strings.contains(raw_dcf, "ENC[dial-v1:") {
-        k32: [32]u8
-        defer core.zero_bytes(k32[..])
-        kbuf: [4096]u8
-        region ksec(kbuf[..], label: "dial.cli.run_key", zero_on_exit: true) {
-          dk := resolve_dcf_key(args)
-          if dk.error.len > 0 {
-            console.eprintln("error: {}", dk.error)
-            return 1
-          }
-          kb := core.hex_decode(dk.hex) catch {
-            console.eprintln("error: invalid or missing hex key (pass --key or --key-file, or set DIAL_KEY or DIAL_KEY_FILE)")
-            return 1
-          }
-          if kb.len != 32 {
-            console.eprintln("error: key must be 32 bytes (64 hex chars)")
-            return 1
-          }
-          for i in 0..32 { k32[i] = kb[i] }
-        }
-        plain_dcf = core.sops_decrypt_dcf(&k32, raw_dcf) catch {
-          console.eprintln("error: failed to decrypt '{}'", sops_file)
+      // Mode 1: Decrypt SOPS-encrypted `.dcf` file in a scoped region that reclaims
+      // plaintext DCF and parse trees before spawning and waiting on the child process.
+      region sops_work(from: &cmd, label: "dial.cli.run_sops", limit: 8 * 1024 * 1024) {
+        raw_dcf := fs.read_text_bounded(expand_home_path(sops_file), 4 * 1024 * 1024) catch {
+          console.eprintln("error: cannot read secrets file '{}'", sops_file)
           return 1
         }
+        plain_dcf: str = raw_dcf
+        if strings.contains(raw_dcf, "ENC[dial-v1:") {
+          k32: [32]u8
+          defer core.zero_bytes(k32[..])
+          kbuf: [4096]u8
+          region ksec(kbuf[..], label: "dial.cli.run_key", zero_on_exit: true) {
+            dk := resolve_dcf_key(args)
+            if dk.error.len > 0 {
+              console.eprintln("error: {}", dk.error)
+              return 1
+            }
+            kb := core.hex_decode(dk.hex) catch {
+              console.eprintln("error: invalid or missing hex key (pass --key or --key-file, or set DIAL_KEY or DIAL_KEY_FILE)")
+              return 1
+            }
+            if kb.len != 32 {
+              console.eprintln("error: key must be 32 bytes (64 hex chars)")
+              return 1
+            }
+            _ = slice.copy(k32[..], kb)
+          }
+          plain_dcf = core.sops_decrypt_dcf(&k32, raw_dcf) catch {
+            console.eprintln("error: failed to decrypt '{}'", sops_file)
+            return 1
+          }
+        }
+        tree := dcf.parse_value(plain_dcf) catch {
+          console.eprintln("error: failed to parse DCF secrets file '{}'", sops_file)
+          return 1
+        }
+        in cmd {
+          dcf_flatten_into_env(&env, "", tree)
+        }
       }
-      tree := dcf.parse_value(plain_dcf) catch {
-        console.eprintln("error: failed to parse DCF secrets file '{}'", sops_file)
-        return 1
-      }
-      dcf_flatten_into_env(&env, "", tree)
     } else {
-      // Mode 2: Live `dial` server KV namespace injection over a single pooled keep-alive client.
-      client := core.dial_client_make(ca, 30) catch {
-        console.eprintln("error: failed to initialize HTTP/TLS client (check --cacert / DIAL_CACERT)")
-        return 1
-      }
-      defer core.dial_client_close(&client)
+      // Mode 2: Live `dial` server KV namespace injection over a single pooled keep-alive client,
+      // scoped so HTTP/TLS buffers are reclaimed before waiting on the child process.
+      region kv_work(from: &cmd, label: "dial.cli.run_kv_list", limit: 8 * 1024 * 1024) {
+        client := core.dial_client_make(ca, 30) catch {
+          console.eprintln("error: failed to initialize HTTP/TLS client (check --cacert / DIAL_CACERT)")
+          return 1
+        }
+        defer core.dial_client_close(&client)
 
-      q := strings.format("/v1/kv/list?ns={}", enc(ns))
-      lresp := core.dial_client_api_request(&client, srv, tok, "GET", q, "") catch {
-        console.eprintln("error: cannot fetch secrets from {}", srv)
-        return 1
-      }
-      if !lresp.ok {
-        console.eprintln("error: {}", lresp.body)
-        return 1
-      }
-      parsed := json.parse_borrowed_bytes(lresp.body) catch {
-        console.eprintln("error: invalid JSON response from {}", srv)
-        return 1
-      }
-      arr := json.object_get(parsed, "secrets")
-      if json.is_array(arr) {
-        it := arr.first
-        for it != nil {
-          if json.is_object(it) {
-            p := json.get<str>(it, "path") catch ""
-            if p.len > 0 {
-              region scratch(from: &cmd, label: "dial.cli.run_kv", limit: 4 * 1024 * 1024) {
-                gq := strings.format("/v1/kv/get?ns={}&path={}", enc(ns), enc(p))
-                gresp := core.dial_client_api_request(&client, srv, tok, "GET", gq, "") catch {
-                  console.eprintln("error: failed to fetch secret '{}/{}' from {}", ns, p, srv)
-                  return 1
-                }
-                if !gresp.ok {
-                  console.eprintln("error: failed to fetch secret '{}/{}' (HTTP {}): {}", ns, p, gresp.status, gresp.body)
-                  return 1
-                }
-                gp := json.parse_borrowed_bytes(gresp.body) catch {
-                  console.eprintln("error: invalid JSON reading secret '{}/{}'", ns, p)
-                  return 1
-                }
-                val := json.get<str>(gp, "value") catch ""
-                ename := env_name_upper(p)
-                in cmd {
-                  env_set(&env, ename, val)
+        q := strings.format("/v1/kv/list?ns={}", enc(ns))
+        lresp := core.dial_client_api_request(&client, srv, tok, "GET", q, "") catch {
+          console.eprintln("error: cannot fetch secrets from {}", srv)
+          return 1
+        }
+        if !lresp.ok {
+          console.eprintln("error: {}", lresp.body)
+          return 1
+        }
+        parsed := json.parse_borrowed_bytes(lresp.body) catch {
+          console.eprintln("error: invalid JSON response from {}", srv)
+          return 1
+        }
+        arr := json.object_get(parsed, "secrets")
+        if json.is_array(arr) {
+          it := arr.first
+          for it != nil {
+            if json.is_object(it) {
+              p := json.get<str>(it, "path") catch ""
+              if p.len > 0 {
+                region scratch(from: &kv_work, label: "dial.cli.run_kv", limit: 4 * 1024 * 1024) {
+                  gq := strings.format("/v1/kv/get?ns={}&path={}", enc(ns), enc(p))
+                  gresp := core.dial_client_api_request(&client, srv, tok, "GET", gq, "") catch {
+                    console.eprintln("error: failed to fetch secret '{}/{}' from {}", ns, p, srv)
+                    return 1
+                  }
+                  if !gresp.ok {
+                    console.eprintln("error: failed to fetch secret '{}/{}' (HTTP {}): {}", ns, p, gresp.status, gresp.body)
+                    return 1
+                  }
+                  gp := json.parse_borrowed_bytes(gresp.body) catch {
+                    console.eprintln("error: invalid JSON reading secret '{}/{}'", ns, p)
+                    return 1
+                  }
+                  val := json.get<str>(gp, "value") catch ""
+                  ename := env_name_upper(p)
+                  in cmd {
+                    env_set(&env, ename, val)
+                  }
                 }
               }
             }
+            it = it.next
           }
-          it = it.next
         }
       }
     }
@@ -407,7 +416,7 @@ fn cmd_sops(args: []const str, is_encrypt: bool) i32 {
         console.eprintln("error: invalid hex key")
         return 2
       }
-      for i in 0..32 { key[i] = kbytes[i] }
+      _ = slice.copy(key[..], kbytes)
     }
 
     src := fs.read_text_bounded(path, 16 * 1024 * 1024) catch {

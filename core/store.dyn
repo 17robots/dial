@@ -3,12 +3,12 @@
 // with ChaCha20-Poly1305 AEAD using the unsealed 32-byte master key (reconstructed via Shamir's Secret Sharing).
 // All state mutations are recorded in the tamper-evident audit chain (audit.dyn).
 
+use crypto_core "core/crypto/core"
 use "core/crypto/hmac"
 use "core/fmt"
 use "core/io"
 use "core/slice"
 use atomic "core/sync/atomic"
-use cffi "core/c"
 use "core/encoding/base64"
 use hex_enc "core/encoding/hex"
 use "core/strings"
@@ -98,7 +98,7 @@ fn store_clear_secrets(store: *DialStore) {
   transit_cache_clear(store)
   zero_bytes(store.master_key[..])
   zero_bytes(store.audit_key_cached[..])
-  store.audit_hmac_key = .{}
+  crypto_core.zeroize_value(&store.audit_hmac_key)
   store.audit_key_ready = false
   store_set_sealed(store, true)
 }
@@ -178,51 +178,49 @@ fn parent_dir_of(path: str) str {
   return "."
 }
 
-// Makes the database and its journal files owner-only. A new database is created 0600
-// before SQLite opens it; one left world-readable by an earlier release is tightened.
-// SQLite creates -journal, -wal and -shm files with the database's own permissions.
-fn make_store_files_private(db_path: str) !io.IoErr {
-  if db_path == ":memory:" || db_path.len == 0 { return }
-  has_db := true
-  db_info: fs.Metadata
+fn tighten_private_in_root(root: fs.Root, name: str) bool!io.IoErr {
+  f: fs.File
   for _ in 0..1 {
-    db_info = fs.link_metadata(db_path) catch err {
+    f = open_regular_in_root(root, name) catch err {
       case err {
-        .NotFound => {
-          has_db = false
-          break
-        }
+        .NotFound => { return false }
         _ => { fail err }
       }
     }
   }
-  if !has_db {
+  defer fs.close(&f)
+  info := try fs.file_metadata(&f)
+  if !fs.is_file(info) { fail .PermissionDenied }
+  if (info.mode & 0o077) != 0 {
+    try fs.set_permissions(&f, 0o600)
+  }
+  return true
+}
+
+// Makes the database and its journal files owner-only via kernel-jailed `fs.Root` opens
+// (eliminating symlink/chmod TOCTOU races). A new database is created 0600 before SQLite
+// opens it; one left world-readable by an earlier release is tightened on its open handle.
+// SQLite creates -journal, -wal and -shm files with the database's own permissions.
+fn make_store_files_private(db_path: str) !io.IoErr {
+  if db_path == ":memory:" || db_path.len == 0 { return }
+  sp := split_parent_and_base(db_path) catch { fail .PermissionDenied }
+  root := fs.Root{ path: sp.dir }
+  if !(try tighten_private_in_root(root, sp.base)) {
     f := try fs.create_private(db_path)
     fs.close(&f)
-  } else if fs.is_symbolic_link(db_info) || !fs.is_file(db_info) { fail .PermissionDenied }
-  suffixes: [4]str = ["", "-journal", "-wal", "-shm"]
+  }
+  suffixes: [3]str = ["-journal", "-wal", "-shm"]
   for sfx in suffixes {
-    region scratch(label: "dial.store.chmod", limit: 64 * 1024) {
-      p := strings.format("{}{}", db_path, sfx)
-      has_p := true
-      info: fs.Metadata
-      for _ in 0..1 {
-        info = fs.link_metadata(p) catch err {
-          case err {
-            .NotFound => {
-              has_p = false
-              break
-            }
-            _ => { fail err }
-          }
-        }
+    nbuf: [512]u8
+    if sp.base.len + sfx.len <= nbuf.len {
+      _ = slice.copy(nbuf[..sp.base.len], sp.base)
+      _ = slice.copy(nbuf[sp.base.len..sp.base.len + sfx.len], sfx)
+      _ = try tighten_private_in_root(root, #cast(str, nbuf[..sp.base.len + sfx.len]))
+    } else {
+      region scratch(label: "dial.store.chmod", limit: 64 * 1024) {
+        name := strings.format("{}{}", sp.base, sfx)
+        _ = try tighten_private_in_root(root, name)
       }
-      if !has_p { continue }
-      if fs.is_symbolic_link(info) || !fs.is_file(info) { fail .PermissionDenied }
-      if (info.mode & 0o077) == 0 { continue }
-      f := try fs.open(p)
-      defer fs.close(&f)
-      try fs.set_permissions(&f, 0o600)
     }
   }
 }
@@ -233,7 +231,9 @@ pub fn open_store(db_path: str) DialStore!io.IoErr {
     try fs.make_directory_all(dir)
   }
   try make_store_files_private(db_path)
-  db := try sq.open_str(db_path)
+  // All concurrent access to `store.db` is serialized by `sq.Gate` in `serve_dial`,
+  // so SQLite's internal per-call mutex is redundant.
+  db := try sq.open_str_with_options(db_path, .{ caller_serialized: true })
   sq.busy_timeout(db, 5000) catch {}
   sq.execute_str(db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;") catch {}
   try sq.execute_str(db, DialSchemaSql)
@@ -282,13 +282,6 @@ pub fn open_store(db_path: str) DialStore!io.IoErr {
   return #take(&store)
 }
 
-extern fn dial_sqlite_open_v2 "sqlite3_open_v2"(name: cffi.string, database: *rawptr, flags: i32, vfs: cffi.string) i32
-
-// SQLITE_OPEN_READONLY: no write, no create, no journal or schema change.
-const SqliteOpenReadOnly: i32 = 0x1
-const SqliteOpenUri: i32 = 0x40
-const SqliteOpenNoMutex: i32 = 0x8000
-
 fn sqlite_immutable_uri(db_path: str) str in region {
   b := strings.make_builder(db_path.len + 24)
   strings.push(&b, "file:")
@@ -318,15 +311,7 @@ pub fn open_store_read_only(db_path: str) DialStore!io.IoErr {
   tk: u8 = 0
   pinned := false
   region scratch(label: "dial.store.open_ro", limit: 64 * 1024) {
-    pbuf := #alloc([]u8, db_path.len + 1)
-    path := cffi.string_into(pbuf, db_path) catch { fail .InvalidInput }
-    raw: rawptr = nil
-    code := dial_sqlite_open_v2(path, &raw, SqliteOpenReadOnly, nil)
-    if code != 0 {
-      if raw != nil { sq.close(raw) }
-      fail .PermissionDenied
-    }
-    db = raw
+    db = try sqlite_open_ro_flags(db_path, SqliteOpenReadOnly)
     sq.busy_timeout(db, 5000) catch {}
     sq.execute_str(db, "PRAGMA query_only = ON;") catch {}
     q: sq.Prepared
@@ -341,15 +326,9 @@ pub fn open_store_read_only(db_path: str) DialStore!io.IoErr {
         // A cleanly closed WAL-mode database in a read-only directory cannot create a -shm file;
         // with no -wal present, opening immutable reads the checkpointed database untouched.
         uri := sqlite_immutable_uri(db_path)
-        ubuf := #alloc([]u8, uri.len + 1)
-        ucstr := cffi.string_into(ubuf, uri) catch { fail .InvalidInput }
-        raw2: rawptr = nil
-        code2 := dial_sqlite_open_v2(ucstr, &raw2, SqliteOpenReadOnly | SqliteOpenUri, nil)
-        if code2 != 0 {
-          if raw2 != nil { sq.close(raw2) }
+        db = sqlite_open_ro_flags(uri, SqliteOpenReadOnly | SqliteOpenUri) catch {
           fail err
         }
-        db = raw2
         sq.busy_timeout(db, 5000) catch {}
         sq.execute_str(db, "PRAGMA query_only = ON;") catch {}
         q = sq.prepare_str(db, "SELECT shares_n, threshold_k, canary_enc FROM seal_meta WHERE id = 1") catch err2 {
@@ -574,7 +553,7 @@ pub fn unseal_vault_with_key(store: *DialStore, key: *const [32]u8) bool!io.IoEr
     ak := audit_key_of(key)
     defer zero_bytes(ak[..])
     hk := hmac.sha256_key(ak[..])
-    defer { hk = .{} }
+    defer crypto_core.zeroize_value(&hk)
     ts := now_unix_secs()
     try sq.begin(store.db, .Immediate)
     set_canary(store, upgraded) catch err {
@@ -659,7 +638,7 @@ pub fn auto_unseal_with_key(store: *DialStore, mode: str, wrap_key: *const [32]u
     mk_raw := base64.decode(mk_b64) catch { return false }
     defer zero_bytes(mk_raw)
     if mk_raw.len != 32 { return false }
-    for i in 0..32 { mk[i] = mk_raw[i] }
+    _ = slice.copy(mk[..], mk_raw)
   }
   ok := try unseal_vault_with_key(store, &mk)
   if ok {
@@ -1054,7 +1033,18 @@ pub fn kv_put(store: *DialStore, ns: str, path: str, value: str, ttl_secs: i64, 
   return next_ver
 }
 
-pub fn kv_get(store: *DialStore, ns: str, path: str, version: i64) KvRecord!io.IoErr in region {
+struct KvMutableRecord {
+  namespace: str,
+  path: str,
+  version: i64,
+  value_bytes: []u8,
+  ttl_secs: i64,
+  expires_at: i64,
+  created_by: str,
+  created_at: i64,
+}
+
+fn kv_get_mutable(store: *DialStore, ns: str, path: str, version: i64) KvMutableRecord!io.IoErr in region {
   try require_unsealed(store)
   stmt: *sq.Statement = nil
   if version > 0 {
@@ -1087,12 +1077,26 @@ pub fn kv_get(store: *DialStore, ns: str, path: str, version: i64) KvRecord!io.I
     namespace: sq.text_str(stmt, 0),
     path: sq.text_str(stmt, 1),
     version: ver,
-    value: #cast(str, plain),
+    value_bytes: plain,
     ttl_secs: ttl,
     expires_at: exp,
-    deleted: false,
     created_by: sq.text_str(stmt, 7),
     created_at: sq.integer(stmt, 8),
+  }
+}
+
+pub fn kv_get(store: *DialStore, ns: str, path: str, version: i64) KvRecord!io.IoErr in region {
+  m := try kv_get_mutable(store, ns, path, version)
+  return .{
+    namespace: m.namespace,
+    path: m.path,
+    version: m.version,
+    value: #cast(str, m.value_bytes),
+    ttl_secs: m.ttl_secs,
+    expires_at: m.expires_at,
+    deleted: false,
+    created_by: m.created_by,
+    created_at: m.created_at,
   }
 }
 
@@ -1271,14 +1275,18 @@ pub fn pki_decrypt_ca_seed(store: *const DialStore, ca: *const PkiCaRecord) [32]
   if strings.starts_with(ca.key_seed_enc, "dial-v2:") {
     out: [32]u8
     raw := try aead_open_v2_to(out[..], &store.master_key, "pki-ca", [ca.name], ca.key_seed_enc[8..])
-    if raw.len != 32 { fail .InvalidInput }
+    if raw.len != 32 {
+      zero_bytes(out[..])
+      fail .InvalidInput
+    }
     return out
   }
   region sec(label: "dial.store.pki_ca_seed", limit: 64 * 1024, zero_on_exit: true) {
     raw := try aead_open_str(&store.master_key, strings.format("pki:ca:{}", ca.name), ca.key_seed_enc)
+    defer zero_bytes(raw)
     if raw.len != 32 { fail .InvalidInput }
     out: [32]u8
-    for i in 0..32 { out[i] = raw[i] }
+    _ = slice.copy(out[..], raw)
     return out
   }
 }
