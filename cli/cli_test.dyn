@@ -1,0 +1,159 @@
+// Unit tests for dial CLI formatting, fuzzy vault lookup/search, Levenshtein
+// "did you mean", rich per-subcommand --help, and flag parsing.
+
+use "core/strings"
+use json "core/encoding/json"
+use "std/testing"
+
+fn test_levenshtein_and_did_you_mean() {
+  testing.expect(levenshtein("vault", "vault") == 0, "exact match")
+  testing.expect(levenshtein("valult", "vault") == 1, "single insertion")
+  testing.expect(levenshtein("topt", "totp") == 2, "transposition")
+  testing.expect(levenshtein("VAULT", "vault") == 0, "case-insensitive")
+
+  testing.expect(suggest_command("valult", top_level_commands[..]) == "vault", "suggest vault")
+  testing.expect(suggest_command("servre", top_level_commands[..]) == "server", "suggest server")
+  testing.expect(suggest_command("verson", top_level_commands[..]) == "version", "suggest version")
+  testing.expect(suggest_command("topt", top_level_commands[..]) == "totp", "suggest totp")
+  testing.expect(suggest_command("encrytp", top_level_commands[..]) == "encrypt", "suggest encrypt")
+  testing.expect(suggest_command("zzzzzzzz", top_level_commands[..]) == "", "no suggestion for unrelated word")
+}
+
+fn test_human_table_alignment_and_utf8_width() {
+  region {
+    testing.expect(display_width("abc") == 3, "ascii width")
+    testing.expect(display_width("GitHub ★") == 8, "star is 1 display column")
+    testing.expect(display_width("—") == 1, "em dash is 1 display column")
+    testing.expect(format_totp_spaced("123456") == "123 456", "6-digit totp spacing")
+    testing.expect(format_totp_spaced("12345678") == "1234 5678", "8-digit totp spacing")
+    testing.expect(format_duration_human(0) == "permanent", "0s is permanent")
+    testing.expect(format_duration_human(3600) == "1h", "3600s is 1h")
+    testing.expect(format_duration_human(86400) == "1d", "86400s is 1d")
+    testing.expect(format_duration_human(90) == "90s", "90s stays 90s")
+  }
+}
+
+fn test_vault_list_and_detail_formatters() {
+  region {
+    list_json := "{\"items\":[{\"id\":\"itm_1\",\"owner\":\"alice\",\"title\":\"GitHub\",\"username\":\"alice\",\"url\":\"https://github.com\",\"folder\":\"Work\",\"favorite\":true,\"totp_code\":\"123456\",\"totp_remaining\":22,\"updated_at\":1700000000},{\"id\":\"itm_2\",\"owner\":\"alice\",\"title\":\"Bank\",\"username\":\"\",\"url\":\"\",\"folder\":\"Finance\",\"favorite\":false,\"totp_code\":\"\",\"totp_remaining\":0,\"updated_at\":1700000001}]}"
+    tbl := format_vault_list_table(list_json, "No vault items found.") catch ""
+    testing.expect(strings.contains(tbl, "ID"), "has ID header")
+    testing.expect(strings.contains(tbl, "TITLE"), "has TITLE header")
+    testing.expect(strings.contains(tbl, "GitHub ★"), "shows favorite star")
+    testing.expect(strings.contains(tbl, "123 456 (22s)"), "shows formatted totp")
+    testing.expect(strings.contains(tbl, "Finance"), "shows folder")
+
+    empty_tbl := format_vault_list_table("{\"items\":[]}", "No vault items found.") catch ""
+    testing.expect(empty_tbl == "No vault items found.", "empty vault message")
+
+    detail_json := "{\"id\":\"itm_1\",\"title\":\"GitHub\",\"username\":\"alice\",\"url\":\"https://github.com\",\"folder\":\"Work\",\"favorite\":true,\"secret\":\"s3cr3t\",\"totp_code\":\"654321\",\"totp_remaining\":15,\"notes\":\"recovery hint\"}"
+    detail := format_vault_item_detail(detail_json) catch ""
+    testing.expect(strings.contains(detail, "Title:    GitHub ★"), "detail title")
+    testing.expect(strings.contains(detail, "ID:       itm_1"), "detail id")
+    testing.expect(strings.contains(detail, "Username: alice"), "detail user")
+    testing.expect(strings.contains(detail, "Password: s3cr3t"), "detail password")
+    testing.expect(strings.contains(detail, "2FA Code: 654 321 (15s remaining)"), "detail totp")
+    testing.expect(strings.contains(detail, "Notes:    recovery hint"), "detail notes")
+  }
+}
+
+fn test_kv_table_and_detail_formatters() {
+  region {
+    kv_list := "{\"secrets\":[{\"namespace\":\"prod\",\"path\":\"db_url\",\"version\":3,\"ttl_secs\":3600,\"expires_at\":0,\"created_by\":\"root\",\"created_at\":1700000000}]}"
+    tbl := format_kv_list_table(kv_list) catch ""
+    testing.expect(strings.contains(tbl, "NAMESPACE"), "kv list header")
+    testing.expect(strings.contains(tbl, "prod"), "kv list ns")
+    testing.expect(strings.contains(tbl, "db_url"), "kv list path")
+    testing.expect(strings.contains(tbl, "v3"), "kv list version")
+    testing.expect(strings.contains(tbl, "1h"), "kv list ttl")
+
+    empty_kv := format_kv_list_table("{\"secrets\":[]}") catch ""
+    testing.expect(empty_kv == "No KV secrets found.", "empty kv message")
+
+    kv_vers := "{\"versions\":[{\"version\":2,\"ttl_secs\":0,\"expires_at\":0,\"deleted\":false,\"created_by\":\"alice\",\"created_at\":1700000002},{\"version\":1,\"ttl_secs\":0,\"expires_at\":0,\"deleted\":true,\"created_by\":\"root\",\"created_at\":1700000001}]}"
+    vtbl := format_kv_versions_table(kv_vers) catch ""
+    testing.expect(strings.contains(vtbl, "v2"), "version 2")
+    testing.expect(strings.contains(vtbl, "active"), "active status")
+    testing.expect(strings.contains(vtbl, "deleted"), "deleted status")
+
+    kv_get := "{\"namespace\":\"prod\",\"path\":\"api_key\",\"version\":2,\"value\":\"tok_xyz\",\"ttl_secs\":0,\"expires_at\":0}"
+    det := format_kv_get_detail(kv_get) catch ""
+    testing.expect(strings.contains(det, "Path:    prod/api_key"), "kv detail path")
+    testing.expect(strings.contains(det, "Version: v2"), "kv detail version")
+    testing.expect(strings.contains(det, "Value:   tok_xyz"), "kv detail value")
+  }
+}
+
+fn test_vault_query_resolution_and_search() {
+  region {
+    list_json := "{\"items\":[{\"id\":\"itm_gh\",\"owner\":\"alice\",\"title\":\"GitHub\",\"username\":\"alice@dev\",\"url\":\"https://github.com\",\"folder\":\"Work\",\"favorite\":true,\"totp_code\":\"\",\"totp_remaining\":0,\"updated_at\":1},{\"id\":\"itm_gl\",\"owner\":\"alice\",\"title\":\"GitLab\",\"username\":\"alice@ops\",\"url\":\"https://gitlab.com\",\"folder\":\"Work\",\"favorite\":false,\"totp_code\":\"\",\"totp_remaining\":0,\"updated_at\":2},{\"id\":\"itm_aws\",\"owner\":\"alice\",\"title\":\"AWS Prod\",\"username\":\"admin\",\"url\":\"https://console.aws.amazon.com\",\"folder\":\"Cloud\",\"favorite\":false,\"totp_code\":\"\",\"totp_remaining\":0,\"updated_at\":3}]}"
+
+    // Exact ID wins
+    r_id := resolve_vault_query_in_list(list_json, "itm_gh") catch .{ matched_id: "", matches: [] }
+    testing.expect(r_id.matched_id == "itm_gh" && r_id.matches.len == 1, "exact id match")
+
+    // Case-insensitive exact title wins
+    r_exact := resolve_vault_query_in_list(list_json, "github") catch .{ matched_id: "", matches: [] }
+    testing.expect(r_exact.matched_id == "itm_gh" && r_exact.matches.len == 1, "exact title ci match")
+
+    // Unique substring title match
+    r_sub := resolve_vault_query_in_list(list_json, "aws") catch .{ matched_id: "", matches: [] }
+    testing.expect(r_sub.matched_id == "itm_aws" && r_sub.matches.len == 1, "substring title match")
+
+    // Ambiguous substring returns both matches with empty matched_id
+    r_amb := resolve_vault_query_in_list(list_json, "git") catch .{ matched_id: "", matches: [] }
+    testing.expect(r_amb.matched_id.len == 0 && r_amb.matches.len == 2, "ambiguous query returns 2 matches")
+
+    // Missing query returns 0 matches
+    r_none := resolve_vault_query_in_list(list_json, "nonexistent") catch .{ matched_id: "", matches: [] }
+    testing.expect(r_none.matched_id.len == 0 && r_none.matches.len == 0, "no match")
+
+    // Filter JSON for `dial vault search`
+    fjson := filter_vault_list_json(list_json, "cloud") catch ""
+    parsed := json.parse_borrowed_bytes(fjson) catch nil
+    testing.expect(parsed != nil, "filtered search output is valid JSON")
+    testing.expect(strings.contains(fjson, "itm_aws"), "search matches folder")
+    testing.expect(!strings.contains(fjson, "itm_gh"), "search excludes non-matching item")
+  }
+}
+
+fn test_subcommand_help_and_version_listing() {
+  // Top-level usage lists `dial version`.
+  has_version := false
+  for line in usage_lines {
+    if strings.contains(line, "dial version") { has_version = true }
+  }
+  testing.expect(has_version, "top-level usage lists dial version")
+
+  // Every top-level command has non-empty help with Usage:.
+  for cmd in top_level_commands {
+    h := command_help_text(cmd)
+    testing.expect(h.len > 0 && strings.contains(h, "Usage:"), cmd)
+  }
+
+  // Verify key flags are documented in their subcommand help.
+  testing.expect(strings.contains(command_help_text("server"), "--root-token"), "server --root-token")
+  testing.expect(strings.contains(command_help_text("server"), "--audit-webhook"), "server --audit-webhook")
+  testing.expect(strings.contains(command_help_text("kv"), "--version"), "kv --version")
+  testing.expect(strings.contains(command_help_text("kv"), "--copy"), "kv --copy")
+  testing.expect(strings.contains(command_help_text("kv"), "--table"), "kv --table")
+  testing.expect(strings.contains(command_help_text("vault"), "--favorite"), "vault --favorite")
+  testing.expect(strings.contains(command_help_text("vault"), "search"), "vault search")
+  testing.expect(strings.contains(command_help_text("vault"), "update"), "vault update")
+  testing.expect(strings.contains(command_help_text("vault"), "--copy"), "vault --copy")
+  testing.expect(strings.contains(command_help_text("audit"), "--before-id"), "audit --before-id")
+  testing.expect(strings.contains(command_help_text("totp"), "--copy"), "totp --copy")
+  testing.expect(strings.contains(command_help_text("gen"), "--copy"), "gen --copy")
+  testing.expect(command_help_text("totally-unknown") == "", "unknown command returns empty help")
+}
+
+fn test_output_flags_and_positional_args() {
+  region {
+    testing.expect(!wants_human(["--json"]), "--json forces json")
+    testing.expect(wants_human(["--table"]), "--table forces human")
+    testing.expect(!wants_human(["--table", "--json"]), "--json wins over --table")
+
+    pos := positional_args(["update", "GitHub", "--folder", "Work", "--notes", "hi", "--favorite", "-c", "--table"])
+    testing.expect(pos.len == 2 && pos[0] == "update" && pos[1] == "GitHub", "new flags stripped from positional args")
+  }
+}

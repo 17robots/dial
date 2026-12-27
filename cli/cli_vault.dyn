@@ -9,9 +9,14 @@ use "core/strings"
 use "std/console"
 use "std/fs"
 use "std/process"
+use "std/terminal"
 use core "../core"
 use dcf "../deps/dcf"
 use kit "../deps/kit"
+
+fn wants_copy(args: []const str) bool {
+  return has_flag(args, "-c") || has_flag(args, "--copy")
+}
 
 struct NsPath {
   ns: str,
@@ -35,29 +40,62 @@ fn cmd_kv(args: []const str) i32 {
     srv := resolve_server(args)
     tok := resolve_token(args)
     ca := resolve_cacert(args)
+    human := wants_human(args)
     if sub == "set" {
-      // The value may come from --value-env VAR or --value-file F|- so it stays out of `ps`.
+      // The value may come from argv, --value-env VAR, --value-file F|-, or a hidden TTY prompt.
       sv := secret_arg(args, pos, 2, "value")
       if sv.error.len > 0 { return 2 }
-      if pos.len < 2 || !sv.given {
-        console.eprintln("usage: dial kv set <ns/path> <value | --value-env VAR | --value-file F|-> [--ttl SECS]")
+      if pos.len < 2 {
+        console.eprintln("usage: dial kv set <ns/path> [value | --value-env VAR | --value-file F|-] [--ttl SECS]")
         return 2
+      }
+      secret_val := sv.value
+      if !sv.given {
+        if !terminal.is_attached(0) {
+          console.eprintln("usage: dial kv set <ns/path> <value | --value-env VAR | --value-file F|-> [--ttl SECS]")
+          return 2
+        }
+        pr := prompt_secret_tty(strings.format("Secret value for {}: ", pos[1]))
+        if pr.cancelled {
+          console.eprintln("error: cancelled")
+          return 130
+        }
+        if !pr.ok || pr.value.len == 0 {
+          console.eprintln("error: secret value cannot be empty")
+          return 2
+        }
+        secret_val = pr.value
       }
       sp := split_ns_path(pos[1])
       ttl_f := int_flag(args, "--ttl", 0)
       if !ttl_f.ok { return 2 }
       ttl := ttl_f.value
-      body := strings.format("{{\"namespace\":{},\"path\":{},\"value\":{},\"ttl_secs\":{}}}", json.write_string(sp.ns), json.write_string(sp.path), json.write_string(sv.value), ttl)
+      body := strings.format("{{\"namespace\":{},\"path\":{},\"value\":{},\"ttl_secs\":{}}}", json.write_string(sp.ns), json.write_string(sp.path), json.write_string(secret_val), ttl)
       resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/kv", body) catch {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
+      if !resp.ok {
+        print_api_error(args, #cast(str, resp.body))
+        return 1
+      }
+      if human {
+        ver: i64 = 0
+        parsed := json.parse_borrowed_bytes(resp.body) catch nil
+        if parsed != nil { ver = json.get<i64>(parsed, "version") catch 0 }
+        if ver > 0 {
+          console.println("Saved {}/{} (v{})", sp.ns, sp.path, ver)
+        } else {
+          console.println("Saved {}/{}", sp.ns, sp.path)
+        }
+        return 0
+      }
       console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      return 0
     }
     if sub == "get" {
       if pos.len < 2 {
-        console.eprintln("usage: dial kv get <ns/path> [--version N] [--json]")
+        console.eprintln("usage: dial kv get <ns/path> [--version N] [-c|--copy] [--json|--table]")
         return 2
       }
       sp := split_ns_path(pos[1])
@@ -69,11 +107,31 @@ fn cmd_kv(args: []const str) i32 {
         return 1
       }
       if !resp.ok {
-        console.eprintln("{}", resp.body)
+        print_api_error(args, #cast(str, resp.body))
         return 1
+      }
+      if wants_copy(args) {
+        parsed := json.parse_borrowed_bytes(resp.body) catch {
+          console.eprintln("error: invalid JSON response from {}", srv)
+          return 1
+        }
+        val := json.get<str>(parsed, "value") catch ""
+        cerr := copy_to_clipboard(val)
+        if cerr.len > 0 {
+          console.eprintln("error: {}", cerr)
+          return 1
+        }
+        console.println("Copied to clipboard (clears in 30s)")
+        return 0
       }
       if has_flag(args, "--json") {
         console.println("{}", resp.body)
+        return 0
+      }
+      if has_flag(args, "--table") {
+        body_s := #cast(str, resp.body)
+        formatted := format_kv_get_detail(body_s) catch body_s
+        console.println("{}", formatted)
         return 0
       }
       parsed := json.parse_borrowed_bytes(resp.body) catch {
@@ -85,7 +143,7 @@ fn cmd_kv(args: []const str) i32 {
     }
     if sub == "versions" {
       if pos.len < 2 {
-        console.eprintln("usage: dial kv versions <ns/path>")
+        console.eprintln("usage: dial kv versions <ns/path> [--json|--table]")
         return 2
       }
       sp := split_ns_path(pos[1])
@@ -94,8 +152,18 @@ fn cmd_kv(args: []const str) i32 {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
+      if !resp.ok {
+        print_api_error(args, #cast(str, resp.body))
+        return 1
+      }
+      if human {
+        body_s := #cast(str, resp.body)
+        tbl := format_kv_versions_table(body_s) catch body_s
+        console.println("{}", tbl)
+        return 0
+      }
       console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      return 0
     }
     if sub == "list" {
       ns_fallback := ""
@@ -107,8 +175,18 @@ fn cmd_kv(args: []const str) i32 {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
+      if !resp.ok {
+        print_api_error(args, #cast(str, resp.body))
+        return 1
+      }
+      if human {
+        body_s := #cast(str, resp.body)
+        tbl := format_kv_list_table(body_s) catch body_s
+        console.println("{}", tbl)
+        return 0
+      }
       console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      return 0
     }
     if sub == "rm" {
       if pos.len < 2 {
@@ -121,10 +199,24 @@ fn cmd_kv(args: []const str) i32 {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
+      if !resp.ok {
+        print_api_error(args, #cast(str, resp.body))
+        return 1
+      }
+      if human {
+        console.println("Deleted {}/{}", sp.ns, sp.path)
+        return 0
+      }
       console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      return 0
     }
-    console.eprintln("error: unknown kv command '{}'; usage: dial kv set|get|list|versions|rm ...", sub)
+    kv_subs: [5]str = ["set", "get", "list", "versions", "rm"]
+    sugg := suggest_command(sub, kv_subs[..])
+    if sugg.len > 0 {
+      console.eprintln("error: unknown kv command '{}' — did you mean '{}'?", sub, sugg)
+    } else {
+      console.eprintln("error: unknown kv command '{}'; usage: dial kv set|get|list|versions|rm ...", sub)
+    }
     return 2
   }
 }
@@ -456,6 +548,70 @@ fn cmd_sops(args: []const str, is_encrypt: bool) i32 {
   }
 }
 
+struct VaultRevealFetch {
+  ok: bool,
+  body: str,
+  exit_code: i32,
+}
+
+// Fetches a revealed personal vault item by exact ID first, falling back to
+// title/substring lookup via `/v1/vault/items` when the exact ID returns 404.
+fn vault_reveal_by_query(args: []const str, srv: str, tok: str, ca: str, query: str) VaultRevealFetch in region {
+  resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", strings.format("/v1/vault/items/{}/reveal", enc(query)), "") catch {
+    console.eprintln("error: cannot reach dial server at {}", srv)
+    return .{ exit_code: 1 }
+  }
+  body_s := #cast(str, resp.body)
+  if resp.ok {
+    return .{ ok: true, body: body_s, exit_code: 0 }
+  }
+  if resp.status != 404 {
+    print_api_error(args, body_s)
+    return .{ exit_code: 1 }
+  }
+  lresp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/vault/items", "") catch {
+    console.eprintln("error: cannot reach dial server at {}", srv)
+    return .{ exit_code: 1 }
+  }
+  if !lresp.ok {
+    print_api_error(args, body_s)
+    return .{ exit_code: 1 }
+  }
+  resolved := resolve_vault_query_in_list(#cast(str, lresp.body), query) catch {
+    print_api_error(args, body_s)
+    return .{ exit_code: 1 }
+  }
+  if resolved.matched_id.len > 0 {
+    r2 := core.dial_api_request_with_ca(srv, tok, ca, "GET", strings.format("/v1/vault/items/{}/reveal", enc(resolved.matched_id)), "") catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return .{ exit_code: 1 }
+    }
+    r2_s := #cast(str, r2.body)
+    if !r2.ok {
+      print_api_error(args, r2_s)
+      return .{ exit_code: 1 }
+    }
+    return .{ ok: true, body: r2_s, exit_code: 0 }
+  }
+  if resolved.matches.len > 1 {
+    console.eprintln("error: ambiguous query '{}' matches {} vault items; specify an exact ID:", query, resolved.matches.len)
+    for m in resolved.matches {
+      if m.username.len > 0 {
+        console.eprintln("  {}  {} ({})", m.id, m.title, m.username)
+      } else {
+        console.eprintln("  {}  {}", m.id, m.title)
+      }
+    }
+    return .{ exit_code: 1 }
+  }
+  if wants_human(args) {
+    console.eprintln("error: no vault item found matching '{}'", query)
+  } else {
+    console.println("{}", resp.body)
+  }
+  return .{ exit_code: 1 }
+}
+
 fn cmd_vault(args: []const str) i32 {
   region cmd(label: "dial.cli.vault", limit: 8 * 1024 * 1024) {
     pos := positional_args(args)
@@ -464,23 +620,78 @@ fn cmd_vault(args: []const str) i32 {
     srv := resolve_server(args)
     tok := resolve_token(args)
     ca := resolve_cacert(args)
+    human := wants_human(args)
     if sub == "list" {
       resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/vault/items", "") catch {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
+      if !resp.ok {
+        print_api_error(args, #cast(str, resp.body))
+        return 1
+      }
+      if human {
+        body_s := #cast(str, resp.body)
+        tbl := format_vault_list_table(body_s, "No vault items found.") catch body_s
+        console.println("{}", tbl)
+        return 0
+      }
       console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      return 0
+    }
+    if sub == "search" {
+      if pos.len < 2 {
+        console.eprintln("usage: dial vault search <query> [--json|--table]")
+        return 2
+      }
+      query := pos[1]
+      resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/vault/items", "") catch {
+        console.eprintln("error: cannot reach dial server at {}", srv)
+        return 1
+      }
+      if !resp.ok {
+        print_api_error(args, #cast(str, resp.body))
+        return 1
+      }
+      body_s := #cast(str, resp.body)
+      filtered := filter_vault_list_json(body_s, query) catch body_s
+      if human {
+        empty_msg := strings.format("No vault items matching '{}'.", query)
+        tbl := format_vault_list_table(filtered, empty_msg) catch filtered
+        console.println("{}", tbl)
+        return 0
+      }
+      console.println("{}", filtered)
+      return 0
     }
     if sub == "add" {
       pw := secret_arg(args, pos, 2, "value")
       if pw.error.len > 0 { return 2 }
-      if pos.len < 2 || !pw.given {
-        console.eprintln("usage: dial vault add <title> <password | --value-env VAR | --value-file F|-> [--user U] [--url URL] [--totp SECRET | --totp-env VAR | --totp-file F]")
+      if pos.len < 2 {
+        console.eprintln("usage: dial vault add <title> [password | --value-env VAR | --value-file F|-] [--user U] [--url URL] [--folder F] [--notes N] [--totp SECRET | --totp-env VAR | --totp-file F] [--favorite]")
         return 2
+      }
+      pw_val := pw.value
+      if !pw.given {
+        if !terminal.is_attached(0) {
+          console.eprintln("usage: dial vault add <title> <password | --value-env VAR | --value-file F|-> [--user U] [--url URL] [--folder F] [--notes N] [--totp SECRET | --totp-env VAR | --totp-file F] [--favorite]")
+          return 2
+        }
+        pr := prompt_secret_tty(strings.format("Password for '{}': ", pos[1]))
+        if pr.cancelled {
+          console.eprintln("error: cancelled")
+          return 130
+        }
+        if !pr.ok {
+          console.eprintln("error: failed to read password from terminal")
+          return 1
+        }
+        pw_val = pr.value
       }
       user := find_flag(args, "--user", "")
       url := find_flag(args, "--url", "")
+      folder := find_flag(args, "--folder", "General")
+      notes := find_flag(args, "--notes", "")
       totp_given := has_flag(args, "--totp")
       totp_arg := find_flag(args, "--totp", "")
       if totp_given && totp_arg.len == 0 {
@@ -494,25 +705,139 @@ fn cmd_vault(args: []const str) i32 {
       }
       fav_s := "false"
       if has_flag(args, "--favorite") { fav_s = "true" }
-      body := strings.format("{{\"title\":{},\"secret\":{},\"username\":{},\"url\":{},\"totp_secret\":{},\"favorite\":{}}}", json.write_string(pos[1]), json.write_string(pw.value), json.write_string(user), json.write_string(url), json.write_string(strings.trim(totp_in.value)), fav_s)
+      w := json.region_writer(512)
+      json.object_begin(&w)
+      json.field(&w, "title", pos[1])
+      json.field(&w, "secret", pw_val)
+      json.field(&w, "username", user)
+      json.field(&w, "url", url)
+      json.field(&w, "folder", folder)
+      json.field(&w, "notes", notes)
+      json.field(&w, "totp_secret", strings.trim(totp_in.value))
+      json.field(&w, "favorite", fav_s == "true")
+      json.object_end(&w)
+      body := json.finish(&w) catch "{}"
       resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/vault/items", body) catch {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
+      if !resp.ok {
+        print_api_error(args, #cast(str, resp.body))
+        return 1
+      }
+      if human {
+        id := ""
+        parsed := json.parse_borrowed_bytes(resp.body) catch nil
+        if parsed != nil { id = json.get<str>(parsed, "id") catch "" }
+        if id.len > 0 {
+          console.println("Saved vault item '{}' (id: {})", pos[1], id)
+        } else {
+          console.println("Saved vault item '{}'", pos[1])
+        }
+        return 0
+      }
       console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      return 0
     }
-    if sub == "get" {
+    if sub == "update" {
       if pos.len < 2 {
-        console.eprintln("usage: dial vault get <item-id>")
+        console.eprintln("usage: dial vault update <id-or-query> [new-password | --value-env VAR | --value-file F|-] [--title T] [--user U] [--url URL] [--folder F] [--notes N] [--totp SECRET | --totp-env VAR | --totp-file F] [--favorite | --no-favorite]")
         return 2
       }
-      resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", strings.format("/v1/vault/items/{}/reveal", enc(pos[1])), "") catch {
+      pw := secret_arg(args, pos, 2, "value")
+      if pw.error.len > 0 { return 2 }
+      totp_given := has_flag(args, "--totp")
+      totp_arg := find_flag(args, "--totp", "")
+      totp_in := core.read_secret_input(args, "totp", totp_arg, totp_given)
+      if totp_in.error.len > 0 {
+        console.eprintln("error: {}", totp_in.error)
+        return 2
+      }
+      fetched := vault_reveal_by_query(args, srv, tok, ca, pos[1])
+      if !fetched.ok { return fetched.exit_code }
+      existing := json.parse_borrowed_bytes(fetched.body) catch {
+        console.eprintln("error: invalid JSON response from {}", srv)
+        return 1
+      }
+      id := json.get<str>(existing, "id") catch pos[1]
+      title := json.get<str>(existing, "title") catch ""
+      user := json.get<str>(existing, "username") catch ""
+      url := json.get<str>(existing, "url") catch ""
+      folder := json.get<str>(existing, "folder") catch "General"
+      secret := json.get<str>(existing, "secret") catch ""
+      totp_sec := json.get<str>(existing, "totp_secret") catch ""
+      notes := json.get<str>(existing, "notes") catch ""
+      fav := json.get<bool>(existing, "favorite") catch false
+
+      if has_flag(args, "--title") { title = find_flag(args, "--title", title) }
+      if has_flag(args, "--user") { user = find_flag(args, "--user", "") }
+      if has_flag(args, "--url") { url = find_flag(args, "--url", "") }
+      if has_flag(args, "--folder") { folder = find_flag(args, "--folder", "General") }
+      if has_flag(args, "--notes") { notes = find_flag(args, "--notes", "") }
+      if pw.given { secret = pw.value }
+      if totp_in.given { totp_sec = strings.trim(totp_in.value) }
+      if has_flag(args, "--favorite") { fav = true }
+      if has_flag(args, "--no-favorite") { fav = false }
+
+      w := json.region_writer(512)
+      json.object_begin(&w)
+      json.field(&w, "id", id)
+      json.field(&w, "title", title)
+      json.field(&w, "secret", secret)
+      json.field(&w, "username", user)
+      json.field(&w, "url", url)
+      json.field(&w, "folder", folder)
+      json.field(&w, "notes", notes)
+      json.field(&w, "totp_secret", totp_sec)
+      json.field(&w, "favorite", fav)
+      json.object_end(&w)
+      body := json.finish(&w) catch "{}"
+      resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/vault/items", body) catch {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
+      if !resp.ok {
+        print_api_error(args, #cast(str, resp.body))
+        return 1
+      }
+      if human {
+        console.println("Updated vault item '{}' (id: {})", title, id)
+        return 0
+      }
       console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      return 0
+    }
+    if sub == "get" {
+      if pos.len < 2 {
+        console.eprintln("usage: dial vault get <id-or-title-query> [-c|--copy] [--json|--table]")
+        return 2
+      }
+      fetched := vault_reveal_by_query(args, srv, tok, ca, pos[1])
+      if !fetched.ok { return fetched.exit_code }
+      if wants_copy(args) {
+        parsed := json.parse_borrowed_bytes(fetched.body) catch {
+          console.eprintln("error: invalid JSON response from {}", srv)
+          return 1
+        }
+        val := json.get<str>(parsed, "secret") catch ""
+        if val.len == 0 {
+          val = json.get<str>(parsed, "totp_code") catch ""
+        }
+        cerr := copy_to_clipboard(val)
+        if cerr.len > 0 {
+          console.eprintln("error: {}", cerr)
+          return 1
+        }
+        console.println("Copied to clipboard (clears in 30s)")
+        return 0
+      }
+      if human {
+        detail := format_vault_item_detail(fetched.body) catch fetched.body
+        console.println("{}", detail)
+        return 0
+      }
+      console.println("{}", fetched.body)
+      return 0
     }
     if sub == "rm" {
       if pos.len < 2 {
@@ -523,10 +848,24 @@ fn cmd_vault(args: []const str) i32 {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
+      if !resp.ok {
+        print_api_error(args, #cast(str, resp.body))
+        return 1
+      }
+      if human {
+        console.println("Deleted vault item '{}'", pos[1])
+        return 0
+      }
       console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      return 0
     }
-    console.eprintln("error: unknown vault command '{}'; usage: dial vault list|add|get|rm ...", sub)
+    vault_subs: [6]str = ["list", "search", "add", "update", "get", "rm"]
+    sugg := suggest_command(sub, vault_subs[..])
+    if sugg.len > 0 {
+      console.eprintln("error: unknown vault command '{}' — did you mean '{}'?", sub, sugg)
+    } else {
+      console.eprintln("error: unknown vault command '{}'; usage: dial vault list|search|add|update|get|rm ...", sub)
+    }
     return 2
   }
 }
@@ -537,12 +876,21 @@ fn cmd_totp(args: []const str) i32 {
     ts := secret_arg(args, pos, 0, "value")
     if ts.error.len > 0 { return 2 }
     if !ts.given {
-      console.eprintln("usage: dial totp <base32-secret-or-otpauth-uri | --value-env VAR | --value-file F|->")
+      console.eprintln("usage: dial totp <base32-secret-or-otpauth-uri | --value-env VAR | --value-file F|-> [-c|--copy]")
       return 2
     }
     tc := core.totp_now(strings.trim(ts.value)) catch {
       console.eprintln("error: invalid Base32 TOTP secret or otpauth:// URI")
       return 1
+    }
+    if wants_copy(args) {
+      cerr := copy_to_clipboard(tc.code)
+      if cerr.len > 0 {
+        console.eprintln("error: {}", cerr)
+        return 1
+      }
+      console.println("Copied to clipboard (clears in 30s)")
+      return 0
     }
     console.println("{} ({}s remaining)", tc.code, tc.remaining_secs)
     return 0
@@ -570,7 +918,7 @@ fn cmd_gen(args: []const str) i32 {
     first_pos = a
     break
   }
-  buf: [2048]u8
+  buf: [4096]u8
   region sec(buf[..], label: "dial.cli.gen", zero_on_exit: true) {
     if has_flag(args, "--hex") {
       nbytes: usize = 32
@@ -588,6 +936,15 @@ fn cmd_gen(args: []const str) i32 {
       hx := core.random_hex(nbytes) catch {
         console.eprintln("error: the system random number generator failed")
         return 1
+      }
+      if wants_copy(args) {
+        cerr := copy_to_clipboard(hx)
+        if cerr.len > 0 {
+          console.eprintln("error: {}", cerr)
+          return 1
+        }
+        console.println("Copied to clipboard (clears in 30s)")
+        return 0
       }
       console.println("{}", hx)
       return 0
@@ -607,6 +964,15 @@ fn cmd_gen(args: []const str) i32 {
     pw := core.generate_password(len, !has_flag(args, "--no-symbols")) catch {
       console.eprintln("error: the system random number generator failed")
       return 1
+    }
+    if wants_copy(args) {
+      cerr := copy_to_clipboard(pw)
+      if cerr.len > 0 {
+        console.eprintln("error: {}", cerr)
+        return 1
+      }
+      console.println("Copied to clipboard (clears in 30s)")
+      return 0
     }
     console.println("{}", pw)
     return 0

@@ -1,0 +1,664 @@
+// dial CLI ergonomics: aligned human tables, key-value summaries, fuzzy vault
+// lookup/search, Levenshtein "did you mean", clipboard copy with 30s auto-clear,
+// and hidden-echo TTY secret prompting.
+
+use "core/io"
+use "core/slice"
+use json "core/encoding/json"
+use "core/strings"
+use "std/console"
+use "std/fs"
+use "std/process"
+use "std/terminal"
+use core "../core"
+use kit "../deps/kit"
+
+// --- Case-insensitive ASCII helpers & Levenshtein "did you mean" -----------
+
+fn ascii_lower_byte(b: u8) u8 {
+  if b >= 'A' && b <= 'Z' { return b + 32 }
+  return b
+}
+
+fn ascii_eq_ci(a: str, b: str) bool {
+  if a.len != b.len { return false }
+  for i in 0..a.len {
+    if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+  }
+  return true
+}
+
+fn ascii_contains_ci(hay: str, needle: str) bool {
+  if needle.len == 0 { return true }
+  if needle.len > hay.len { return false }
+  limit := hay.len - needle.len + 1
+  for i in 0..limit {
+    matched := true
+    for j in 0..needle.len {
+      if ascii_lower_byte(hay[i + j]) != ascii_lower_byte(needle[j]) {
+        matched = false
+        break
+      }
+    }
+    if matched { return true }
+  }
+  return false
+}
+
+// Case-insensitive ASCII Levenshtein edit distance (bounded stack DP, zero heap).
+fn levenshtein(a: str, b: str) usize {
+  if a.len == 0 { return b.len }
+  if b.len == 0 { return a.len }
+  if a.len > 63 || b.len > 63 { return 999 }
+  prev: [64]usize
+  curr: [64]usize
+  for j in 0..b.len + 1 { prev[j] = j }
+  for i in 0..a.len {
+    curr[0] = i + 1
+    ca := ascii_lower_byte(a[i])
+    for j in 0..b.len {
+      cost: usize = 1
+      if ca == ascii_lower_byte(b[j]) { cost = 0 }
+      del := prev[j + 1] + 1
+      ins := curr[j] + 1
+      sub := prev[j] + cost
+      best := del
+      if ins < best { best = ins }
+      if sub < best { best = sub }
+      curr[j + 1] = best
+    }
+    for j in 0..b.len + 1 { prev[j] = curr[j] }
+  }
+  return prev[b.len]
+}
+
+fn suggest_command(input: str, candidates: []const str) str {
+  if input.len == 0 { return "" }
+  max_dist: usize = 2
+  if input.len <= 2 {
+    max_dist = 1
+  } else if input.len >= 7 {
+    max_dist = 3
+  }
+  best_dist: usize = max_dist + 1
+  best: str = ""
+  for cand in candidates {
+    d := levenshtein(input, cand)
+    if d < best_dist {
+      best_dist = d
+      best = cand
+    }
+  }
+  return best
+}
+
+// --- Output mode & UTF-8 table alignment -----------------------------------
+
+// True when human-readable output should be printed: `--json` always forces JSON,
+// `--table` always forces human output, and otherwise TTY stdout defaults to human
+// while piped/scripted stdout stays JSON for backwards compatibility.
+fn wants_human(args: []const str) bool {
+  if has_flag(args, "--json") { return false }
+  if has_flag(args, "--table") { return true }
+  return terminal.is_attached(1)
+}
+
+fn display_width(s: str) usize {
+  w: usize = 0
+  for b in s {
+    if (b & 0xc0) != 0x80 { w += 1 }
+  }
+  return w
+}
+
+fn push_spaces(sb: *strings.Builder, count: usize) in region {
+  for _ in 0..count { strings.push_byte(sb, ' ') }
+}
+
+fn format_table(headers: []const str, rows: []const []str) str in region {
+  ncols := headers.len
+  if ncols == 0 { return "" }
+  widths := #alloc([]usize, ncols)
+  for c in 0..ncols { widths[c] = display_width(headers[c]) }
+  for r in 0..rows.len {
+    row := rows[r]
+    for c in 0..ncols {
+      if c < row.len {
+        w := display_width(row[c])
+        if w > widths[c] { widths[c] = w }
+      }
+    }
+  }
+  sb: strings.Builder
+  for c in 0..ncols {
+    if c > 0 { strings.push(&sb, "  ") }
+    strings.push(&sb, headers[c])
+    if c + 1 < ncols {
+      w := display_width(headers[c])
+      if widths[c] > w { push_spaces(&sb, widths[c] - w) }
+    }
+  }
+  for r in 0..rows.len {
+    strings.push_byte(&sb, '\n')
+    row := rows[r]
+    for c in 0..ncols {
+      if c > 0 { strings.push(&sb, "  ") }
+      cell := ""
+      if c < row.len { cell = row[c] }
+      strings.push(&sb, cell)
+      if c + 1 < ncols {
+        w := display_width(cell)
+        if widths[c] > w { push_spaces(&sb, widths[c] - w) }
+      }
+    }
+  }
+  return strings.text(&sb)
+}
+
+fn format_totp_spaced(code: str) str in region {
+  if code.len == 6 { return strings.format("{} {}", code[..3], code[3..]) }
+  if code.len == 8 { return strings.format("{} {}", code[..4], code[4..]) }
+  return code
+}
+
+fn format_duration_human(secs: i64) str in region {
+  if secs <= 0 { return "permanent" }
+  if secs >= 86400 && secs % 86400 == 0 { return strings.format("{}d", secs / 86400) }
+  if secs >= 3600 && secs % 3600 == 0 { return strings.format("{}h", secs / 3600) }
+  if secs >= 60 && secs % 60 == 0 { return strings.format("{}m", secs / 60) }
+  return strings.format("{}s", secs)
+}
+
+fn extract_json_error(body: str) str in region {
+  parsed := json.parse_borrowed_bytes(body) catch { return strings.trim(body) }
+  err := json.get<str>(parsed, "error") catch ""
+  if err.len > 0 { return err }
+  return strings.trim(body)
+}
+
+fn print_api_error(args: []const str, body: str) {
+  region scratch(label: "dial.cli.err", limit: 64 * 1024) {
+    if wants_human(args) {
+      console.eprintln("error: {}", extract_json_error(body))
+    } else {
+      console.println("{}", body)
+    }
+  }
+}
+
+// --- Vault & KV human formatters -------------------------------------------
+
+fn format_vault_list_table(body: str, empty_msg: str) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  arr := json.object_get(parsed, "items")
+  if !json.is_array(arr) { fail .InvalidInput }
+  rows: [..][]str
+  it := arr.first
+  for it != nil {
+    if json.is_object(it) {
+      id := json.get<str>(it, "id") catch ""
+      title := json.get<str>(it, "title") catch ""
+      user := json.get<str>(it, "username") catch ""
+      folder := json.get<str>(it, "folder") catch "General"
+      url := json.get<str>(it, "url") catch ""
+      fav := json.get<bool>(it, "favorite") catch false
+      corrupt := json.get<bool>(it, "corrupt") catch false
+      tcode := json.get<str>(it, "totp_code") catch ""
+      trem := json.get<i64>(it, "totp_remaining") catch 0
+
+      tdisp := title
+      if fav { tdisp = strings.format("{} ★", tdisp) }
+      if corrupt { tdisp = strings.format("{} [corrupt]", tdisp) }
+      udisp := user
+      if udisp.len == 0 { udisp = "—" }
+      fdisp := folder
+      if fdisp.len == 0 { fdisp = "General" }
+      totp_disp := "—"
+      if tcode.len > 0 {
+        totp_disp = strings.format("{} ({}s)", format_totp_spaced(tcode), trem)
+      }
+      url_disp := url
+      if url_disp.len == 0 { url_disp = "—" }
+
+      cols := #alloc([]str, 6)
+      cols[0] = id
+      cols[1] = tdisp
+      cols[2] = udisp
+      cols[3] = fdisp
+      cols[4] = totp_disp
+      cols[5] = url_disp
+      #push(&rows, cols)
+    }
+    it = it.next
+  }
+  if rows.len == 0 { return empty_msg }
+  headers: [6]str = ["ID", "TITLE", "USERNAME", "FOLDER", "2FA", "URL"]
+  return format_table(headers[..], rows[..])
+}
+
+fn format_vault_item_detail(body: str) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  if !json.is_object(parsed) { fail .InvalidInput }
+  id := json.get<str>(parsed, "id") catch ""
+  title := json.get<str>(parsed, "title") catch ""
+  user := json.get<str>(parsed, "username") catch ""
+  url := json.get<str>(parsed, "url") catch ""
+  folder := json.get<str>(parsed, "folder") catch ""
+  secret := json.get<str>(parsed, "secret") catch ""
+  tcode := json.get<str>(parsed, "totp_code") catch ""
+  trem := json.get<i64>(parsed, "totp_remaining") catch 0
+  notes := json.get<str>(parsed, "notes") catch ""
+  fav := json.get<bool>(parsed, "favorite") catch false
+
+  sb: strings.Builder
+  if fav {
+    strings.push_format(&sb, "Title:    {} ★", title)
+  } else {
+    strings.push_format(&sb, "Title:    {}", title)
+  }
+  strings.push_format(&sb, "\nID:       {}", id)
+  if user.len > 0 { strings.push_format(&sb, "\nUsername: {}", user) }
+  strings.push_format(&sb, "\nPassword: {}", secret)
+  if tcode.len > 0 {
+    strings.push_format(&sb, "\n2FA Code: {} ({}s remaining)", format_totp_spaced(tcode), trem)
+  }
+  if url.len > 0 { strings.push_format(&sb, "\nURL:      {}", url) }
+  if folder.len > 0 { strings.push_format(&sb, "\nFolder:   {}", folder) }
+  if notes.len > 0 { strings.push_format(&sb, "\nNotes:    {}", notes) }
+  return strings.text(&sb)
+}
+
+fn format_kv_list_table(body: str) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  arr := json.object_get(parsed, "secrets")
+  if !json.is_array(arr) { fail .InvalidInput }
+  rows: [..][]str
+  it := arr.first
+  for it != nil {
+    if json.is_object(it) {
+      ns := json.get<str>(it, "namespace") catch "default"
+      path := json.get<str>(it, "path") catch ""
+      ver := json.get<i64>(it, "version") catch 0
+      ttl := json.get<i64>(it, "ttl_secs") catch 0
+      by := json.get<str>(it, "created_by") catch ""
+      if by.len == 0 { by = "—" }
+      cols := #alloc([]str, 5)
+      cols[0] = ns
+      cols[1] = path
+      cols[2] = strings.format("v{}", ver)
+      cols[3] = format_duration_human(ttl)
+      cols[4] = by
+      #push(&rows, cols)
+    }
+    it = it.next
+  }
+  if rows.len == 0 { return "No KV secrets found." }
+  headers: [5]str = ["NAMESPACE", "PATH", "VERSION", "TTL", "CREATED BY"]
+  return format_table(headers[..], rows[..])
+}
+
+fn format_kv_versions_table(body: str) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  arr := json.object_get(parsed, "versions")
+  if !json.is_array(arr) { fail .InvalidInput }
+  rows: [..][]str
+  it := arr.first
+  for it != nil {
+    if json.is_object(it) {
+      ver := json.get<i64>(it, "version") catch 0
+      ttl := json.get<i64>(it, "ttl_secs") catch 0
+      del := json.get<bool>(it, "deleted") catch false
+      by := json.get<str>(it, "created_by") catch ""
+      if by.len == 0 { by = "—" }
+      status := "active"
+      if del { status = "deleted" }
+      cols := #alloc([]str, 4)
+      cols[0] = strings.format("v{}", ver)
+      cols[1] = status
+      cols[2] = format_duration_human(ttl)
+      cols[3] = by
+      #push(&rows, cols)
+    }
+    it = it.next
+  }
+  if rows.len == 0 { return "No versions found." }
+  headers: [4]str = ["VERSION", "STATUS", "TTL", "CREATED BY"]
+  return format_table(headers[..], rows[..])
+}
+
+fn format_kv_get_detail(body: str) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  if !json.is_object(parsed) { fail .InvalidInput }
+  ns := json.get<str>(parsed, "namespace") catch "default"
+  path := json.get<str>(parsed, "path") catch ""
+  ver := json.get<i64>(parsed, "version") catch 0
+  val := json.get<str>(parsed, "value") catch ""
+  ttl := json.get<i64>(parsed, "ttl_secs") catch 0
+  sb: strings.Builder
+  strings.push_format(&sb, "Path:    {}/{}", ns, path)
+  strings.push_format(&sb, "\nVersion: v{}", ver)
+  strings.push_format(&sb, "\nTTL:     {}", format_duration_human(ttl))
+  strings.push_format(&sb, "\nValue:   {}", val)
+  return strings.text(&sb)
+}
+
+// --- Vault item fuzzy resolution & search ----------------------------------
+
+struct VaultMatch {
+  id: str,
+  title: str,
+  username: str,
+  folder: str,
+}
+
+struct VaultResolveResult {
+  matched_id: str,
+  matches: []VaultMatch,
+}
+
+// Resolves `query` against a `/v1/vault/items` JSON response:
+// 1) exact ID match, 2) case-insensitive exact title match,
+// 3) case-insensitive title substring match,
+// 4) case-insensitive id/username/url substring match.
+fn resolve_vault_query_in_list(list_json: str, query: str) VaultResolveResult!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(list_json) catch { fail .InvalidInput }
+  arr := json.object_get(parsed, "items")
+  if !json.is_array(arr) { fail .InvalidInput }
+
+  exact_id: [..]VaultMatch
+  exact_title: [..]VaultMatch
+  sub_title: [..]VaultMatch
+  sub_any: [..]VaultMatch
+
+  it := arr.first
+  for it != nil {
+    if json.is_object(it) {
+      id := json.get<str>(it, "id") catch ""
+      title := json.get<str>(it, "title") catch ""
+      user := json.get<str>(it, "username") catch ""
+      url := json.get<str>(it, "url") catch ""
+      folder := json.get<str>(it, "folder") catch "General"
+      m := VaultMatch{ id: id, title: title, username: user, folder: folder }
+      if id == query {
+        #push(&exact_id, m)
+      } else if ascii_eq_ci(title, query) {
+        #push(&exact_title, m)
+      } else if ascii_contains_ci(title, query) {
+        #push(&sub_title, m)
+      } else if ascii_contains_ci(id, query) || ascii_contains_ci(user, query) || ascii_contains_ci(url, query) {
+        #push(&sub_any, m)
+      }
+    }
+    it = it.next
+  }
+
+  chosen: []VaultMatch
+  if exact_id.len > 0 {
+    chosen = exact_id[..]
+  } else if exact_title.len > 0 {
+    chosen = exact_title[..]
+  } else if sub_title.len > 0 {
+    chosen = sub_title[..]
+  } else if sub_any.len > 0 {
+    chosen = sub_any[..]
+  }
+
+  mid := ""
+  if chosen.len == 1 { mid = chosen[0].id }
+  return .{ matched_id: mid, matches: chosen }
+}
+
+// Filters a `/v1/vault/items` JSON response to items matching `query` (case-insensitive substring).
+fn filter_vault_list_json(list_json: str, query: str) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(list_json) catch { fail .InvalidInput }
+  arr := json.object_get(parsed, "items")
+  if !json.is_array(arr) { fail .InvalidInput }
+  w := json.region_writer(list_json.len + 32)
+  json.object_begin(&w)
+  json.key(&w, "items")
+  json.array_begin(&w)
+  it := arr.first
+  for it != nil {
+    if json.is_object(it) {
+      id := json.get<str>(it, "id") catch ""
+      owner := json.get<str>(it, "owner") catch ""
+      title := json.get<str>(it, "title") catch ""
+      user := json.get<str>(it, "username") catch ""
+      url := json.get<str>(it, "url") catch ""
+      folder := json.get<str>(it, "folder") catch "General"
+      fav := json.get<bool>(it, "favorite") catch false
+      tcode := json.get<str>(it, "totp_code") catch ""
+      trem := json.get<i64>(it, "totp_remaining") catch 0
+      upd := json.get<i64>(it, "updated_at") catch 0
+      corrupt := json.get<bool>(it, "corrupt") catch false
+
+      if query.len == 0 || ascii_contains_ci(title, query) || ascii_contains_ci(user, query) || ascii_contains_ci(url, query) || ascii_contains_ci(folder, query) || ascii_contains_ci(id, query) {
+        json.object_begin(&w)
+        json.field(&w, "id", id)
+        json.field(&w, "owner", owner)
+        json.field(&w, "title", title)
+        json.field(&w, "username", user)
+        json.field(&w, "url", url)
+        json.field(&w, "folder", folder)
+        json.field(&w, "favorite", fav)
+        json.field(&w, "totp_code", tcode)
+        json.field(&w, "totp_remaining", trem)
+        json.field(&w, "updated_at", upd)
+        if corrupt { json.field(&w, "corrupt", true) }
+        json.object_end(&w)
+      }
+    }
+    it = it.next
+  }
+  json.array_end(&w)
+  json.object_end(&w)
+  return json.finish(&w) catch "{\"items\":[]}"
+}
+
+// --- Hidden-echo TTY secret prompt -----------------------------------------
+
+struct SecretPromptResult {
+  value: str,
+  ok: bool,
+  cancelled: bool,
+}
+
+// Reads a line from TTY stdin with echo disabled via `std/terminal.raw(0)`.
+fn prompt_secret_tty(prompt: str) SecretPromptResult in region {
+  if !terminal.is_attached(0) { return .{} }
+  console.eprint("{}", prompt)
+  saved := terminal.raw(0) catch {
+    console.eprintln("")
+    return .{}
+  }
+  defer terminal.restore(0, &saved) catch {}
+
+  stdin_file := fs.adopt_handle(0)
+  out: [..]u8
+  #reserve(&out, 128)
+  buf: [1]u8
+  for {
+    n := fs.read(&stdin_file, buf[..]) catch {
+      console.eprintln("")
+      return .{}
+    }
+    if n == 0 { break }
+    ch := buf[0]
+    if ch == '\r' || ch == '\n' { break }
+    if ch == 3 {
+      // Ctrl-C
+      core.zero_bytes(out[..])
+      console.eprintln("")
+      return .{ cancelled: true }
+    }
+    if ch == 4 {
+      // Ctrl-D
+      if out.len == 0 {
+        console.eprintln("")
+        return .{ cancelled: true }
+      }
+      break
+    }
+    if ch == 127 || ch == 8 {
+      // Backspace / DEL
+      if out.len > 0 {
+        out[out.len - 1] = 0
+        _ = #pop(&out) catch 0
+      }
+      continue
+    }
+    if out.len < core.SecretInputMax {
+      #push(&out, ch)
+    }
+  }
+  console.eprintln("")
+  return .{ value: #cast(str, out[..]), ok: true }
+}
+
+// --- Clipboard copy + 30s background auto-clear ----------------------------
+
+struct ClipboardSpec {
+  tool: str,
+  exe: str,
+}
+
+fn detect_clipboard_tool() ClipboardSpec in region {
+  wayland := kit.env_or("WAYLAND_DISPLAY", "")
+  if wayland.len > 0 {
+    wl := process.find_executable("wl-copy") catch ""
+    if wl.len > 0 { return .{ tool: "wl-copy", exe: wl } }
+  }
+  pb := process.find_executable("pbcopy") catch ""
+  if pb.len > 0 { return .{ tool: "pbcopy", exe: pb } }
+  wl := process.find_executable("wl-copy") catch ""
+  if wl.len > 0 { return .{ tool: "wl-copy", exe: wl } }
+  xc := process.find_executable("xclip") catch ""
+  if xc.len > 0 { return .{ tool: "xclip", exe: xc } }
+  xs := process.find_executable("xsel") catch ""
+  if xs.len > 0 { return .{ tool: "xsel", exe: xs } }
+  return .{}
+}
+
+fn sanitized_child_env() []str in region {
+  env: [..]str
+  parent := core.read_process_environ()
+  #reserve(&env, parent.len)
+  for entry in parent {
+    if strings.starts_with(entry, "DIAL_TOKEN=") || strings.starts_with(entry, "DOOR_TOKEN=") {
+      continue
+    }
+    #push(&env, entry)
+  }
+  return env[..]
+}
+
+fn write_all_pipe(handle: isize, data: []const u8) bool {
+  written: usize = 0
+  for written < data.len {
+    n := process.write_pipe(handle, data[written..]) catch { return false }
+    if n == 0 { return false }
+    written += n
+  }
+  return true
+}
+
+fn close_pipe_handles(p: *process.Pipe) {
+  if p.input >= 0 {
+    process.close_pipe(p.input)
+    p.input = -1
+  }
+  if p.output >= 0 {
+    process.close_pipe(p.output)
+    p.output = -1
+  }
+}
+
+// Copies `secret` to the system clipboard and spawns a detached 30s background
+// task that clears the clipboard if its SHA-256 hash still matches (so the
+// plaintext secret is never placed in process arguments or environment).
+// Returns "" on success or an error message on failure.
+fn copy_to_clipboard(secret: str) str in region out {
+  region clip_work(label: "dial.cli.clip", limit: 4 * 1024 * 1024) {
+    spec := detect_clipboard_tool()
+    if spec.tool.len == 0 {
+      return "no clipboard tool found (install wl-copy, xclip, xsel, or use pbcopy on macOS)"
+    }
+    pipe := process.open_pipe(.{}) catch {
+      return "failed to create clipboard pipe"
+    }
+    defer close_pipe_handles(&pipe)
+    devnull_out := fs.append("/dev/null") catch fs.File{}
+    defer fs.close(&devnull_out)
+    env := sanitized_child_env()
+
+    opts := process.Options{
+      input: process.redirect(pipe.input),
+      environment: env[..],
+      group: false,
+    }
+    if fs.is_open(&devnull_out) {
+      opts.output = process.redirect(devnull_out.descriptor)
+      opts.error = process.redirect(devnull_out.descriptor)
+    }
+
+    clip_args: [..]str
+    #push(&clip_args, spec.tool)
+    if spec.tool == "xclip" {
+      #push(&clip_args, "-selection")
+      #push(&clip_args, "clipboard")
+    } else if spec.tool == "xsel" {
+      #push(&clip_args, "-ib")
+    }
+
+    child := process.spawn(spec.exe, clip_args[..], opts) catch {
+      in out {
+        return strings.format("failed to run {}", spec.tool)
+      }
+    }
+    process.close_pipe(pipe.input)
+    pipe.input = -1
+    ok_write := write_all_pipe(pipe.output, #cast([]const u8, secret))
+    process.close_pipe(pipe.output)
+    pipe.output = -1
+    ex := process.wait(child, false) catch {
+      in out {
+        return strings.format("failed waiting for {}", spec.tool)
+      }
+    }
+    if !ok_write || ex.signal > 0 || ex.code != 0 {
+      in out {
+        return strings.format("{} failed to copy to clipboard", spec.tool)
+      }
+    }
+
+    // Spawn detached 30s auto-clearer comparing only the SHA-256 hex digest.
+    sh_exe := process.find_executable("sh") catch "/bin/sh"
+    want_hash := core.sha256_hex(#cast([]const u8, secret))
+    script := ""
+    if spec.tool == "wl-copy" {
+      script = "sleep 30; cur=$(wl-paste -n 2>/dev/null | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $1}'); [ \"$cur\" = \"$1\" ] && wl-copy --clear >/dev/null 2>&1"
+    } else if spec.tool == "pbcopy" {
+      script = "sleep 30; cur=$(pbpaste 2>/dev/null | (shasum -a 256 2>/dev/null || sha256sum) | awk '{print $1}'); [ \"$cur\" = \"$1\" ] && printf '' | pbcopy >/dev/null 2>&1"
+    } else if spec.tool == "xclip" {
+      script = "sleep 30; cur=$(xclip -selection clipboard -o 2>/dev/null | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $1}'); [ \"$cur\" = \"$1\" ] && printf '' | xclip -selection clipboard >/dev/null 2>&1"
+    } else if spec.tool == "xsel" {
+      script = "sleep 30; cur=$(xsel -ob 2>/dev/null | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $1}'); [ \"$cur\" = \"$1\" ] && xsel -cb >/dev/null 2>&1"
+    }
+    if script.len > 0 {
+      devnull_in := fs.open("/dev/null") catch fs.File{}
+      defer fs.close(&devnull_in)
+      bg_opts := process.Options{
+        environment: env[..],
+        group: true,
+      }
+      if fs.is_open(&devnull_in) { bg_opts.input = process.redirect(devnull_in.descriptor) }
+      if fs.is_open(&devnull_out) {
+        bg_opts.output = process.redirect(devnull_out.descriptor)
+        bg_opts.error = process.redirect(devnull_out.descriptor)
+      }
+      bg_args: [5]str = ["sh", "-c", script, "dial-clip-clear", want_hash]
+      _ = process.spawn(sh_exe, bg_args[..], bg_opts) catch nil
+    }
+    return ""
+  }
+}

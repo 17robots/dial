@@ -125,6 +125,10 @@ pub fn run(args: []const str) i32 {
     return 0
   }
   if cmd == "version" || cmd == "--version" || cmd == "-V" {
+    if wants_help(rest) {
+      _ = print_command_usage("version")
+      return 0
+    }
     console.println("dial {}", core.dial_version())
     return 0
   }
@@ -136,8 +140,7 @@ pub fn run(args: []const str) i32 {
   // `dial CMD --help` must not start a server, open a store or touch the network.
   if wants_help(rest) {
     if print_command_usage(cmd) { return 0 }
-    console.eprintln("error: unknown command '{}'", cmd)
-    print_usage()
+    print_unknown_command(cmd)
     return 2
   }
   if cmd == "server" { return cmd_server(rest) }
@@ -157,30 +160,46 @@ pub fn run(args: []const str) i32 {
   if cmd == "token" { return cmd_token(rest) }
   if cmd == "audit" { return cmd_audit(rest) }
 
-  console.eprintln("error: unknown command '{}'", cmd)
-  print_usage()
+  print_unknown_command(cmd)
   return 2
 }
 
-// One line per command, printed by `dial help` and, filtered to one command, by `dial CMD --help`.
-const usage_lines: [19]str = [
+const top_level_commands: [20]str = [
+  "server", "init", "unseal", "seal", "status", "kv", "run", "encrypt", "decrypt",
+  "transit", "pki", "vault", "totp", "gen", "token", "audit", "self-update",
+  "completions", "version", "help",
+]
+
+fn print_unknown_command(cmd: str) {
+  sugg := suggest_command(cmd, top_level_commands[..])
+  if sugg.len > 0 {
+    console.eprintln("error: unknown command '{}' — did you mean '{}'?", cmd, sugg)
+  } else {
+    console.eprintln("error: unknown command '{}'", cmd)
+  }
+  console.eprintln("Run `dial --help` to see all available commands.")
+}
+
+// One line per command, printed by `dial help`.
+const usage_lines: [20]str = [
   "  dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--state PATH] [--ui | --no-ui] [--auto-unseal-keyfile P | --auto-unseal-tpm]",
   "  dial init     [--shares 5] [--threshold min(3,shares)] [--server URL]",
   "  dial unseal   <share | --value-env VAR | --value-file F|-> [--server URL]",
   "  dial seal     [--server URL --token TOK]",
   "  dial status   [--server URL]",
-  "  dial kv       set|get|list|versions|rm <ns/path> [value | --value-env VAR | --value-file F|-] [--ttl SECS]",
+  "  dial kv       set|get|list|versions|rm <ns/path> [value | --value-env VAR | --value-file F|-] [--ttl SECS] [-c|--copy] [--json|--table]",
   "  dial run      [--ns prod | --file f.dcf --key-file K] [--pass-token] -- <cmd...>  Inject secrets into any command",
   "  dial encrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]",
   "  dial decrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]",
   "  dial transit  list | create|encrypt|decrypt|rotate|rewrap|sign|verify|config <key> [value | --value-env VAR | --value-file F|-] [--raw]",
   "  dial pki      init [--cn NAME] [--force] | ca [--raw] | issue <cn> [--ttl S] [--sans a,b] | access-cert | certs | revoke <serial>",
-  "  dial vault    list|add|get|rm ...                  Personal Passwords + 2FA TOTP",
-  "  dial vault    add <title> <password | --value-env VAR | --value-file F|-> [--user U] [--url URL] [--totp S | --totp-env VAR | --totp-file F]",
-  "  dial totp     <secret | --value-env VAR | --value-file F|->  Compute live 6-8 digit RFC 6238 TOTP",
-  "  dial gen      [length] [--no-symbols] [--hex]      Generate CSPRNG password or hex key",
+  "  dial vault    list|search|add|update|get|rm ...    Personal Passwords + 2FA TOTP",
+  "  dial vault    add <title> [password | --value-env VAR | --value-file F|-] [--user U] [--url URL] [--folder F] [--totp S]",
+  "  dial totp     <secret | --value-env VAR | --value-file F|-> [-c|--copy]  Compute live 6-8 digit RFC 6238 TOTP",
+  "  dial gen      [length] [--no-symbols] [--hex] [-c|--copy]  Generate CSPRNG password or hex key",
   "  dial token    create [--subject S] [--shared-subject] [--policies P] [--ttl SECS] | list | revoke <id>",
-  "  dial audit    [--verify [--state PATH]] [--limit N]",
+  "  dial audit    [--verify [--state PATH]] [--limit N] [--before-id ID]",
+  "  dial version                                      Print the dial version",
   "  dial self-update [VERSION] [--check] [--force]   Upgrade this dial binary to the latest release",
   "  dial completions <bash|zsh|fish>                 Print shell tab-completion script",
 ]
@@ -191,10 +210,12 @@ fn print_usage() {
   console.println("Usage:")
   for line in usage_lines { console.println("{}", line) }
   console.println("")
+  console.println("Run `dial <command> --help` for detailed flags and examples for any command.")
   console.println("Dev mode: `dial server --dev` starts an auto-unsealed vault and enables the Web UI at /ui (pass --no-ui to disable).")
   console.println("Global flags: --server URL (DIAL_ADDR), --token TOK (DIAL_TOKEN), --cacert PEM (DIAL_CACERT), -h/--help, -V/--version.")
   console.println("Secret values can stay out of the process arguments: --value-env VAR reads a variable,")
-  console.println("--value-file F reads a file and --value-file - reads stdin (one trailing newline is dropped).")
+  console.println("--value-file F reads a file, --value-file - reads stdin (one trailing newline is dropped),")
+  console.println("or omit the value on an interactive terminal for a hidden-echo prompt.")
 }
 
 // True when the arguments ask for help (`--help` or `-h` before any `--`), so a subcommand prints
@@ -203,40 +224,88 @@ fn wants_help(args: []const str) bool {
   return kit.has_flag(args, "--help") || kit.has_flag(args, "-h")
 }
 
-// Prints the usage line(s) of one command; returns false when the command is unknown.
+// Detailed per-command help text; returns "" when `cmd` is unknown.
+fn command_help_text(cmd: str) str {
+  if cmd == "server" {
+    return "Start the Dial secrets manager, Transit KMS, Internal PKI CA, and Web UI server.\n\nUsage:\n  dial server [flags]\n\nFlags:\n  --port N                   TCP port to listen on (default: 8200)\n  --bind ADDR                IPv4 bind address (default: 127.0.0.1)\n  --state PATH               SQLite vault database path or :memory: (default: .dial/vault.db)\n  --dev                      Auto-unsealed dev mode with Web UI enabled (default root token: dial-dev-root)\n  --ui                       Enable the embedded Web UI at /ui\n  --no-ui                    Disable the Web UI (even in --dev mode)\n  --root-token TOK           Initial root bearer token (or DIAL_ROOT_TOKEN env)\n  --audit-webhook URL        HTTP webhook URL for signed audit events (or DIAL_AUDIT_WEBHOOK env)\n  --auto-unseal-keyfile PATH Auto-unseal using a local 0600 keyfile (or DIAL_AUTO_UNSEAL_KEYFILE)\n  --auto-unseal-tpm          Auto-unseal using a TPM 2.0 device (or DIAL_AUTO_UNSEAL_TPM=1)\n  --tpm-handle HEX           TPM persistent handle (default: 0x81000001, or DIAL_TPM_HANDLE)\n\nExamples:\n  dial server --dev\n  dial server --bind 0.0.0.0 --port 8200 --state /var/lib/dial/vault.db --ui\n  dial server --state /var/lib/dial/vault.db --auto-unseal-keyfile /etc/dial/unseal.key"
+  }
+  if cmd == "init" {
+    return "Initialize a new Dial vault with Shamir secret-sharing recovery shares.\n\nUsage:\n  dial init [--shares N] [--threshold K] [--server URL]\n\nFlags:\n  --shares N       Total Shamir key shares to generate, 1-255 (default: 5)\n  --threshold K    Minimum shares required to unseal (default: min(3, shares))\n  --server URL     Dial server address (default: DIAL_ADDR or http://127.0.0.1:8200)\n  --cacert PEM     Custom CA certificate bundle (or DIAL_CACERT)\n\nExamples:\n  dial init\n  dial init --shares 5 --threshold 3"
+  }
+  if cmd == "unseal" {
+    return "Submit a Shamir recovery share to unseal a sealed Dial vault.\n\nUsage:\n  dial unseal <share | --value-env VAR | --value-file F|-> [--server URL]\n\nFlags:\n  --value-env VAR  Read the share from environment variable VAR\n  --value-file F   Read the share from file F (or '-' for stdin)\n  --server URL     Dial server address (default: DIAL_ADDR or http://127.0.0.1:8200)\n  --cacert PEM     Custom CA certificate bundle (or DIAL_CACERT)\n\nExamples:\n  dial unseal --value-env SHARE_1\n  printf '%s\\n' \"$SHARE\" | dial unseal --value-file -"
+  }
+  if cmd == "seal" {
+    return "Seal the Dial vault immediately and zero the master key in memory.\n\nUsage:\n  dial seal [--server URL] [--token TOK]\n\nFlags:\n  --server URL     Dial server address (default: DIAL_ADDR or http://127.0.0.1:8200)\n  --token TOK      Admin bearer token (default: DIAL_TOKEN)\n  --cacert PEM     Custom CA certificate bundle (or DIAL_CACERT)\n\nExamples:\n  dial seal"
+  }
+  if cmd == "status" {
+    return "Show vault initialization, seal state, unseal progress, and server health.\n\nUsage:\n  dial status [--server URL]\n\nFlags:\n  --server URL     Dial server address (default: DIAL_ADDR or http://127.0.0.1:8200)\n  --cacert PEM     Custom CA certificate bundle (or DIAL_CACERT)\n\nExamples:\n  dial status\n  dial status --server https://vault.internal:8200"
+  }
+  if cmd == "kv" {
+    return "Manage versioned KV v2 application secrets.\n\nUsage:\n  dial kv set      <ns/path> [value | --value-env VAR | --value-file F|-] [--ttl SECS]\n  dial kv get      <ns/path> [--version N] [-c|--copy] [--json | --table]\n  dial kv list     [namespace | --ns NS] [--json | --table]\n  dial kv versions <ns/path> [--json | --table]\n  dial kv rm       <ns/path> [--json | --table]\n\nFlags:\n  --ttl SECS       Optional expiry in seconds (0 = permanent)\n  --version N      Read a specific version on `kv get` (0 = latest)\n  --ns NS          Filter `kv list` to one namespace\n  -c, --copy       Copy `kv get` secret directly to clipboard (auto-clears in 30s)\n  --value-env VAR  Read secret value from environment variable VAR\n  --value-file F   Read secret value from file F (or '-' for stdin)\n  --json           Force JSON output\n  --table          Force human-readable table/detail output\n  --server URL     Dial server address (or DIAL_ADDR)\n  --token TOK      Bearer token (or DIAL_TOKEN)\n\nNotes:\n  Omitting the value on `dial kv set` at an interactive terminal prompts with echo hidden.\n\nExamples:\n  dial kv set prod/db_url --value-env DATABASE_URL --ttl 86400\n  dial kv get prod/db_url -c\n  dial kv list prod --table\n  dial kv versions prod/db_url"
+  }
+  if cmd == "run" {
+    return "Inject KV namespace secrets or a SOPS-encrypted .dcf file into a child process environment.\n\nUsage:\n  dial run [--ns NS | --file FILE.dcf [--key HEX | --key-file PATH]] [--pass-token] -- <cmd...>\n\nFlags:\n  --ns NS          Inject all secrets from KV namespace NS (default: default)\n  --file FILE.dcf  Decrypt and inject values from a local .dcf file instead of the server\n  --key HEX        64-hex-char decryption key for --file (or DIAL_KEY)\n  --key-file PATH  Path to file containing 64-hex-char key (or DIAL_KEY_FILE)\n  --pass-token     Keep DIAL_TOKEN / DOOR_TOKEN in the child environment (stripped by default)\n  --server URL     Dial server address (or DIAL_ADDR)\n  --token TOK      Bearer token (or DIAL_TOKEN)\n\nExamples:\n  dial run --ns prod -- ./my-server\n  dial run --file secrets.dcf --key-file ~/.dial.key -- env"
+  }
+  if cmd == "encrypt" {
+    return "Encrypt string values in a .dcf file in-place or to stdout (SOPS style, Git-safe).\n\nUsage:\n  dial encrypt <file.dcf> [--key HEX | --key-file PATH] [-i]\n\nFlags:\n  --key HEX        64-hex-char 32-byte AEAD key (or DIAL_KEY)\n  --key-file PATH  File containing the 64-hex-char key (or DIAL_KEY_FILE)\n  -i               Update <file.dcf> in place atomically\n\nExamples:\n  dial gen --hex 32 > .dial.key\n  dial encrypt secrets.dcf --key-file .dial.key -i"
+  }
+  if cmd == "decrypt" {
+    return "Decrypt ENC[dial-v1:...] values in a .dcf file to stdout or in-place (mode 0600).\n\nUsage:\n  dial decrypt <file.dcf> [--key HEX | --key-file PATH] [-i]\n\nFlags:\n  --key HEX        64-hex-char 32-byte AEAD key (or DIAL_KEY)\n  --key-file PATH  File containing the 64-hex-char key (or DIAL_KEY_FILE)\n  -i               Decrypt <file.dcf> in place atomically with 0600 permissions\n\nExamples:\n  dial decrypt secrets.dcf --key-file .dial.key\n  DIAL_KEY_FILE=.dial.key dial decrypt secrets.dcf -i"
+  }
+  if cmd == "transit" {
+    return "Vault-compatible Transit KMS for encryption-as-a-service and Ed25519 signing.\n\nUsage:\n  dial transit list\n  dial transit create  <key> [--type chacha20-poly1305|ed25519]\n  dial transit encrypt <key> <plaintext | --value-env VAR | --value-file F|-> [--raw]\n  dial transit decrypt <key> <ciphertext | --value-env VAR | --value-file F|-> [--raw]\n  dial transit rewrap  <key> <ciphertext | --value-env VAR | --value-file F|-> [--raw]\n  dial transit rotate  <key>\n  dial transit sign    <key> <message | --value-env VAR | --value-file F|-> [--raw]\n  dial transit verify  <key> <message> <signature>\n  dial transit config  <key> --min-decryption-version N\n\nFlags:\n  --type TYPE                  Key cipher type: chacha20-poly1305 (default) or ed25519\n  --raw                        Print raw ciphertext/plaintext/signature instead of JSON\n  --min-decryption-version N   Minimum key version accepted for decryption\n  --value-env VAR              Read input payload from environment variable VAR\n  --value-file F               Read input payload from file F (or '-' for stdin)\n  --server URL / --token TOK   Dial server address and bearer token\n\nExamples:\n  dial transit create app-kek\n  dial transit encrypt app-kek \"hello\" --raw\n  dial transit rotate app-kek"
+  }
+  if cmd == "pki" {
+    return "Manage the internal Ed25519 Root CA, short-lived TLS certs, and Door access certs.\n\nUsage:\n  dial pki init        [--cn NAME] [--force]\n  dial pki ca          [--raw]\n  dial pki issue       <common_name> [--ttl SECS] [--sans a,b]\n  dial pki access-cert [--subject S] [--principal P] [--targets a,b] [--ttl SECS]\n  dial pki certs\n  dial pki revoke      <serial>\n\nFlags:\n  --cn NAME        Root CA Common Name (default: Dial Internal Root CA)\n  --force          Replace an existing Root CA\n  --raw            Print raw PEM certificate on `pki ca`\n  --ttl SECS       Certificate validity in seconds (default: 86400 for issue, 3600 for access-cert)\n  --sans LIST      Comma-separated DNS/IP SANs for `pki issue`\n  --subject S      Access cert subject (admin only for other subjects)\n  --principal P    Access cert principal (defaults to subject)\n  --targets LIST   Comma-separated target hostnames/services\n  --server URL / --token TOK   Dial server address and bearer token\n\nExamples:\n  dial pki init --cn \"Homelab Root CA\"\n  dial pki issue api.home.arpa --sans api.home.arpa,127.0.0.1 --ttl 86400\n  dial pki ca --raw > root-ca.pem"
+  }
+  if cmd == "vault" {
+    return "Manage personal encrypted logins, passwords, and live 2FA TOTP authenticators.\n\nUsage:\n  dial vault list   [--json | --table]\n  dial vault search <query> [--json | --table]\n  dial vault get    <id-or-title-query> [-c|--copy] [--json | --table]\n  dial vault add    <title> [password | --value-env VAR | --value-file F|-] [flags]\n  dial vault update <id-or-title-query> [new-password | --value-env VAR | --value-file F|-] [flags]\n  dial vault rm     <item-id> [--json | --table]\n\nFlags:\n  --title T            Update item title (`vault update`)\n  --user U             Username or email\n  --url URL            Login URL\n  --folder F           Folder name (default: General)\n  --notes N            Encrypted notes\n  --totp SECRET        Base32 TOTP secret or otpauth:// URI\n  --totp-env VAR       Read TOTP secret from environment variable VAR\n  --totp-file F        Read TOTP secret from file F (or '-' for stdin)\n  --value-env VAR      Read password from environment variable VAR\n  --value-file F       Read password from file F (or '-' for stdin)\n  --favorite           Pin item as favorite\n  --no-favorite        Unpin favorite status (`vault update`)\n  -c, --copy           Copy secret to clipboard without printing (auto-clears in 30s)\n  --json               Force JSON output\n  --table              Force human-readable table/detail output\n  --server URL / --token TOK   Dial server address and bearer token\n\nNotes:\n  Omitting the password on `dial vault add` at an interactive terminal prompts with echo hidden.\n  `dial vault get` and `update` accept an exact item ID or resolve by title/substring.\n\nExamples:\n  dial vault add \"GitHub\" --user alice --url https://github.com --favorite\n  dial vault search github\n  dial vault get GitHub -c\n  dial vault update GitHub --folder Work"
+  }
+  if cmd == "totp" {
+    return "Compute a live 6-8 digit RFC 6238 TOTP authenticator code locally.\n\nUsage:\n  dial totp <base32-secret-or-otpauth-uri | --value-env VAR | --value-file F|-> [-c|--copy]\n\nFlags:\n  -c, --copy       Copy TOTP code to clipboard without printing (auto-clears in 30s)\n  --value-env VAR  Read Base32 secret or otpauth:// URI from environment variable VAR\n  --value-file F   Read secret from file F (or '-' for stdin)\n\nExamples:\n  dial totp --value-env GITHUB_TOTP\n  dial totp --value-env GITHUB_TOTP -c"
+  }
+  if cmd == "gen" {
+    return "Generate a cryptographically secure random password or hex key.\n\nUsage:\n  dial gen [length] [--no-symbols] [--hex] [-c|--copy]\n\nFlags:\n  --no-symbols     Generate alphanumeric password without punctuation symbols\n  --hex            Generate random hex bytes instead of a password (default: 32 bytes = 64 hex chars)\n  -c, --copy       Copy generated value to clipboard without printing (auto-clears in 30s)\n\nExamples:\n  dial gen 32\n  dial gen 24 --no-symbols -c\n  dial gen --hex 32"
+  }
+  if cmd == "token" {
+    return "Create, list, and revoke path-scoped RBAC bearer tokens.\n\nUsage:\n  dial token create [--subject S] [--shared-subject] [--policies P] [--ttl SECS]\n  dial token list\n  dial token revoke <token-id>\n\nFlags:\n  --subject S        Token subject name (blank = auto-generated unique subject)\n  --shared-subject   Allow reusing an active subject (shares personal vault scope)\n  --policies P       Comma-separated policies, e.g. 'read:prod/,transit:app' (default: read,transit)\n  --ttl SECS         Token lifetime in seconds (0 = never expires)\n  --server URL / --token TOK   Dial server address and admin bearer token\n\nExamples:\n  dial token create --subject prod-app --policies 'read:prod/' --ttl 86400\n  dial token list\n  dial token revoke tok_abc123"
+  }
+  if cmd == "audit" {
+    return "Inspect or verify the HMAC-SHA256 tamper-evident audit hash chain.\n\nUsage:\n  dial audit [--limit N] [--before-id ID]\n  dial audit --verify [--state PATH]\n\nFlags:\n  --verify         Verify integrity of the entire audit hash chain\n  --state PATH     Verify an offline SQLite vault database read-only (requires --verify)\n  --limit N        Maximum audit entries to fetch (default: 100)\n  --before-id ID   Paginate audit entries older than entry ID\n  --server URL / --token TOK   Dial server address and bearer token\n\nExamples:\n  dial audit --limit 50\n  dial audit --verify\n  dial audit --verify --state /var/lib/dial/vault.db"
+  }
+  if cmd == "version" {
+    return "Print the installed dial version.\n\nUsage:\n  dial version\n  dial --version\n  dial -V"
+  }
+  if cmd == "self-update" {
+    return "Upgrade this dial binary to the latest signed release from GitHub.\n\nUsage:\n  dial self-update [VERSION] [--check] [--force]\n\nFlags:\n  --check          Check whether a newer version is available without installing\n  --force          Force install (required when downgrading across vault format versions)"
+  }
+  if cmd == "completions" {
+    return "Print a shell tab-completion script for bash, zsh, or fish.\n\nUsage:\n  dial completions <bash|zsh|fish>\n\nExamples:\n  eval \"$(dial completions bash)\"\n  dial completions zsh > \"${fpath[1]}/_dial\""
+  }
+  if cmd == "help" {
+    return "Show help for dial or any subcommand.\n\nUsage:\n  dial help [command]\n  dial <command> --help"
+  }
+  return ""
+}
+
+// Prints detailed help for one command; returns false when the command is unknown.
 fn print_command_usage(cmd: str) bool {
-  found := false
-  for line in usage_lines {
-    // "  dial NAME  args..." -> NAME
-    rest := line[7..]
-    end: usize = 0
-    for end < rest.len && rest[end] != ' ' { end += 1 }
-    if rest[..end] == cmd {
-      if !found { console.println("Usage:") }
-      console.println("{}", line)
-      found = true
-    }
-  }
-  if found && cmd == "server" {
-    console.println("")
-    console.println("--dev starts an auto-unsealed local vault and enables the Web UI at /ui (pass --no-ui to disable).")
-  }
-  if found && (cmd == "kv" || cmd == "transit" || cmd == "vault" || cmd == "unseal" || cmd == "totp") {
-    console.println("")
-    console.println("--value-env VAR reads the secret from a variable, --value-file F from a file, --value-file - from stdin.")
-  }
-  return found
+  txt := command_help_text(cmd)
+  if txt.len == 0 { return false }
+  console.println("{}", txt)
+  return true
 }
 
 // Value-taking flags the dial CLI parses (matching either `--flag VAL` or `--flag=VAL`).
 fn is_value_flag(a: str) bool {
   name := strings.cut(a, "=").before
   if core.is_secret_input_flag(name) { return true }
-  known: [25]str = [
+  known: [28]str = [
     "--server", "--token", "--cacert", "--ttl", "--user", "--url", "--totp", "--type",
     "--version", "--ns", "--key", "--key-file", "--file", "--cn", "--sans", "--subject",
     "--principal", "--targets", "--policies", "--state", "--limit", "--before-id",
-    "--shares", "--threshold", "--min-decryption-version",
+    "--shares", "--threshold", "--min-decryption-version", "--folder", "--notes", "--title",
   ]
   for k in known {
     if name == k { return true }
@@ -246,9 +315,10 @@ fn is_value_flag(a: str) bool {
 
 // Boolean flags the dial CLI parses.
 fn is_bool_flag(a: str) bool {
-  known: [11]str = [
-    "--json", "--raw", "--force", "--no-symbols", "--hex", "-i",
-    "--shared-subject", "--verify", "--pass-token", "--favorite", "--check",
+  known: [15]str = [
+    "--json", "--table", "--raw", "--force", "--no-symbols", "--hex", "-i",
+    "-c", "--copy", "--shared-subject", "--verify", "--pass-token", "--favorite",
+    "--no-favorite", "--check",
   ]
   for k in known {
     if a == k { return true }
@@ -322,13 +392,13 @@ fn cmd_completions(args: []const str) i32 {
     .{ name: "version", desc: "Show dial version" },
     .{ name: "help", desc: "Show help for dial or a subcommand" },
   ]
-  flags: [47]str = [
+  flags: [57]str = [
     "--server", "--token", "--cacert", "--port", "--bind", "--dev", "--state", "--ui", "--no-ui",
     "--root-token", "--audit-webhook", "--auto-unseal-keyfile", "--auto-unseal-tpm", "--tpm-handle",
-    "--shares", "--threshold", "--ns", "--ttl", "--json", "--raw", "--file", "--key", "--key-file", "-i",
-    "--value-env", "--value-file", "--totp", "--totp-env", "--totp-file", "--type", "--cn", "--sans",
-    "--principal", "--targets", "--force", "--user", "--url", "--no-symbols", "--hex", "--subject",
-    "--shared-subject", "--policies", "--verify", "--limit", "--check", "--pass-token",
+    "--shares", "--threshold", "--ns", "--ttl", "--json", "--table", "--raw", "--file", "--key", "--key-file", "-i",
+    "-c", "--copy", "--version", "--value-env", "--value-file", "--totp", "--totp-env", "--totp-file", "--type", "--cn", "--sans",
+    "--principal", "--targets", "--force", "--user", "--url", "--folder", "--notes", "--title", "--favorite", "--no-favorite",
+    "--no-symbols", "--hex", "--subject", "--shared-subject", "--policies", "--verify", "--limit", "--before-id", "--check", "--pass-token",
     "--min-decryption-version",
   ]
   spec := kit.CompletionSpec{

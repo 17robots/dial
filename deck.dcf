@@ -29,7 +29,7 @@ recipes {
 
   test {
     doc = "Run unit tests"
-    sh = "{{dyn}} test core"
+    sh = "{{dyn}} test core && {{dyn}} test cli"
   }
 
   build {

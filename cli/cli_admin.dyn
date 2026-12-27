@@ -360,7 +360,13 @@ fn cmd_transit(args: []const str) i32 {
       console.println("{}", resp.body)
       return exit_code(resp.ok)
     }
-    console.eprintln("error: unknown transit command '{}'; usage: dial transit list|create|encrypt|decrypt|rotate|rewrap|sign|verify|config ...", sub)
+    tr_subs: [9]str = ["list", "create", "encrypt", "decrypt", "rotate", "rewrap", "sign", "verify", "config"]
+    sugg := suggest_command(sub, tr_subs[..])
+    if sugg.len > 0 {
+      console.eprintln("error: unknown transit command '{}' — did you mean '{}'?", sub, sugg)
+    } else {
+      console.eprintln("error: unknown transit command '{}'; usage: dial transit list|create|encrypt|decrypt|rotate|rewrap|sign|verify|config ...", sub)
+    }
     return 2
   }
 }
@@ -497,7 +503,13 @@ fn cmd_pki(args: []const str) i32 {
       console.println("{}", resp.body)
       return exit_code(resp.ok)
     }
-    console.eprintln("error: unknown pki command '{}'; usage: dial pki init|ca|issue|access-cert|certs|revoke ...", sub)
+    pki_subs: [6]str = ["init", "ca", "issue", "access-cert", "certs", "revoke"]
+    sugg := suggest_command(sub, pki_subs[..])
+    if sugg.len > 0 {
+      console.eprintln("error: unknown pki command '{}' — did you mean '{}'?", sub, sugg)
+    } else {
+      console.eprintln("error: unknown pki command '{}'; usage: dial pki init|ca|issue|access-cert|certs|revoke ...", sub)
+    }
     return 2
   }
 }
@@ -553,7 +565,13 @@ fn cmd_token(args: []const str) i32 {
       console.println("{}", resp.body)
       return exit_code(resp.ok)
     }
-    console.eprintln("error: unknown token command '{}'; usage: dial token create|list|revoke ...", sub)
+    tok_subs: [3]str = ["create", "list", "revoke"]
+    sugg := suggest_command(sub, tok_subs[..])
+    if sugg.len > 0 {
+      console.eprintln("error: unknown token command '{}' — did you mean '{}'?", sub, sugg)
+    } else {
+      console.eprintln("error: unknown token command '{}'; usage: dial token create|list|revoke ...", sub)
+    }
     return 2
   }
 }

@@ -2,7 +2,12 @@
 <html lang="en" data-app="dial">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="theme-color" content="#0b0d0f" media="(prefers-color-scheme: dark)" />
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
 <title>dial — Secrets, KMS, PKI &amp; Password Vault</title>
 <link rel="stylesheet" href="/ui/style.css" />
 <script>
@@ -47,6 +52,96 @@
   details.panel[open] > summary .panel-hint { display: none; }
   details.panel > summary .panel-esc { display: none; font-size: 11px; font-weight: 500; color: var(--k-fg-faint); }
   details.panel[open] > summary .panel-esc { display: inline-flex; align-items: center; gap: 5px; }
+
+  /* Mobile collapsible sidebar drawer (< 840px) */
+  .mobile-menu-btn { display: none; padding: 4px 8px; font-size: 16px; line-height: 1; }
+  .sidebar-backdrop { display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); z-index: 35; }
+  .sidebar-close-btn { display: none; }
+  @media (max-width: 840px) {
+    .mobile-menu-btn { display: inline-flex; }
+    .sidebar-close-btn { display: inline-flex; }
+    .sidebar-menu-btn { display: none; }
+    .shell { grid-template-columns: 1fr; }
+    .shell .sidebar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      bottom: 0;
+      width: 264px;
+      max-width: 84vw;
+      height: 100dvh;
+      z-index: 40;
+      border-right: 1px solid var(--k-line);
+      border-bottom: none;
+      transform: translateX(-100%);
+      transition: transform 0.18s ease;
+    }
+    .shell.sidebar-open .sidebar {
+      transform: translateX(0);
+      box-shadow: var(--k-shadow);
+    }
+    .shell.sidebar-open .sidebar-backdrop { display: block; }
+    .shell .nav-group { flex-direction: column; flex-wrap: nowrap; }
+    .shell .nav-item { width: 100%; }
+    .topbar { padding: 10px 14px; gap: 8px; }
+    .page-sub { display: none; }
+    main.body, .body { padding: 12px 12px 64px; gap: 12px; }
+    .totp-pill { padding: 6px 12px; font-size: 15px; }
+  }
+
+  /* Idle auto-lock control */
+  .idle-lock-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--k-fg-soft);
+    padding: 2px 2px;
+  }
+  .idle-lock-row select {
+    font-size: 11px;
+    padding: 3px 6px;
+    border-radius: 5px;
+  }
+
+  /* Clipboard auto-clear bar */
+  .clip-bar {
+    position: fixed;
+    right: 20px;
+    bottom: 64px;
+    z-index: 50;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 12px;
+    border-radius: var(--k-radius-sm);
+    border: 1px solid var(--k-accent-line);
+    background: var(--k-raised);
+    color: var(--k-fg);
+    box-shadow: var(--k-shadow);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .clip-bar.hidden { display: none; }
+
+  /* Inline QR code box for otpauth:// TOTP setup */
+  .qr-box {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .qr-svg-frame {
+    display: inline-flex;
+    padding: 8px;
+    background: #ffffff;
+    border: 1px solid var(--k-line);
+    border-radius: var(--k-radius-sm);
+  }
+  .qr-svg-frame svg { display: block; width: 148px; height: 148px; shape-rendering: crispEdges; }
+  .qr-uri { font-family: var(--k-mono); font-size: 11px; color: var(--k-fg-soft); word-break: break-all; max-width: 420px; }
+  .io-divider { border: 0; border-top: 1px solid var(--k-line); margin: 4px 0; }
 </style>
 </head>
 <body>
@@ -160,6 +255,12 @@
       </div>
     </div>
     <h2>Sign in to dial</h2>
+    <div id="login-notice" class="banner info hidden" style="margin-bottom:12px;">
+      <div>
+        <div class="banner-title">Session locked</div>
+        <div id="login-notice-msg" class="banner-sub"></div>
+      </div>
+    </div>
     <p>Enter your Dial bearer token (<code>dlt1...</code>, root token, or <code>dial-dev-root</code> in <code>--dev</code> mode). Stored in <code>sessionStorage</code> for this browser tab only.</p>
     <div class="stack">
       <label class="field">
@@ -179,14 +280,18 @@
 
 <!-- MAIN CONSOLE SHELL -->
 <div id="view-app" class="shell hidden">
-  <aside class="sidebar">
+  <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+  <aside class="sidebar mobile-open" data-mobile-nav="ready">
     <div>
       <div class="brand-row">
         <div class="brand-left">
           <span class="brand-mark">di</span>
           <span>dial</span>
         </div>
-        <span class="ver js-ver"></span>
+        <div class="row" style="gap:6px;">
+          <span class="ver js-ver"></span>
+          <button id="sidebar-close-btn" class="btn xs ghost sidebar-close-btn" type="button" aria-label="Close navigation menu">✕</button>
+        </div>
       </div>
       <div class="sb-status">
         <span id="sb-seal" class="badge ok">UNSEALED</span>
@@ -228,6 +333,16 @@
         <button type="button" data-theme-pick="light">Light</button>
         <button type="button" data-theme-pick="warm">Warm</button>
       </div>
+      <label class="idle-lock-row">
+        <span>Auto-lock</span>
+        <select id="idle-lock-select" aria-label="Idle auto-lock timeout">
+          <option value="5">5 min</option>
+          <option value="15" selected>15 min</option>
+          <option value="30">30 min</option>
+          <option value="60">60 min</option>
+          <option value="0">Off</option>
+        </select>
+      </label>
       <div class="user-box">
         <span id="sb-user-line" class="sb-user-line" title="">—</span>
         <button id="sb-logout" class="btn xs ghost" type="button">Sign out</button>
@@ -239,6 +354,7 @@
     <header class="topbar">
       <div class="topbar-head">
         <div class="topbar-title">
+          <button id="mobile-menu-btn" class="btn sm ghost mobile-menu-btn" type="button" aria-label="Toggle navigation menu" aria-expanded="false">☰</button>
           <h1 id="page-title">Passwords &amp; 2FA</h1>
         </div>
         <span id="page-subtitle" class="page-sub">Personal logins and live 2FA codes, encrypted in your vault</span>
@@ -298,6 +414,16 @@
                 <input id="v-notes" type="text" placeholder="Recovery hints, account notes..." />
               </label>
             </div>
+            <div id="v-totp-qr-wrap" class="hidden">
+              <div class="nav-label" style="padding:2px 0 6px;">2FA Authenticator QR Preview</div>
+              <div class="qr-box">
+                <div id="v-totp-qr-svg" class="qr-svg-frame"></div>
+                <div class="row">
+                  <button id="v-totp-copy-uri" class="btn xs soft" type="button">Copy otpauth:// URI</button>
+                  <span id="v-totp-uri-text" class="qr-uri"></span>
+                </div>
+              </div>
+            </div>
             <div class="row" style="justify-content:space-between;">
               <label class="check-lbl">
                 <input id="v-fav" type="checkbox" />
@@ -307,6 +433,44 @@
               <div class="row">
                 <button id="v-cancel-edit" class="btn sm ghost hidden" type="button">Cancel Edit</button>
                 <button id="v-save-btn" class="btn primary" type="button">Save Item</button>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="panel" data-closable id="panel-vault-io">
+          <summary>
+            <span class="panel-title">Import / Export Vault</span>
+            <span class="panel-hint">Backup or migrate personal logins as JSON or CSV</span>
+            <span class="panel-esc"><span class="kbd-hint">Esc</span> to close</span>
+          </summary>
+          <div class="card-bd stack">
+            <div class="row" style="justify-content:space-between;">
+              <div>
+                <div style="font-weight:600;font-size:13px;">Export Personal Vault</div>
+                <div class="faint">Exports decrypted titles, usernames, passwords, URLs, 2FA secrets, folders, and notes.</div>
+              </div>
+              <div class="row">
+                <button id="btn-vault-export-json" class="btn sm soft" type="button">Export JSON</button>
+                <button id="btn-vault-export-csv" class="btn sm" type="button">Export CSV</button>
+              </div>
+            </div>
+            <hr class="io-divider" />
+            <div class="stack">
+              <div class="row" style="justify-content:space-between;">
+                <div>
+                  <div style="font-weight:600;font-size:13px;">Import from JSON or CSV</div>
+                  <div class="faint">Supports standard columns/fields: <code>title</code>, <code>username</code>, <code>password</code>, <code>url</code>, <code>totp</code>, <code>folder</code>, <code>notes</code>, <code>favorite</code>.</div>
+                </div>
+                <input id="v-import-file" type="file" accept=".json,.csv,application/json,text/csv" style="font-size:12px;" />
+              </div>
+              <textarea id="v-import-text" placeholder="Paste JSON (array or {items:[...]}) or CSV with header row (title,username,password,url,totp,notes)..."></textarea>
+              <div class="row" style="justify-content:space-between;">
+                <div id="v-import-status" class="faint"></div>
+                <div class="row">
+                  <button id="btn-vault-import-clear" class="btn sm ghost" type="button">Clear</button>
+                  <button id="btn-vault-import-run" class="btn sm primary" type="button">Import Items</button>
+                </div>
               </div>
             </div>
           </div>
@@ -847,8 +1011,13 @@
   </div>
 </div>
 
+<div id="clip-bar" class="clip-bar hidden" role="status" aria-live="polite">
+  <span id="clip-bar-text">Clipboard clears in 30s</span>
+  <button id="clip-bar-now" class="btn xs soft" type="button">Clear now</button>
+</div>
 <div id="toast" class="toast hidden"></div>
 
+<script>document.querySelectorAll(".sidebar").forEach(function (sb) { sb._kitMobileNavBound = true; });</script>
 <script src="/ui/console.js"></script>
 <script>
 (function () {
@@ -887,6 +1056,12 @@
   let currentTab = "vault";
   let totpTickTimer = null;
   let totpSyncTimer = null;
+  let idleCheckTimer = null;
+  let lastActivityAt = Date.now();
+  let idleLockMins = 15;
+  let clipClearDeadline = 0;
+  let clipTickTimer = null;
+  const CLIP_CLEAR_SECS = 30;
 
   /* --- Helpers --- */
   function $(id) { return document.getElementById(id); }
@@ -894,6 +1069,395 @@
   const esc = KitUI.esc;
   const toast = KitUI.toast;
   const copyText = KitUI.copyText;
+
+  /* --- Clipboard Auto-Clear (30s countdown) --- */
+  function stopClipCountdown() {
+    clipClearDeadline = 0;
+    if (clipTickTimer) { clearInterval(clipTickTimer); clipTickTimer = null; }
+    const bar = $("clip-bar");
+    if (bar) bar.classList.add("hidden");
+  }
+
+  async function clearClipboardNow(quiet) {
+    stopClipCountdown();
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText("");
+        if (!quiet) toast("Clipboard cleared");
+      }
+    } catch (_) {
+      // Ignore focus/permission errors when the tab is backgrounded.
+    }
+  }
+
+  function updateClipBar() {
+    const rem = Math.ceil((clipClearDeadline - Date.now()) / 1000);
+    if (rem <= 0) {
+      clearClipboardNow(false);
+      return;
+    }
+    const txt = $("clip-bar-text");
+    if (txt) txt.textContent = "Clipboard clears in " + rem + "s";
+  }
+
+  async function copySecret(text, label) {
+    const ok = await copyText(text, label ? (label + " (clears in " + CLIP_CLEAR_SECS + "s)") : ("secret (clears in " + CLIP_CLEAR_SECS + "s)"));
+    if (!ok) return false;
+    clipClearDeadline = Date.now() + CLIP_CLEAR_SECS * 1000;
+    const bar = $("clip-bar");
+    if (bar) bar.classList.remove("hidden");
+    updateClipBar();
+    if (clipTickTimer) clearInterval(clipTickTimer);
+    clipTickTimer = setInterval(updateClipBar, 1000);
+    return true;
+  }
+
+  /* --- Idle Auto-Lock --- */
+  function loadIdleLockMins() {
+    try {
+      const raw = localStorage.getItem("dial_idle_lock_mins");
+      if (raw !== null) {
+        const n = parseInt(raw, 10);
+        if (!isNaN(n) && n >= 0 && n <= 1440) return n;
+      }
+    } catch (_) {}
+    return 15;
+  }
+
+  function setIdleLockMins(mins) {
+    idleLockMins = mins;
+    try { localStorage.setItem("dial_idle_lock_mins", String(mins)); } catch (_) {}
+    const sel = $("idle-lock-select");
+    if (sel) sel.value = String(mins);
+  }
+
+  function recordActivity() {
+    const now = Date.now();
+    if (now - lastActivityAt > 1000) lastActivityAt = now;
+  }
+
+  function lockForInactivity() {
+    if (!token) return;
+    const mins = idleLockMins;
+    logout("Locked after " + mins + " minutes of inactivity. Sign in again to unlock.");
+  }
+
+  function checkIdleLock() {
+    if (!token || idleLockMins <= 0) return;
+    if (Date.now() - lastActivityAt >= idleLockMins * 60 * 1000) {
+      lockForInactivity();
+    }
+  }
+
+  /* --- Mobile Sidebar Drawer --- */
+  function setSidebarOpen(open) {
+    const app = $("view-app");
+    if (!app) return;
+    app.classList.toggle("sidebar-open", !!open);
+    const btn = $("mobile-menu-btn");
+    if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  /* --- Pure-JS ISO/IEC 18004 QR Code SVG Generator (Byte Mode, EC-L, V1-V10) --- */
+  const QR_CAP_L = [0, 17, 32, 53, 78, 106, 134, 154, 192, 230, 271];
+  const QR_EC_L = [
+    null,
+    [26, 7, 1, 19, 0, 0],
+    [44, 10, 1, 34, 0, 0],
+    [70, 15, 1, 55, 0, 0],
+    [100, 20, 1, 80, 0, 0],
+    [134, 26, 1, 108, 0, 0],
+    [172, 18, 2, 68, 0, 0],
+    [196, 20, 2, 78, 0, 0],
+    [242, 24, 2, 97, 0, 0],
+    [292, 30, 2, 116, 0, 0],
+    [346, 18, 2, 68, 2, 69],
+  ];
+  const QR_ALIGN = [
+    [], [], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34],
+    [6, 22, 38], [6, 24, 42], [6, 26, 46], [6, 28, 50],
+  ];
+  const QR_VER_BITS = [0, 0, 0, 0, 0, 0, 0, 0x07c94, 0x085bc, 0x09a99, 0x0a4d3];
+  const QR_FMT_L = [0x77c4, 0x72f3, 0x7daa, 0x789d, 0x662f, 0x6318, 0x6c41, 0x6976];
+
+  function qrGfMul(a, b) {
+    let r = 0;
+    for (let i = 0; i < 8; i++) {
+      if (b & 1) r ^= a;
+      const hi = a & 0x80;
+      a = (a << 1) & 0xff;
+      if (hi) a ^= 0x1d;
+      b >>= 1;
+    }
+    return r;
+  }
+
+  function qrRsEncode(data, ecLen) {
+    let gen = [1];
+    let root = 1;
+    for (let i = 0; i < ecLen; i++) {
+      const next = new Array(gen.length + 1).fill(0);
+      for (let j = 0; j < gen.length; j++) {
+        next[j] ^= gen[j];
+        next[j + 1] ^= qrGfMul(gen[j], root);
+      }
+      gen = next;
+      root = qrGfMul(root, 2);
+    }
+    const rem = new Uint8Array(ecLen);
+    for (let i = 0; i < data.length; i++) {
+      const factor = data[i] ^ rem[0];
+      for (let j = 0; j < ecLen - 1; j++) rem[j] = rem[j + 1];
+      rem[ecLen - 1] = 0;
+      if (factor !== 0) {
+        for (let j = 0; j < ecLen; j++) rem[j] ^= qrGfMul(gen[j + 1], factor);
+      }
+    }
+    return rem;
+  }
+
+  function qrBuildMatrix(text) {
+    const bytes = new TextEncoder().encode(text);
+    let ver = 1;
+    while (ver <= 10 && bytes.length > QR_CAP_L[ver]) ver++;
+    if (ver > 10) return null;
+    const spec = QR_EC_L[ver];
+    const ecLen = spec[1], g1B = spec[2], g1D = spec[3], g2B = spec[4], g2D = spec[5];
+    const totalData = g1B * g1D + g2B * g2D;
+
+    const bits = [];
+    function pushBits(val, len) {
+      for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1);
+    }
+    pushBits(4, 4);
+    pushBits(bytes.length, ver <= 9 ? 8 : 16);
+    for (let i = 0; i < bytes.length; i++) pushBits(bytes[i], 8);
+    const maxBits = totalData * 8;
+    for (let i = 0; i < 4 && bits.length < maxBits; i++) bits.push(0);
+    while (bits.length % 8 !== 0) bits.push(0);
+    const cw = [];
+    for (let i = 0; i < bits.length; i += 8) {
+      let b = 0;
+      for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
+      cw.push(b);
+    }
+    let pad = 0;
+    while (cw.length < totalData) cw.push(pad++ % 2 === 0 ? 0xec : 0x11);
+
+    const blocks = [];
+    const ecs = [];
+    let off = 0;
+    for (let i = 0; i < g1B; i++) {
+      const blk = cw.slice(off, off + g1D); off += g1D;
+      blocks.push(blk); ecs.push(qrRsEncode(blk, ecLen));
+    }
+    for (let i = 0; i < g2B; i++) {
+      const blk = cw.slice(off, off + g2D); off += g2D;
+      blocks.push(blk); ecs.push(qrRsEncode(blk, ecLen));
+    }
+    const finalCw = [];
+    const maxD = Math.max(g1D, g2D);
+    for (let i = 0; i < maxD; i++) {
+      for (let b = 0; b < blocks.length; b++) if (i < blocks[b].length) finalCw.push(blocks[b][i]);
+    }
+    for (let i = 0; i < ecLen; i++) {
+      for (let b = 0; b < ecs.length; b++) finalCw.push(ecs[b][i]);
+    }
+
+    const size = ver * 4 + 17;
+    const mat = [];
+    const isFunc = [];
+    for (let i = 0; i < size; i++) {
+      mat.push(new Uint8Array(size));
+      isFunc.push(new Uint8Array(size));
+    }
+    function setMod(r, c, dark) { mat[r][c] = dark ? 1 : 0; isFunc[r][c] = 1; }
+    function drawFinder(r0, c0) {
+      for (let dr = -1; dr <= 7; dr++) {
+        for (let dc = -1; dc <= 7; dc++) {
+          const r = r0 + dr, c = c0 + dc;
+          if (r < 0 || r >= size || c < 0 || c >= size) continue;
+          const dark = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6 &&
+            (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+          setMod(r, c, dark);
+        }
+      }
+    }
+    drawFinder(0, 0);
+    drawFinder(0, size - 7);
+    drawFinder(size - 7, 0);
+
+    const pos = QR_ALIGN[ver];
+    for (let i = 0; i < pos.length; i++) {
+      for (let j = 0; j < pos.length; j++) {
+        const r0 = pos[i], c0 = pos[j];
+        if (isFunc[r0][c0]) continue;
+        for (let dr = -2; dr <= 2; dr++) {
+          for (let dc = -2; dc <= 2; dc++) {
+            setMod(r0 + dr, c0 + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+          }
+        }
+      }
+    }
+    for (let i = 8; i < size - 8; i++) {
+      if (!isFunc[6][i]) setMod(6, i, i % 2 === 0);
+      if (!isFunc[i][6]) setMod(i, 6, i % 2 === 0);
+    }
+    setMod(size - 8, 8, true);
+    for (let i = 0; i < 9; i++) {
+      if (!isFunc[8][i]) isFunc[8][i] = 1;
+      if (!isFunc[i][8]) isFunc[i][8] = 1;
+    }
+    for (let i = 0; i < 8; i++) {
+      isFunc[8][size - 1 - i] = 1;
+      isFunc[size - 1 - i][8] = 1;
+    }
+    if (ver >= 7) {
+      const vb = QR_VER_BITS[ver];
+      for (let i = 0; i < 18; i++) {
+        const dark = ((vb >> i) & 1) !== 0;
+        const r = Math.floor(i / 3), c = size - 11 + (i % 3);
+        setMod(r, c, dark);
+        setMod(c, r, dark);
+      }
+    }
+
+    let bitIdx = 0;
+    let upward = true;
+    for (let right = size - 1; right >= 1; right -= 2) {
+      if (right === 6) right = 5;
+      for (let step = 0; step < size; step++) {
+        const r = upward ? (size - 1 - step) : step;
+        for (let dx = 0; dx < 2; dx++) {
+          const c = right - dx;
+          if (isFunc[r][c]) continue;
+          let dark = false;
+          if (bitIdx < finalCw.length * 8) {
+            dark = ((finalCw[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1) !== 0;
+            bitIdx++;
+          }
+          mat[r][c] = dark ? 1 : 0;
+        }
+      }
+      upward = !upward;
+    }
+
+    const maskFns = [
+      function (r, c) { return (r + c) % 2 === 0; },
+      function (r, c) { return r % 2 === 0; },
+      function (r, c) { return c % 3 === 0; },
+      function (r, c) { return (r + c) % 3 === 0; },
+      function (r, c) { return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0; },
+      function (r, c) { return ((r * c) % 2) + ((r * c) % 3) === 0; },
+      function (r, c) { return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0; },
+      function (r, c) { return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0; },
+    ];
+    function writeFormat(m, maskId) {
+      const f = QR_FMT_L[maskId];
+      for (let i = 0; i < 6; i++) m[8][i] = (f >> (14 - i)) & 1;
+      m[8][7] = (f >> 8) & 1;
+      m[8][8] = (f >> 7) & 1;
+      m[7][8] = (f >> 6) & 1;
+      for (let i = 0; i < 6; i++) m[5 - i][8] = (f >> (5 - i)) & 1;
+      for (let i = 0; i < 8; i++) m[8][size - 1 - i] = (f >> i) & 1;
+      for (let i = 0; i < 7; i++) m[size - 1 - i][8] = (f >> (14 - i)) & 1;
+    }
+    function scoreMat(m) {
+      let sc = 0;
+      for (let r = 0; r < size; r++) {
+        let run = 1;
+        for (let c = 1; c < size; c++) {
+          if (m[r][c] === m[r][c - 1]) { run++; if (run === 5) sc += 3; else if (run > 5) sc += 1; }
+          else run = 1;
+        }
+      }
+      for (let c = 0; c < size; c++) {
+        let run = 1;
+        for (let r = 1; r < size; r++) {
+          if (m[r][c] === m[r - 1][c]) { run++; if (run === 5) sc += 3; else if (run > 5) sc += 1; }
+          else run = 1;
+        }
+      }
+      for (let r = 0; r < size - 1; r++) {
+        for (let c = 0; c < size - 1; c++) {
+          const s = m[r][c] + m[r][c + 1] + m[r + 1][c] + m[r + 1][c + 1];
+          if (s === 0 || s === 4) sc += 3;
+        }
+      }
+      let dark = 0;
+      for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) dark += m[r][c];
+      const pct = Math.abs(Math.floor((dark * 100) / (size * size)) - 50);
+      return sc + Math.floor(pct / 5) * 10;
+    }
+
+    let bestMat = null;
+    let bestScore = 1e9;
+    for (let mId = 0; mId < 8; mId++) {
+      const copy = mat.map(function (row) { return row.slice(); });
+      const fn = maskFns[mId];
+      for (let r = 0; r < size; r++) {
+        for (let c = 0; c < size; c++) {
+          if (!isFunc[r][c] && fn(r, c)) copy[r][c] ^= 1;
+        }
+      }
+      writeFormat(copy, mId);
+      const sc = scoreMat(copy);
+      if (sc < bestScore) { bestScore = sc; bestMat = copy; }
+    }
+    return bestMat;
+  }
+
+  function qrToSvg(text) {
+    const mat = qrBuildMatrix(text);
+    if (!mat) return "";
+    const n = mat.length;
+    const quiet = 2;
+    const vb = n + quiet * 2;
+    let d = "";
+    for (let r = 0; r < n; r++) {
+      let c = 0;
+      while (c < n) {
+        if (!mat[r][c]) { c++; continue; }
+        let run = 1;
+        while (c + run < n && mat[r][c + run]) run++;
+        d += "M" + (c + quiet) + " " + (r + quiet) + "h" + run + "v1h-" + run + "z";
+        c += run;
+      }
+    }
+    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + vb + " " + vb + '" role="img" aria-label="2FA TOTP QR code">' +
+      '<rect width="' + vb + '" height="' + vb + '" fill="#ffffff"/>' +
+      '<path d="' + d + '" fill="#000000"/></svg>';
+  }
+
+  function buildOtpauthUri(totpRaw, title, username) {
+    const raw = String(totpRaw || "").trim();
+    if (!raw) return "";
+    if (/^otpauth:\/\//i.test(raw)) return raw;
+    const clean = raw.replace(/[\s-]+/g, "").toUpperCase();
+    if (!/^[A-Z2-7]+=*$/.test(clean) || clean.length < 8) return "";
+    const issuer = String(title || "Dial").trim() || "Dial";
+    const acct = String(username || issuer).trim() || issuer;
+    return "otpauth://totp/" + encodeURIComponent(issuer) + ":" + encodeURIComponent(acct) +
+      "?secret=" + encodeURIComponent(clean) + "&issuer=" + encodeURIComponent(issuer);
+  }
+
+  function updateFormTotpQr() {
+    const wrap = $("v-totp-qr-wrap");
+    if (!wrap) return;
+    const uri = buildOtpauthUri($("v-totp").value, $("v-title").value, $("v-user").value);
+    const svg = uri ? qrToSvg(uri) : "";
+    if (!svg) {
+      wrap.classList.add("hidden");
+      $("v-totp-qr-svg").innerHTML = "";
+      $("v-totp-uri-text").textContent = "";
+      $("v-totp-copy-uri").dataset.copy = "";
+      return;
+    }
+    $("v-totp-qr-svg").innerHTML = svg;
+    $("v-totp-uri-text").textContent = uri;
+    $("v-totp-copy-uri").dataset.copy = uri;
+    wrap.classList.remove("hidden");
+  }
 
   function fmtTime(ts) {
     return ts ? KitUI.fmtDateTime(ts) : "never";
@@ -1065,6 +1629,7 @@
       }
     },
     onEscape: function () {
+      setSidebarOpen(false);
       vaultRevealedId = "";
       kvInspectedKey = "";
       $("vault-reveal-card").classList.add("hidden");
@@ -1126,6 +1691,7 @@
   function switchTab(name) {
     if (!TAB_META[name]) return;
     currentTab = name;
+    setSidebarOpen(false);
     const navs = document.querySelectorAll(".nav-item[data-tab]");
     for (let i = 0; i < navs.length; i++) {
       navs[i].classList.toggle("active", navs[i].dataset.tab === name);
@@ -1285,6 +1851,7 @@
   async function login() {
     const raw = $("inp-token").value.trim();
     $("login-err").textContent = "";
+    $("login-notice").classList.add("hidden");
     if (!raw) { $("login-err").textContent = "Enter a bearer token."; return; }
     token = raw;
     try {
@@ -1299,27 +1866,38 @@
     }
   }
 
-  function logout() {
+  function logout(lockNotice) {
     stopTimers();
+    setSidebarOpen(false);
+    if (clipClearDeadline > 0) clearClipboardNow(true);
     sessionStorage.removeItem("dial_token");
     token = "";
     selfInfo = null;
     selfIsAdmin = false;
     clearSensitiveDom();
+    if (lockNotice && typeof lockNotice === "string") {
+      $("login-notice-msg").textContent = lockNotice;
+      $("login-notice").classList.remove("hidden");
+    } else {
+      $("login-notice").classList.add("hidden");
+    }
     showView("login");
   }
 
   function stopTimers() {
     if (totpTickTimer) { clearInterval(totpTickTimer); totpTickTimer = null; }
     if (totpSyncTimer) { clearInterval(totpSyncTimer); totpSyncTimer = null; }
+    if (idleCheckTimer) { clearInterval(idleCheckTimer); idleCheckTimer = null; }
   }
 
   function enterApp() {
+    lastActivityAt = Date.now();
     showView("app");
     refreshAll();
     stopTimers();
     totpTickTimer = setInterval(tickVaultTotp, 1000);
     totpSyncTimer = setInterval(refreshVaultTotp, 15000);
+    idleCheckTimer = setInterval(checkIdleLock, 5000);
   }
 
   /* --- Tab 1: Vault & 2FA --- */
@@ -1338,6 +1916,7 @@
     $("v-totp").value = "";
     $("v-notes").value = "";
     $("v-fav").checked = false;
+    updateFormTotpQr();
   }
 
   async function saveVaultItem() {
@@ -1383,6 +1962,7 @@
       $("v-totp").value = r.totp_secret || "";
       $("v-notes").value = r.notes || "";
       $("v-fav").checked = !!(r.favorite || (meta && meta.favorite));
+      updateFormTotpQr();
       KitUI.openPanel("panel-vault-form");
     } catch (e) {
       toast("Could not load item for editing: " + e.message);
@@ -1399,6 +1979,8 @@
         : '<span class="mono">' + esc(r.url || "—") + "</span>";
       const rem = r.totp_remaining || 0;
       const totpFmt = r.totp_code ? (r.totp_code.slice(0, 3) + " " + r.totp_code.slice(3)) : "";
+      const otpUri = buildOtpauthUri(r.totp_secret, r.title, r.username);
+      const qrSvg = otpUri ? qrToSvg(otpUri) : "";
       $("vr-body").innerHTML =
         "<dt>Title</dt><dd><b>" + esc(r.title) + "</b>" +
           (r.favorite ? ' <span class="badge accent">★</span>' : "") +
@@ -1407,8 +1989,9 @@
           (r.username ? ' <button class="btn xs ghost" type="button" data-action="copy-raw" data-copy="' + esc(r.username) + '" data-label="username">Copy</button>' : "") + "</dd>" +
         "<dt>URL</dt><dd>" + urlHtml + "</dd>" +
         "<dt>Password</dt><dd><code id=\"vr-secret-val\">" + esc(r.secret || "") + "</code>" +
-          ' <button class="btn xs soft" type="button" data-action="copy-raw" data-copy="' + esc(r.secret || "") + '" data-label="password">Copy Password</button></dd>' +
-        (r.totp_code ? '<dt>2FA Code</dt><dd><button type="button" id="vr-totp-pill" class="totp-pill' + (rem <= 5 ? " expiring" : "") + '" data-action="copy-raw" data-copy="' + esc(r.totp_code) + '" data-label="2FA code"><span id="vr-totp-code">' + esc(totpFmt) + '</span><span id="vr-totp-sec" class="totp-sec" data-totp-id="' + esc(vaultRevealedId) + '">' + rem + "s</span></button></dd>" : "") +
+          ' <button class="btn xs soft" type="button" data-action="copy-secret" data-copy="' + esc(r.secret || "") + '" data-label="password">Copy Password</button></dd>' +
+        (r.totp_code ? '<dt>2FA Code</dt><dd><button type="button" id="vr-totp-pill" class="totp-pill' + (rem <= 5 ? " expiring" : "") + '" data-action="copy-secret" data-copy="' + esc(r.totp_code) + '" data-label="2FA code"><span id="vr-totp-code">' + esc(totpFmt) + '</span><span id="vr-totp-sec" class="totp-sec" data-totp-id="' + esc(vaultRevealedId) + '">' + rem + "s</span></button></dd>" : "") +
+        (qrSvg ? '<dt>2FA QR</dt><dd><div class="qr-box"><div class="qr-svg-frame">' + qrSvg + '</div><div class="row"><button class="btn xs soft" type="button" data-action="copy-secret" data-copy="' + esc(otpUri) + '" data-label="otpauth URI">Copy otpauth:// URI</button></div></div></dd>' : "") +
         (r.notes ? "<dt>Notes</dt><dd>" + esc(r.notes) + "</dd>" : "");
       $("vault-reveal-card").classList.remove("hidden");
     } catch (e) {
@@ -1419,9 +2002,178 @@
   async function copyVaultSecret(id) {
     try {
       const r = await api("GET", "/v1/vault/items/" + encodeURIComponent(id) + "/reveal");
-      copyText(r.secret || "", "password for '" + (r.title || id) + "'");
+      copySecret(r.secret || "", "password for '" + (r.title || id) + "'");
     } catch (e) {
       toast("Copy failed: " + e.message);
+    }
+  }
+
+  /* --- Personal Vault JSON / CSV Import & Export --- */
+  function csvEscape(v) {
+    const s = String(v ?? "");
+    if (/[",\r\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+    return s;
+  }
+
+  function parseCsvRows(text) {
+    const rows = [];
+    let row = [];
+    let field = "";
+    let inQuotes = false;
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (text[i + 1] === '"') { field += '"'; i += 2; continue; }
+          inQuotes = false; i++; continue;
+        }
+        field += ch; i++; continue;
+      }
+      if (ch === '"' && field.length === 0) { inQuotes = true; i++; continue; }
+      if (ch === ",") { row.push(field); field = ""; i++; continue; }
+      if (ch === "\r") {
+        row.push(field); field = ""; rows.push(row); row = [];
+        i += (text[i + 1] === "\n" ? 2 : 1); continue;
+      }
+      if (ch === "\n") { row.push(field); field = ""; rows.push(row); row = []; i++; continue; }
+      field += ch; i++;
+    }
+    if (field.length > 0 || row.length > 0) {
+      row.push(field);
+      rows.push(row);
+    }
+    return rows.filter(function (r) { return r.some(function (c) { return c.trim() !== ""; }); });
+  }
+
+  function normalizeImportItem(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const lc = {};
+    const keys = Object.keys(raw);
+    for (let i = 0; i < keys.length; i++) {
+      lc[keys[i].toLowerCase().trim()] = raw[keys[i]];
+    }
+    const title = String(lc.title || lc.name || "").trim();
+    if (!title) return null;
+    const favRaw = lc.favorite;
+    const favorite = favRaw === true || String(favRaw || "").toLowerCase().trim() === "true" || String(favRaw || "").trim() === "1" || String(favRaw || "").toLowerCase().trim() === "yes";
+    return {
+      title: title,
+      username: String(lc.username || lc.login_username || lc.user || lc.email || "").trim(),
+      secret: String(lc.password !== undefined ? lc.password : (lc.secret !== undefined ? lc.secret : (lc.login_password || ""))),
+      url: String(lc.url || lc.uri || lc.login_uri || lc.website || "").trim(),
+      totp_secret: String(lc.totp || lc.totp_secret || lc.login_totp || lc.otp || "").trim(),
+      folder: String(lc.folder || lc.group || "General").trim() || "General",
+      notes: String(lc.notes || lc.note || "").trim(),
+      favorite: favorite,
+    };
+  }
+
+  function parseVaultImportText(rawText) {
+    const trimmed = String(rawText || "").trim();
+    if (!trimmed) throw new Error("Paste JSON/CSV data or choose a file first.");
+    if (trimmed[0] === "[" || trimmed[0] === "{") {
+      const parsed = JSON.parse(trimmed);
+      const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.items) ? parsed.items : null);
+      if (!arr) throw new Error("JSON must be an array or an object with an 'items' array.");
+      return arr.map(normalizeImportItem).filter(Boolean);
+    }
+    const rows = parseCsvRows(trimmed);
+    if (rows.length < 2) throw new Error("CSV must include a header row and at least one item row.");
+    const headers = rows[0].map(function (h) { return h.trim().toLowerCase(); });
+    const out = [];
+    for (let r = 1; r < rows.length; r++) {
+      const obj = {};
+      for (let c = 0; c < headers.length; c++) {
+        obj[headers[c]] = rows[r][c] !== undefined ? rows[r][c] : "";
+      }
+      const norm = normalizeImportItem(obj);
+      if (norm) out.push(norm);
+    }
+    return out;
+  }
+
+  function exportVault(format, btn) {
+    if (!vaultItems.length) {
+      toast("No vault items to export");
+      return;
+    }
+    KitUI.confirmInline(btn, "Confirm export?", async function () {
+      try {
+        const exported = [];
+        for (let i = 0; i < vaultItems.length; i++) {
+          const meta = vaultItems[i];
+          if (meta.corrupt) continue;
+          const r = await api("GET", "/v1/vault/items/" + encodeURIComponent(meta.id) + "/reveal");
+          exported.push({
+            title: r.title || "",
+            username: r.username || "",
+            password: r.secret || "",
+            url: r.url || "",
+            totp: r.totp_secret || "",
+            folder: r.folder || "General",
+            notes: r.notes || "",
+            favorite: !!r.favorite,
+          });
+        }
+        const stamp = new Date().toISOString().slice(0, 10);
+        if (format === "csv") {
+          const cols = ["title", "username", "password", "url", "totp", "folder", "notes", "favorite"];
+          const lines = [cols.join(",")];
+          for (let i = 0; i < exported.length; i++) {
+            const it = exported[i];
+            lines.push(cols.map(function (k) { return csvEscape(it[k]); }).join(","));
+          }
+          downloadText("dial-vault-" + stamp + ".csv", lines.join("\n") + "\n");
+        } else {
+          const payload = { version: 1, exported_at: new Date().toISOString(), items: exported };
+          downloadText("dial-vault-" + stamp + ".json", JSON.stringify(payload, null, 2) + "\n");
+        }
+        toast("Exported " + exported.length + " vault items (" + format.toUpperCase() + ")");
+      } catch (e) {
+        toast("Export failed: " + e.message);
+      }
+    });
+  }
+
+  async function importVault() {
+    const statusEl = $("v-import-status");
+    statusEl.className = "faint";
+    statusEl.textContent = "";
+    let items = [];
+    try {
+      items = parseVaultImportText($("v-import-text").value);
+    } catch (e) {
+      statusEl.className = "inline-err";
+      statusEl.textContent = e.message;
+      return;
+    }
+    if (!items.length) {
+      statusEl.className = "inline-err";
+      statusEl.textContent = "No valid items with a title were found.";
+      return;
+    }
+    const btn = $("btn-vault-import-run");
+    btn.disabled = true;
+    let imported = 0;
+    let failed = 0;
+    try {
+      for (let i = 0; i < items.length; i++) {
+        statusEl.textContent = "Importing " + (i + 1) + " / " + items.length + "...";
+        try {
+          await api("POST", "/v1/vault/items", items[i]);
+          imported++;
+        } catch (_) {
+          failed++;
+        }
+      }
+      $("v-import-text").value = "";
+      $("v-import-file").value = "";
+      statusEl.textContent = "Imported " + imported + " item(s)" + (failed ? " (" + failed + " failed)" : "") + ".";
+      toast("Imported " + imported + " vault item(s)");
+      await refreshAll();
+    } finally {
+      btn.disabled = false;
     }
   }
 
@@ -1507,7 +2259,7 @@
     $("tbl-vault").innerHTML = list.map(function (x) {
       const rem = currentTotpRem(x);
       const totpHtml = x.totp_code
-        ? '<button type="button" class="totp-pill' + (rem <= 5 ? " expiring" : "") + '" title="Click to copy 2FA code" data-action="copy-raw" data-copy="' + esc(x.totp_code) + '" data-label="2FA code">' +
+        ? '<button type="button" class="totp-pill' + (rem <= 5 ? " expiring" : "") + '" title="Click to copy 2FA code" data-action="copy-secret" data-copy="' + esc(x.totp_code) + '" data-label="2FA code">' +
             esc(x.totp_code.slice(0, 3) + " " + x.totp_code.slice(3)) +
             '<span class="totp-sec" data-totp-id="' + esc(x.id) + '">' + rem + "s</span></button>"
         : '<span class="faint">—</span>';
@@ -1694,7 +2446,7 @@
       if (version) url += "&version=" + encodeURIComponent(version);
       const r = await api("GET", url);
       if (copyOnly) {
-        copyText(r.value || "", ns + "/" + path + " (v" + r.version + ")");
+        copySecret(r.value || "", ns + "/" + path + " (v" + r.version + ")");
         return;
       }
       kvInspectedKey = ns + "/" + path;
@@ -2241,10 +2993,57 @@
   });
   $("top-refresh").addEventListener("click", refreshAll);
   $("top-seal").addEventListener("click", function () { sealVault(this); });
-  $("sb-logout").addEventListener("click", logout);
+  $("sb-logout").addEventListener("click", function () { logout(); });
+
+  $("mobile-menu-btn").addEventListener("click", function () {
+    setSidebarOpen(!$("view-app").classList.contains("sidebar-open"));
+  });
+  $("sidebar-close-btn").addEventListener("click", function () { setSidebarOpen(false); });
+  $("sidebar-backdrop").addEventListener("click", function () { setSidebarOpen(false); });
+  $("clip-bar-now").addEventListener("click", function () { clearClipboardNow(false); });
+
+  setIdleLockMins(loadIdleLockMins());
+  $("idle-lock-select").addEventListener("change", function () {
+    const mins = parseInt(this.value, 10);
+    setIdleLockMins(isNaN(mins) ? 15 : mins);
+    lastActivityAt = Date.now();
+    toast(idleLockMins > 0 ? ("Auto-lock set to " + idleLockMins + " min") : "Auto-lock disabled");
+  });
+  ["pointerdown", "keydown", "touchstart", "scroll"].forEach(function (evName) {
+    document.addEventListener(evName, recordActivity, { passive: true });
+  });
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) checkIdleLock();
+  });
 
   $("panel-vault-form").addEventListener("toggle", function () {
     if (!this.open && vaultEditingId) clearVaultForm();
+  });
+  $("v-totp").addEventListener("input", updateFormTotpQr);
+  $("v-title").addEventListener("input", updateFormTotpQr);
+  $("v-user").addEventListener("input", updateFormTotpQr);
+  $("v-totp-copy-uri").addEventListener("click", function () {
+    const uri = $("v-totp-copy-uri").dataset.copy || "";
+    if (uri) copySecret(uri, "otpauth URI");
+  });
+  $("btn-vault-export-json").addEventListener("click", function () { exportVault("json", this); });
+  $("btn-vault-export-csv").addEventListener("click", function () { exportVault("csv", this); });
+  $("v-import-file").addEventListener("change", function () {
+    const file = this.files && this.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = function () {
+      $("v-import-text").value = String(reader.result || "");
+      $("v-import-status").className = "faint";
+      $("v-import-status").textContent = "Loaded '" + file.name + "' — click Import Items to save.";
+    };
+    reader.readAsText(file);
+  });
+  $("btn-vault-import-run").addEventListener("click", importVault);
+  $("btn-vault-import-clear").addEventListener("click", function () {
+    $("v-import-text").value = "";
+    $("v-import-file").value = "";
+    $("v-import-status").textContent = "";
   });
   $("v-save-btn").addEventListener("click", saveVaultItem);
   $("v-cancel-edit").addEventListener("click", function () {
@@ -2276,7 +3075,7 @@
     $("kv-insp-vers-wrap").classList.add("hidden");
   });
   $("kv-insp-copy").addEventListener("click", function () {
-    copyText($("kv-insp-copy").dataset.copy || "", $("kv-insp-copy").dataset.label || "secret");
+    copySecret($("kv-insp-copy").dataset.copy || "", $("kv-insp-copy").dataset.label || "secret");
   });
 
   $("btn-tk-create").addEventListener("click", createTransitKey);
@@ -2298,7 +3097,7 @@
     lastIssuedCert = null;
   });
   $("btn-copy-cert").addEventListener("click", function () { if (lastIssuedCert) copyText(lastIssuedCert.cert_pem, "certificate PEM"); });
-  $("btn-copy-key").addEventListener("click", function () { if (lastIssuedCert) copyText(lastIssuedCert.key_pem, "private key PEM"); });
+  $("btn-copy-key").addEventListener("click", function () { if (lastIssuedCert) copySecret(lastIssuedCert.key_pem, "private key PEM"); });
   $("btn-dl-cert").addEventListener("click", function () {
     if (!lastIssuedCert) return;
     const safeName = String(lastIssuedCert.common_name || "cert").replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -2349,9 +3148,15 @@
 
     if (act === "copy-raw") {
       copyText(actBtn.dataset.copy || "", actBtn.dataset.label || "value");
+    } else if (act === "copy-secret") {
+      copySecret(actBtn.dataset.copy || "", actBtn.dataset.label || "secret");
     } else if (act === "copy-el") {
       const el = $(actBtn.dataset.target);
-      if (el) copyText(el.textContent || "", actBtn.dataset.label || "value");
+      if (el) {
+        const lbl = actBtn.dataset.label || "value";
+        if (lbl.indexOf("token") !== -1) copySecret(el.textContent || "", lbl);
+        else copyText(el.textContent || "", lbl);
+      }
     } else if (act === "toggle-pw") {
       const inp = $(actBtn.dataset.target);
       if (inp) setPwVisible(inp, inp.type === "password");
@@ -2361,7 +3166,7 @@
         const pw = genPassword(24);
         inp.value = pw;
         setPwVisible(inp, true);
-        copyText(pw, "generated 24-char password");
+        copySecret(pw, "generated 24-char password");
       }
     } else if (act === "open-panel") {
       KitUI.openPanel(actBtn.dataset.target);
