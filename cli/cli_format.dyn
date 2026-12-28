@@ -587,7 +587,7 @@ fn copy_to_clipboard(secret: str) str in region out {
       return "failed to create clipboard pipe"
     }
     defer close_pipe_handles(&pipe)
-    devnull_out := fs.append("/dev/null") catch fs.File{}
+    devnull_out := fs.append("/dev/null") catch .{}
     defer fs.close(&devnull_out)
     env := sanitized_child_env()
 
@@ -645,7 +645,7 @@ fn copy_to_clipboard(secret: str) str in region out {
       script = "sleep 30; cur=$(xsel -ob 2>/dev/null | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $1}'); [ \"$cur\" = \"$1\" ] && xsel -cb >/dev/null 2>&1"
     }
     if script.len > 0 {
-      devnull_in := fs.open("/dev/null") catch fs.File{}
+      devnull_in := fs.open("/dev/null") catch .{}
       defer fs.close(&devnull_in)
       bg_opts := process.Options{
         environment: env[..],

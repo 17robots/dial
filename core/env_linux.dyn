@@ -8,7 +8,7 @@ pub fn read_process_environ() []str in region out {
   out_list: [..]str
   #reserve(&out_list, 64)
   region scratch(label: "dial.env.read", limit: 8 * 1024 * 1024, block: 64 * 1024) {
-    raw := fs.read_in(fs.Root{ path: "/proc/self" }, "environ", 4 * 1024 * 1024) catch { return [] }
+    raw := fs.read_in(.{ path: "/proc/self" }, "environ", 4 * 1024 * 1024) catch { return [] }
     defer zero_bytes(raw)
     start: usize = 0
     for i in 0..raw.len {

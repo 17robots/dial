@@ -97,7 +97,7 @@ fn open_regular_in_root(root: fs.Root, name: str) fs.File!io.IoErr {
 
 fn open_regular_in_parent(path: str) fs.File!io.IoErr {
   sp := split_parent_and_base(path) catch { fail .PermissionDenied }
-  return try open_regular_in_root(fs.Root{ path: sp.dir }, sp.base)
+  return try open_regular_in_root(.{ path: sp.dir }, sp.base)
 }
 
 // Reads a private regular file (e.g., dev-unseal key) via a kernel-jailed `fs.Root`,
