@@ -1235,3 +1235,106 @@ fn test_fs_root_private_reads_refuse_symlinks_and_deep_sops() {
     testing.expect(dec == deep_src, "deep >128 nested SOPS DCF round-trips without corrupting outer AAD")
   }
 }
+
+fn test_env_parse_format_and_sops_roundtrip() {
+  region {
+    // 1. Filename detection
+    testing.expect(is_env_filename(".env"), ".env detected")
+    testing.expect(is_env_filename("/app/.env.prod"), ".env.prod detected")
+    testing.expect(is_env_filename("config/staging.env"), "staging.env detected")
+    testing.expect(!is_env_filename("secrets.dcf"), "secrets.dcf is not env")
+    testing.expect(!is_env_filename(".env.dcf"), "explicit .env.dcf stays dcf")
+    testing.expect(!is_env_filename("README.md"), "README.md is not env")
+
+    // 2. Parsing & SOPS round-trip across unquoted, single-quoted, double-quoted, export, inline comments, empty, and multiline
+    k := generate_key32() catch {
+      testing.expect(false, "key")
+      return
+    }
+    defer zero_bytes(k[..])
+
+    src := "# Production config\nDATABASE_URL=postgres://user:p@ss#1@db.internal:5432/app?sslmode=require\nexport API_KEY=sk_live_abc123 # inline comment\nQUOTED=\"hello \\\"world\\\"\\nline2\"\nSINGLE='pa$$word # literal'\nMULTILINE=\"first\nsecond\"\nEMPTY=\n"
+    orig := parse_env_file(src) catch {
+      testing.expect(false, "parse_env_file orig")
+      return
+    }
+    testing.expect(orig.len == 6, "parsed 6 env entries")
+    testing.expect(orig[0].key == "DATABASE_URL" && orig[0].value == "postgres://user:p@ss#1@db.internal:5432/app?sslmode=require", "unquoted URL with # inside value")
+    testing.expect(orig[1].key == "API_KEY" && orig[1].value == "sk_live_abc123", "export + inline comment stripped")
+    testing.expect(orig[2].key == "QUOTED" && orig[2].value == "hello \"world\"\nline2", "double-quoted escapes")
+    testing.expect(orig[3].key == "SINGLE" && orig[3].value == "pa$$word # literal", "single-quoted literal")
+    testing.expect(orig[4].key == "MULTILINE" && orig[4].value == "first\nsecond", "multiline double-quoted")
+    testing.expect(orig[5].key == "EMPTY" && orig[5].value == "", "empty unquoted value")
+
+    enc := sops_encrypt_env(&k, src) catch {
+      testing.expect(false, "sops_encrypt_env")
+      return
+    }
+    testing.expect(!strings.contains(enc, "sk_live_abc123"), "unquoted API_KEY encrypted")
+    testing.expect(!strings.contains(enc, "postgres://"), "unquoted DATABASE_URL encrypted")
+    testing.expect(!strings.contains(enc, "pa$$word"), "single-quoted SINGLE encrypted")
+    testing.expect(!strings.contains(enc, "hello"), "double-quoted QUOTED encrypted")
+    testing.expect(strings.contains(enc, "# Production config"), "header comment preserved")
+    testing.expect(strings.contains(enc, "export API_KEY=\"ENC[dial-v1:"), "export prefix preserved")
+    testing.expect(strings.contains(enc, "# inline comment"), "inline comment preserved")
+    testing.expect(strings.contains(enc, "EMPTY=\n"), "empty value left blank")
+
+    // Idempotent re-encrypt
+    enc2 := sops_encrypt_env(&k, enc) catch ""
+    testing.expect(enc2 == enc, "sops_encrypt_env is idempotent")
+
+    // Decrypt and verify lossless parsed round-trip
+    dec := sops_decrypt_env(&k, enc) catch {
+      testing.expect(false, "sops_decrypt_env")
+      return
+    }
+    round := parse_env_file(dec) catch {
+      testing.expect(false, "parse_env_file decrypted")
+      return
+    }
+    testing.expect(round.len == orig.len, "decrypted entry count matches")
+    for i in 0..orig.len {
+      testing.expect(round[i].key == orig[i].key && round[i].value == orig[i].value, "decrypted env value matches original")
+    }
+
+    // Cross-key ciphertext swap must fail AEAD verification
+    a_line := strings.cut(enc, "DATABASE_URL=\"").after
+    a_tok := strings.cut(a_line, "\"").before
+    b_line := strings.cut(enc, "export API_KEY=\"").after
+    b_tok := strings.cut(b_line, "\"").before
+    swapped := strings.format("DATABASE_URL=\"{}\"\nAPI_KEY=\"{}\"\n", b_tok, a_tok)
+    swap_failed := false
+    for _ in 0..1 {
+      _ = sops_decrypt_env(&k, swapped) catch {
+        swap_failed = true
+        break
+      }
+    }
+    testing.expect(swap_failed, "swapping ciphertexts between env keys fails AEAD authentication")
+
+    // Malformed line without '=' fails parse
+    bad_parse := false
+    for _ in 0..1 {
+      _ = parse_env_file("NOT_A_VALID_LINE\n") catch {
+        bad_parse = true
+        break
+      }
+    }
+    testing.expect(bad_parse, "malformed .env line without '=' fails parse")
+
+    // 3. Whole-file (--full) encryption hides keys, values, and comments and round-trips losslessly.
+    full_enc := sops_encrypt_full(&k, src) catch {
+      testing.expect(false, "sops_encrypt_full")
+      return
+    }
+    testing.expect(is_full_encrypted(full_enc) && has_dial_ciphertext(full_enc), "full-file envelope detected")
+    testing.expect(!strings.contains(full_enc, "DATABASE_URL") && !strings.contains(full_enc, "Production config") && !strings.contains(full_enc, "sk_live_abc123"), "full-file encryption hides keys, comments, and values")
+    full_enc2 := sops_encrypt_full(&k, full_enc) catch ""
+    testing.expect(full_enc2 == full_enc, "sops_encrypt_full is idempotent")
+    full_dec := sops_decrypt_full(&k, full_enc) catch {
+      testing.expect(false, "sops_decrypt_full")
+      return
+    }
+    testing.expect(full_dec == src, "sops_decrypt_full restores exact original bytes")
+  }
+}

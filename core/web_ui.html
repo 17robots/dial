@@ -554,6 +554,59 @@
           </div>
         </details>
 
+        <details class="panel" data-closable id="panel-kv-io">
+          <summary>
+            <span class="panel-title">Import / Export .env</span>
+            <span class="panel-hint">Upload a .env file (plaintext or ENC[dial-v1:...]) into a namespace, or download a namespace as .env</span>
+            <span class="panel-esc"><span class="kbd-hint">Esc</span> to close</span>
+          </summary>
+          <div class="card-bd stack">
+            <div class="row" style="justify-content:space-between;">
+              <div>
+                <div style="font-weight:600;font-size:13px;">Export Namespace as .env</div>
+                <div class="faint">Downloads decrypted KEY=VALUE lines for the target namespace below.</div>
+              </div>
+              <div class="row">
+                <button id="btn-kv-export-env" class="btn sm soft" type="button">Download .env</button>
+              </div>
+            </div>
+            <hr class="io-divider" />
+            <div class="stack">
+              <div class="form-grid">
+                <label class="field">
+                  Target Namespace
+                  <input id="kv-import-ns" type="text" value="default" placeholder="prod" />
+                </label>
+                <label class="field">
+                  TTL Seconds (0 = permanent)
+                  <input id="kv-import-ttl" type="number" value="0" min="0" />
+                </label>
+                <label class="field">
+                  Upload .env File
+                  <input id="kv-import-file" type="file" style="font-size:12px;" />
+                </label>
+              </div>
+              <textarea id="kv-import-text" placeholder="Paste .env contents or upload a .env file above...&#10;DATABASE_URL=postgres://user:pass@db.internal:5432/app&#10;STRIPE_KEY=&quot;ENC[dial-v1:...]&quot;"></textarea>
+              <div id="kv-import-key-wrap" class="form-grid hidden">
+                <label class="field full">
+                  SOPS Decryption Key (64 hex chars — decrypts ENC[dial-v1:...] values on upload)
+                  <div class="input-group">
+                    <input id="kv-import-key" type="password" autocomplete="off" placeholder="64-hex-char key (never saved in browser)" />
+                    <button class="btn sm" type="button" data-action="toggle-pw" data-target="kv-import-key">Show</button>
+                  </div>
+                </label>
+              </div>
+              <div class="row" style="justify-content:space-between;">
+                <div id="kv-import-status" class="faint"></div>
+                <div class="row">
+                  <button id="btn-kv-import-clear" class="btn sm ghost" type="button">Clear</button>
+                  <button id="btn-kv-import-run" class="btn sm primary" type="button">Import .env</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </details>
+
         <div id="kv-inspector" class="card hidden">
           <div class="card-hd">
             <h3 id="kv-insp-title">Secret Inspector</h3>
@@ -2440,6 +2493,99 @@
     }
   }
 
+  function formatEnvValue(val) {
+    const s = String(val || "");
+    if (!s.length) return "";
+    if (!/[\s#"'\\$`]/.test(s)) return s;
+    if (s.indexOf("$") !== -1 && !/['\r\n\t]/.test(s)) return "'" + s + "'";
+    return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t") + '"';
+  }
+
+  function hasDialCiphertext(txt) {
+    return txt.indexOf("ENC[dial-v1:") !== -1 || txt.indexOf("ENC[dial-file-v1:") !== -1;
+  }
+
+  function syncKvImportEncryptedState() {
+    const txt = $("kv-import-text").value || "";
+    const hasEnc = hasDialCiphertext(txt);
+    $("kv-import-key-wrap").classList.toggle("hidden", !hasEnc);
+  }
+
+  async function importKvEnv() {
+    const statusEl = $("kv-import-status");
+    statusEl.className = "faint";
+    statusEl.textContent = "";
+    const ns = ($("kv-import-ns").value || "").trim() || "default";
+    const ttlCheck = parseStrictInt($("kv-import-ttl").value, 0, 0, 315360000, "TTL Seconds");
+    if (!ttlCheck.ok) {
+      statusEl.className = "inline-err";
+      statusEl.textContent = ttlCheck.error;
+      return;
+    }
+    const content = $("kv-import-text").value || "";
+    if (!content.trim()) {
+      statusEl.className = "inline-err";
+      statusEl.textContent = "Paste or upload a .env file first.";
+      return;
+    }
+    const body = { namespace: ns, content: content, ttl_secs: ttlCheck.value };
+    if (hasDialCiphertext(content)) {
+      const key = ($("kv-import-key").value || "").trim();
+      if (!key) {
+        statusEl.className = "inline-err";
+        statusEl.textContent = "This .env file is encrypted — enter the 64-hex-char SOPS key above to decrypt.";
+        $("kv-import-key-wrap").classList.remove("hidden");
+        return;
+      }
+      body.key = key;
+    }
+    const btn = $("btn-kv-import-run");
+    btn.disabled = true;
+    try {
+      statusEl.textContent = "Importing into '" + ns + "'...";
+      const r = await api("POST", "/v1/kv/import", body);
+      $("kv-import-text").value = "";
+      $("kv-import-file").value = "";
+      $("kv-import-key").value = "";
+      setPwVisible($("kv-import-key"), false);
+      syncKvImportEncryptedState();
+      const suffix = r.decrypted ? " (decrypted on import)" : "";
+      statusEl.textContent = "Imported " + r.imported + " secret(s) into '" + r.namespace + "'" + suffix + ".";
+      toast("Imported " + r.imported + " secret(s) into " + r.namespace + suffix);
+      await refreshAll();
+    } catch (e) {
+      statusEl.className = "inline-err";
+      statusEl.textContent = e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function exportKvEnv(btn) {
+    const ns = ($("kv-import-ns").value || "").trim() || kvNsFilter || "default";
+    const matching = kvSecrets.filter(function (s) { return (s.namespace || "default") === ns; });
+    if (!matching.length) {
+      toast("No secrets found in namespace '" + ns + "'");
+      return;
+    }
+    KitUI.confirmInline(btn, "Export " + matching.length + "?", async function () {
+      try {
+        const lines = [];
+        for (let i = 0; i < matching.length; i++) {
+          const s = matching[i];
+          const url = "/v1/kv/get?ns=" + encodeURIComponent(s.namespace) + "&path=" + encodeURIComponent(s.path);
+          const r = await api("GET", url);
+          const key = s.path.indexOf("/") !== -1 ? s.path.replace(/[^A-Za-z0-9]/g, "_").toUpperCase() : s.path;
+          lines.push(key + "=" + formatEnvValue(r.value || ""));
+        }
+        downloadText(ns + ".env", lines.join("\n") + "\n");
+        toast("Exported " + lines.length + " secret(s) from " + ns + " as " + ns + ".env");
+      } catch (e) {
+        toast("Export failed: " + e.message);
+      }
+    });
+  }
+
   async function inspectKvValue(ns, path, version, copyOnly) {
     try {
       let url = "/v1/kv/get?ns=" + encodeURIComponent(ns) + "&path=" + encodeURIComponent(path);
@@ -3054,6 +3200,41 @@
   $("v-search").addEventListener("input", renderVault);
 
   $("btn-kv-save").addEventListener("click", putKv);
+  $("kv-import-text").addEventListener("input", syncKvImportEncryptedState);
+  $("kv-import-file").addEventListener("change", function () {
+    const file = this.files && this.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = function () {
+      const txt = String(reader.result || "");
+      $("kv-import-text").value = txt;
+      syncKvImportEncryptedState();
+      const nsInput = $("kv-import-ns");
+      if (!nsInput.value.trim() || nsInput.value.trim() === "default") {
+        let inferred = "";
+        if (file.name.indexOf(".env.") === 0 && file.name.length > 5) {
+          inferred = file.name.slice(5);
+        } else if (file.name.length > 4 && file.name.slice(-4) === ".env") {
+          inferred = file.name.slice(0, -4);
+        }
+        if (inferred && /^[A-Za-z0-9._-]+$/.test(inferred)) nsInput.value = inferred;
+      }
+      const encHint = hasDialCiphertext(txt) ? " (encrypted — enter SOPS key below)" : "";
+      $("kv-import-status").className = "faint";
+      $("kv-import-status").textContent = "Loaded '" + file.name + "'" + encHint + " — click Import .env to save.";
+    };
+    reader.readAsText(file);
+  });
+  $("btn-kv-import-run").addEventListener("click", importKvEnv);
+  $("btn-kv-import-clear").addEventListener("click", function () {
+    $("kv-import-text").value = "";
+    $("kv-import-file").value = "";
+    $("kv-import-key").value = "";
+    setPwVisible($("kv-import-key"), false);
+    $("kv-import-status").textContent = "";
+    syncKvImportEncryptedState();
+  });
+  $("btn-kv-export-env").addEventListener("click", function () { exportKvEnv(this); });
   $("kv-search").addEventListener("input", renderKv);
   $("kv-list-ns").addEventListener("input", function () {
     clearTimeout(kvScopeTimer);
@@ -3134,7 +3315,10 @@
     const kvNsBtn = e.target.closest("[data-kv-ns]");
     if (kvNsBtn) {
       kvNsFilter = kvNsBtn.dataset.kvNs || "";
-      if (kvNsFilter) $("kv-ns").value = kvNsFilter;
+      if (kvNsFilter) {
+        $("kv-ns").value = kvNsFilter;
+        $("kv-import-ns").value = kvNsFilter;
+      }
       renderKv();
       return;
     }

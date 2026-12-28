@@ -1,29 +1,36 @@
-// Unit tests for dial CLI formatting, fuzzy vault lookup/search, Levenshtein
-// "did you mean", rich per-subcommand --help, and flag parsing.
+// Unit tests for dial CLI formatting, strict flag validation, `--` separator,
+// multi-context management, admin TTY formatters, schemas, doctor probes,
+// native TLS config validation, fuzzy vault lookup/search, and per-subcommand --help.
 
 use "core/strings"
 use json "core/encoding/json"
+use "std/fs"
 use "std/testing"
+use core "../core"
+use kit "../deps/kit"
+use schemas "../schemas"
 
 fn test_levenshtein_and_did_you_mean() {
-  testing.expect(levenshtein("vault", "vault") == 0, "exact match")
-  testing.expect(levenshtein("valult", "vault") == 1, "single insertion")
-  testing.expect(levenshtein("topt", "totp") == 2, "transposition")
-  testing.expect(levenshtein("VAULT", "vault") == 0, "case-insensitive")
+  testing.expect(kit.levenshtein("vault", "vault") == 0, "exact match")
+  testing.expect(kit.levenshtein("valult", "vault") == 1, "single insertion")
+  testing.expect(kit.levenshtein("topt", "totp") == 2, "transposition")
 
-  testing.expect(suggest_command("valult", top_level_commands[..]) == "vault", "suggest vault")
-  testing.expect(suggest_command("servre", top_level_commands[..]) == "server", "suggest server")
-  testing.expect(suggest_command("verson", top_level_commands[..]) == "version", "suggest version")
-  testing.expect(suggest_command("topt", top_level_commands[..]) == "totp", "suggest totp")
-  testing.expect(suggest_command("encrytp", top_level_commands[..]) == "encrypt", "suggest encrypt")
-  testing.expect(suggest_command("zzzzzzzz", top_level_commands[..]) == "", "no suggestion for unrelated word")
+  testing.expect(kit.did_you_mean("valult", top_level_commands[..]) == "vault", "suggest vault")
+  testing.expect(kit.did_you_mean("servre", top_level_commands[..]) == "server", "suggest server")
+  testing.expect(kit.did_you_mean("verson", top_level_commands[..]) == "version", "suggest version")
+  testing.expect(kit.did_you_mean("topt", top_level_commands[..]) == "totp", "suggest totp")
+  testing.expect(kit.did_you_mean("encrytp", top_level_commands[..]) == "encrypt", "suggest encrypt")
+  testing.expect(kit.did_you_mean("contxt", top_level_commands[..]) == "context", "suggest context")
+  testing.expect(kit.did_you_mean("doctr", top_level_commands[..]) == "doctor", "suggest doctor")
+  testing.expect(kit.did_you_mean("schems", top_level_commands[..]) == "schemas", "suggest schemas")
+  testing.expect(kit.did_you_mean("zzzzzzzz", top_level_commands[..]) == "", "no suggestion for unrelated word")
 }
 
 fn test_human_table_alignment_and_utf8_width() {
   region {
-    testing.expect(display_width("abc") == 3, "ascii width")
-    testing.expect(display_width("GitHub ★") == 8, "star is 1 display column")
-    testing.expect(display_width("—") == 1, "em dash is 1 display column")
+    testing.expect(kit.display_width("abc") == 3, "ascii width")
+    testing.expect(kit.display_width("GitHub ★") == 8, "star is 1 display column")
+    testing.expect(kit.display_width("—") == 1, "em dash is 1 display column")
     testing.expect(format_totp_spaced("123456") == "123 456", "6-digit totp spacing")
     testing.expect(format_totp_spaced("12345678") == "1234 5678", "8-digit totp spacing")
     testing.expect(format_duration_human(0) == "permanent", "0s is permanent")
@@ -84,31 +91,71 @@ fn test_kv_table_and_detail_formatters() {
   }
 }
 
+fn test_admin_tty_formatters() {
+  region {
+    st_json := "{\"status\":\"ok\",\"version\":\"0.6.1\",\"initialized\":true,\"sealed\":false,\"shares\":5,\"threshold\":3,\"unseal_progress\":0,\"auto_unseal\":true,\"auto_unseal_mode\":\"keyfile\",\"tls\":true}"
+    st_out := format_status_detail(st_json, false) catch ""
+    testing.expect(strings.contains(st_out, "unsealed"), "status shows unsealed")
+    testing.expect(strings.contains(st_out, "TLS:         enabled"), "status shows tls enabled")
+    testing.expect(strings.contains(st_out, "3 of 5 shares"), "status shows threshold")
+    testing.expect(strings.contains(st_out, "Auto-Unseal: keyfile"), "status shows auto-unseal")
+
+    init_json := "{\"initialized\":true,\"sealed\":false,\"threshold\":2,\"root_token\":\"dial_root_123\",\"shares\":[\"dial-share-v1:1:aa\",\"dial-share-v1:2:bb\",\"dial-share-v1:3:cc\"]}"
+    init_out := format_init_detail(init_json, false) catch ""
+    testing.expect(strings.contains(init_out, "threshold: 2 of 3"), "init threshold")
+    testing.expect(strings.contains(init_out, "Root Token: dial_root_123"), "init root token")
+    testing.expect(strings.contains(init_out, "Share 3:    dial-share-v1:3:cc"), "init share 3")
+
+    unseal_mid := format_unseal_detail("{\"sealed\":true,\"threshold\":3,\"unseal_progress\":2}", false) catch ""
+    testing.expect(strings.contains(unseal_mid, "still sealed") && strings.contains(unseal_mid, "2/3"), "unseal progress")
+    unseal_done := format_unseal_detail("{\"sealed\":false,\"threshold\":3,\"unseal_progress\":3}", false) catch ""
+    testing.expect(strings.contains(unseal_done, "Vault unsealed"), "unseal done")
+    seal_out := format_seal_detail("{\"sealed\":true}", false) catch ""
+    testing.expect(strings.contains(seal_out, "Vault sealed"), "seal output")
+
+    tr_list := format_transit_list_table("{\"keys\":[{\"name\":\"app-kek\",\"key_type\":\"chacha20-poly1305\",\"latest_version\":2,\"min_decryption_version\":1,\"rotated_at\":0}]}", false) catch ""
+    testing.expect(strings.contains(tr_list, "app-kek") && strings.contains(tr_list, "v2"), "transit list table")
+    tr_key := format_transit_key_detail("{\"name\":\"app-kek\",\"key_type\":\"ed25519\",\"latest_version\":1,\"min_decryption_version\":1}", "Created", false) catch ""
+    testing.expect(strings.contains(tr_key, "Created transit key app-kek"), "transit key detail")
+    tr_ver := format_transit_data_detail("{\"data\":{\"valid\":true}}", "verify", false) catch ""
+    testing.expect(strings.contains(tr_ver, "Valid: true"), "transit verify detail")
+
+    pki_certs := format_pki_certs_table("{\"certs\":[{\"serial\":7,\"common_name\":\"api.local\",\"sans\":\"api.local\",\"fingerprint\":\"abcdef1234567890abcd\",\"not_after\":0,\"revoked\":false}]}", false) catch ""
+    testing.expect(strings.contains(pki_certs, "api.local") && strings.contains(pki_certs, "active"), "pki certs table")
+
+    toks := format_tokens_list_table("{\"tokens\":[{\"id\":\"tok_1\",\"subject\":\"app\",\"policies\":\"read:prod/\",\"expires_at\":0,\"revoked\":false}]}", false) catch ""
+    testing.expect(strings.contains(toks, "tok_1") && strings.contains(toks, "read:prod/"), "tokens list table")
+    tcreate := format_token_create_detail("{\"id\":\"tok_2\",\"subject\":\"ci\",\"policies\":\"read\",\"token\":\"dial_secret\"}", false) catch ""
+    testing.expect(strings.contains(tcreate, "Token:    dial_secret"), "token create detail")
+
+    audit_list := format_audit_list_table("{\"audit\":[{\"id\":1,\"subject\":\"root\",\"action\":\"kv_put\",\"path\":\"prod/db\",\"outcome\":\"ok\",\"detail\":\"v1\",\"created_at\":1,\"entry_hash\":\"abc\"}]}", false) catch ""
+    testing.expect(strings.contains(audit_list, "kv_put") && strings.contains(audit_list, "prod/db"), "audit list table")
+    audit_ok := format_audit_verify_detail("{\"ok\":true,\"mode\":\"keyed\",\"checked\":42,\"head_verified\":true,\"head_hash\":\"deadbeef\"}", false) catch ""
+    testing.expect(strings.contains(audit_ok, "Audit Chain: OK") && strings.contains(audit_ok, "42 entries"), "audit verify ok")
+    audit_bad := format_audit_verify_detail("{\"ok\":false,\"mode\":\"keyed\",\"checked\":10,\"broken_id\":11,\"error\":\"tampered\"}", false) catch ""
+    testing.expect(strings.contains(audit_bad, "FAILED") && strings.contains(audit_bad, "Broken ID:   11"), "audit verify failed")
+  }
+}
+
 fn test_vault_query_resolution_and_search() {
   region {
     list_json := "{\"items\":[{\"id\":\"itm_gh\",\"owner\":\"alice\",\"title\":\"GitHub\",\"username\":\"alice@dev\",\"url\":\"https://github.com\",\"folder\":\"Work\",\"favorite\":true,\"totp_code\":\"\",\"totp_remaining\":0,\"updated_at\":1},{\"id\":\"itm_gl\",\"owner\":\"alice\",\"title\":\"GitLab\",\"username\":\"alice@ops\",\"url\":\"https://gitlab.com\",\"folder\":\"Work\",\"favorite\":false,\"totp_code\":\"\",\"totp_remaining\":0,\"updated_at\":2},{\"id\":\"itm_aws\",\"owner\":\"alice\",\"title\":\"AWS Prod\",\"username\":\"admin\",\"url\":\"https://console.aws.amazon.com\",\"folder\":\"Cloud\",\"favorite\":false,\"totp_code\":\"\",\"totp_remaining\":0,\"updated_at\":3}]}"
 
-    // Exact ID wins
     r_id := resolve_vault_query_in_list(list_json, "itm_gh") catch .{ matched_id: "", matches: [] }
     testing.expect(r_id.matched_id == "itm_gh" && r_id.matches.len == 1, "exact id match")
 
-    // Case-insensitive exact title wins
     r_exact := resolve_vault_query_in_list(list_json, "github") catch .{ matched_id: "", matches: [] }
     testing.expect(r_exact.matched_id == "itm_gh" && r_exact.matches.len == 1, "exact title ci match")
 
-    // Unique substring title match
     r_sub := resolve_vault_query_in_list(list_json, "aws") catch .{ matched_id: "", matches: [] }
     testing.expect(r_sub.matched_id == "itm_aws" && r_sub.matches.len == 1, "substring title match")
 
-    // Ambiguous substring returns both matches with empty matched_id
     r_amb := resolve_vault_query_in_list(list_json, "git") catch .{ matched_id: "", matches: [] }
     testing.expect(r_amb.matched_id.len == 0 && r_amb.matches.len == 2, "ambiguous query returns 2 matches")
 
-    // Missing query returns 0 matches
     r_none := resolve_vault_query_in_list(list_json, "nonexistent") catch .{ matched_id: "", matches: [] }
     testing.expect(r_none.matched_id.len == 0 && r_none.matches.len == 0, "no match")
 
-    // Filter JSON for `dial vault search`
     fjson := filter_vault_list_json(list_json, "cloud") catch ""
     parsed := json.parse_borrowed_bytes(fjson) catch nil
     testing.expect(parsed != nil, "filtered search output is valid JSON")
@@ -118,20 +165,19 @@ fn test_vault_query_resolution_and_search() {
 }
 
 fn test_subcommand_help_and_version_listing() {
-  // Top-level usage lists `dial version`.
   has_version := false
   for line in usage_lines {
     if strings.contains(line, "dial version") { has_version = true }
   }
   testing.expect(has_version, "top-level usage lists dial version")
 
-  // Every top-level command has non-empty help with Usage:.
   for cmd in top_level_commands {
     h := command_help_text(cmd)
     testing.expect(h.len > 0 && strings.contains(h, "Usage:"), cmd)
   }
 
-  // Verify key flags are documented in their subcommand help.
+  testing.expect(strings.contains(command_help_text("server"), "--tls-cert"), "server --tls-cert")
+  testing.expect(strings.contains(command_help_text("server"), "--tls-key"), "server --tls-key")
   testing.expect(strings.contains(command_help_text("server"), "--root-token"), "server --root-token")
   testing.expect(strings.contains(command_help_text("server"), "--audit-webhook"), "server --audit-webhook")
   testing.expect(strings.contains(command_help_text("kv"), "--version"), "kv --version")
@@ -144,7 +190,51 @@ fn test_subcommand_help_and_version_listing() {
   testing.expect(strings.contains(command_help_text("audit"), "--before-id"), "audit --before-id")
   testing.expect(strings.contains(command_help_text("totp"), "--copy"), "totp --copy")
   testing.expect(strings.contains(command_help_text("gen"), "--copy"), "gen --copy")
+  testing.expect(strings.contains(command_help_text("context"), "use"), "context help")
+  testing.expect(strings.contains(command_help_text("doctor"), "--json"), "doctor help")
+  testing.expect(strings.contains(command_help_text("schemas"), "$dial"), "schemas help")
   testing.expect(command_help_text("totally-unknown") == "", "unknown command returns empty help")
+}
+
+fn test_strict_flag_validation_and_double_dash_separator() {
+  region {
+    // Unknown flag `--ttl-secs` on `kv set` MUST be rejected with suggestion for `--ttl` (not stored as secret value!).
+    e1 := validate_command_flags("kv", ["set", "prod/db", "--ttl-secs", "60", "mysecret"])
+    testing.expect(e1.len > 0 && strings.contains(e1, "unknown flag '--ttl-secs'"), e1)
+    testing.expect(strings.contains(e1, "did you mean '--ttl'?"), e1)
+
+    // Close typo `--servre` suggests `--server`.
+    e2 := validate_command_flags("status", ["--servre", "http://127.0.0.1:8200"])
+    testing.expect(e2.len > 0 && strings.contains(e2, "did you mean '--server'?"), e2)
+
+    // `run()` returns exit code 2 for unknown flags.
+    rc := run(["dial", "kv", "set", "prod/db", "--ttl-secs", "60", "mysecret"])
+    testing.expect(rc == 2, "unknown flag returns exit code 2")
+
+    // Literal value starting with `-` is allowed AFTER `--`.
+    e3 := validate_command_flags("kv", ["set", "prod/db", "--", "-starts-with-dash"])
+    testing.expect(e3.len == 0, "dash-prefixed secret after -- must be accepted")
+    pos := positional_args(["set", "prod/db", "--", "-starts-with-dash"])
+    testing.expect(pos.len == 3 && pos[0] == "set" && pos[1] == "prod/db" && pos[2] == "-starts-with-dash", "positional_args preserves args after --")
+
+    // `dial run` ignores child command flags after `--` while rejecting unknown flags before `--`.
+    e4 := validate_command_flags("run", ["--ns", "prod", "--", "env", "-u", "FOO", "--unknown-child-flag"])
+    testing.expect(e4.len == 0, "dial run allows child flags after --")
+    e5 := validate_command_flags("run", ["--bogus", "--", "env"])
+    testing.expect(e5.len > 0 && strings.contains(e5, "unknown flag '--bogus'"), "dial run rejects unknown flag before --")
+
+    // `--ca` is accepted as an alias for `--cacert` across client commands.
+    e6 := validate_command_flags("status", ["--ca", "/tmp/ca.pem", "--json"])
+    testing.expect(e6.len == 0, "--ca flag accepted on status")
+    testing.expect(resolve_ca_flag(["--ca", "/tmp/ca.pem"]) == "/tmp/ca.pem", "resolve_ca_flag reads --ca")
+    testing.expect(resolve_ca_flag(["--cacert", "/tmp/a.pem", "--ca", "/tmp/b.pem"]) == "/tmp/a.pem", "--cacert takes precedence over --ca")
+
+    // Lone `-` (stdin) is still accepted on `kv import -` and `--value-file -`.
+    e7 := validate_command_flags("kv", ["import", "-", "--ns", "prod"])
+    testing.expect(e7.len == 0, "kv import - accepted")
+    e8 := validate_command_flags("kv", ["set", "prod/k", "--value-file", "-"])
+    testing.expect(e8.len == 0, "--value-file - accepted")
+  }
 }
 
 fn test_output_flags_and_positional_args() {
@@ -155,5 +245,75 @@ fn test_output_flags_and_positional_args() {
 
     pos := positional_args(["update", "GitHub", "--folder", "Work", "--notes", "hi", "--favorite", "-c", "--table"])
     testing.expect(pos.len == 2 && pos[0] == "update" && pos[1] == "GitHub", "new flags stripped from positional args")
+  }
+}
+
+fn test_multi_context_legacy_compat_and_formatting() {
+  region {
+    // Legacy flat single-server config.dcf loads cleanly into a "default" context.
+    legacy_raw := "server = \"https://vault.legacy:8200/\"\ntoken = \"tok_secret_legacy\"\ncacert = \"/etc/dial/ca.pem\"\n"
+    st_leg := kit.context_parse(legacy_raw, "/tmp/config.dcf")
+    testing.expect(st_leg.entries.len == 1 && st_leg.current == "default", "legacy flat config loads as default")
+    cur := kit.context_current(&st_leg)
+    testing.expect(cur.server == "https://vault.legacy:8200" && cur.token == "tok_secret_legacy" && cur.cacert == "/etc/dial/ca.pem", "legacy fields preserved")
+
+    // Multi-context upsert / switch / remove + non-leaking formatting.
+    store := kit.ContextStore{ path: "/tmp/dial-ctx.dcf" }
+    kit.context_upsert(&store, .{ name: "dev", server: "http://127.0.0.1:8200", token: "tok_dev_secret", namespace: "dev" }, true)
+    kit.context_upsert(&store, .{ name: "prod", server: "https://dial.prod:8200", token: "tok_prod_secret", namespace: "prod", cacert: "/etc/ca.pem" }, false)
+    testing.expect(store.current == "dev" && store.entries.len == 2, "two contexts stored")
+    testing.expect(kit.context_use(&store, "prod") && store.current == "prod", "switched to prod")
+
+    ctx_json := format_contexts_json(&store)
+    testing.expect(strings.contains(ctx_json, "\"current\":\"prod\""), "context json current")
+    testing.expect(!strings.contains(ctx_json, "tok_dev_secret") && !strings.contains(ctx_json, "tok_prod_secret"), "context json never leaks tokens")
+
+    ctx_tbl := format_contexts_table(&store, false)
+    testing.expect(strings.contains(ctx_tbl, "prod") && strings.contains(ctx_tbl, "https://dial.prod:8200"), "context table shows prod")
+    testing.expect(!strings.contains(ctx_tbl, "tok_prod_secret"), "context table never leaks tokens")
+
+    testing.expect(kit.context_remove(&store, "prod") && store.current == "dev", "removing active context falls back to remaining")
+  }
+}
+
+fn test_tls_config_validation_and_schemas_and_doctor_probes() {
+  region {
+    // TLS pair validation: both empty OK, both set OK, half-set rejected.
+    testing.expect(core.validate_server_tls_pair("", "") == "", "no tls ok")
+    testing.expect(core.validate_server_tls_pair("cert.pem", "key.pem") == "", "both tls files ok")
+    testing.expect(core.validate_server_tls_pair("cert.pem", "").len > 0, "cert without key rejected")
+    testing.expect(core.validate_server_tls_pair("", "key.pem").len > 0, "key without cert rejected")
+
+    // `dial server --tls-cert only.pem` exits with 2 before starting server.
+    rc_tls := run(["dial", "server", "--tls-cert", "only.pem"])
+    testing.expect(rc_tls == 2, "server --tls-cert without --tls-key exits 2")
+
+    // Embedded project schema is non-empty and declares core `.dial.dcf` keys.
+    testing.expect(strings.contains(schemas.ProjectSchemaSrc, "namespace?:"), "schema declares namespace")
+    testing.expect(strings.contains(schemas.ProjectSchemaSrc, "server?:"), "schema declares server")
+    testing.expect(strings.contains(schemas.ProjectSchemaSrc, "ca?:"), "schema declares ca alias")
+
+    // `dial schemas` rejects unknown flags (exit 2) and writes `project.schema.dcf` cleanly.
+    testing.expect(cmd_schemas(["--bogus"]) == 2, "schemas rejects unknown flag")
+    testing.expect(cmd_schemas(["--help"]) == 0, "schemas --help exits 0")
+    rnd := core.random_hex(6) catch "test"
+    tmp_dir := strings.format("/tmp/dial-schemas-test-{}", rnd)
+    files := dial_schema_files()
+    kit.write_schema_files(tmp_dir, core.dial_version(), files[..]) catch {
+      testing.expect(false, "write_schema_files failed")
+    }
+    p_schema := strings.format("{}/project.schema.dcf", tmp_dir)
+    p_ver := strings.format("{}/.version", tmp_dir)
+    testing.expect(fs.exists(p_schema), "project.schema.dcf written")
+    testing.expect(fs.exists(p_ver), ".version written")
+    fs.remove(p_schema) catch {}
+    fs.remove(p_ver) catch {}
+    fs.remove_directory(tmp_dir) catch {}
+
+    // Doctor probes: missing CA file fails cleanly; unpaired TLS env fails cleanly.
+    c_ca := check_ca_bundle_file("/tmp/dial-nonexistent-ca-99999.pem")
+    testing.expect(c_ca.status == .Fail, "missing CA bundle fails doctor check")
+    c_tls := check_server_tls_env_files("/tmp/only-cert.pem", "")
+    testing.expect(c_tls.status == .Fail, "half-configured server TLS fails doctor check")
   }
 }

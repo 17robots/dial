@@ -134,7 +134,7 @@ def main():
             errors.append(f"index.html: missing version v{version}")
         if f"github:17robots/dial@{version}" not in index_html:
             errors.append(f"index.html: missing mise install version {version}")
-        if 'data-tab="sops"' not in index_html or 'data-tab="kms"' not in index_html:
+        if 'data-tab="live"' not in index_html or 'data-tab="sops"' not in index_html or 'data-tab="kms"' not in index_html:
             errors.append("index.html: missing interactive hero tabs")
         if inspectors["index.html"].hl_spans < 10:
             errors.append(f"index.html: expected >= 10 highlight spans, got {inspectors['index.html'].hl_spans}")

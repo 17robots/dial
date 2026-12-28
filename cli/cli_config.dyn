@@ -1,0 +1,833 @@
+// Dial developer ergonomics: `dial login`, `dial logout`, `dial whoami`, `dial link`,
+// multi-context management (`dial context list|use|rm|current`), `dial doctor`,
+// user config (`~/.config/dial/config.dcf`, mode 0600 via `kit/context`), and
+// committed project config (`.dial.dcf`).
+
+use "core/io"
+use json "core/encoding/json"
+use "core/strings"
+use "std/console"
+use "std/fs"
+use "std/net/tls"
+use "std/process"
+use "std/terminal"
+use core "../core"
+use dcf "../deps/dcf"
+use kit "../deps/kit"
+
+struct ProjectConfig {
+  namespace: str,
+  server: str,
+  cacert: str,
+  mount: str,
+  has_token_key: bool,
+  parse_error: bool,
+  path: str,
+}
+
+fn dcf_find_str(node: *const dcf.Value, key: str) str {
+  if node == nil { return "" }
+  child := node.first
+  for child != nil {
+    if child.key == key && child.kind == .String { return child.text }
+    child = child.next
+  }
+  return ""
+}
+
+fn dcf_has_key(node: *const dcf.Value, key: str) bool {
+  if node == nil { return false }
+  child := node.first
+  for child != nil {
+    if child.key == key { return true }
+    child = child.next
+  }
+  return false
+}
+
+fn normalize_server_url(s: str) str {
+  t := strings.trim(s)
+  for t.len > 0 && t[t.len - 1] == '/' {
+    t = t[..t.len - 1]
+  }
+  return t
+}
+
+fn user_config_path() str in region {
+  explicit := strings.trim(kit.env_or("DIAL_CONFIG", ""))
+  if explicit.len > 0 { return expand_home_path(explicit) }
+  return kit.context_config_path("dial")
+}
+
+fn load_context_store() kit.ContextStore in region {
+  explicit := strings.trim(kit.env_or("DIAL_CONFIG", ""))
+  if explicit.len > 0 {
+    p := expand_home_path(explicit)
+    return kit.context_load_file(p)
+  }
+  return kit.context_load("dial")
+}
+
+fn save_context_store(store: *const kit.ContextStore) !io.IoErr {
+  try kit.context_save("dial", store)
+}
+
+fn load_active_context(args: []const str) kit.ContextEntry in region {
+  store := load_context_store()
+  want := find_flag(args, "--context", "")
+  if want.len == 0 { want = env_or("DIAL_CONTEXT", "") }
+  if want.len > 0 { return kit.context_find(&store, want) }
+  return kit.context_current(&store)
+}
+
+// Walks upward from `start_dir` (defaulting to current working directory when empty)
+// looking for a non-secret `.dial.dcf` project file.
+// Project configs NEVER provide a token, preventing cloned repos from hijacking credentials.
+fn find_project_config_from(start_dir: str) ProjectConfig in region out {
+  cand := kit.find_upward(start_dir, ".dial.dcf")
+  if cand.len == 0 { return .{} }
+  raw := fs.read_text_bounded(cand, 64 * 1024) catch { return .{ path: cand, parse_error: true } }
+  tree := dcf.parse_value(raw) catch { return .{ path: cand, parse_error: true } }
+  srv := normalize_server_url(dcf_find_str(tree, "server"))
+  if srv.len == 0 { srv = normalize_server_url(dcf_find_str(tree, "addr")) }
+  ca := strings.trim(dcf_find_str(tree, "cacert"))
+  if ca.len == 0 { ca = strings.trim(dcf_find_str(tree, "ca")) }
+  return .{
+    namespace: strings.trim(dcf_find_str(tree, "namespace")),
+    server: srv,
+    cacert: ca,
+    mount: strings.trim(dcf_find_str(tree, "mount")),
+    has_token_key: dcf_has_key(tree, "token"),
+    parse_error: false,
+    path: cand,
+  }
+}
+
+fn find_project_config() ProjectConfig in region out {
+  return find_project_config_from("")
+}
+
+fn dcf_quote_escaped(b: *strings.Builder, s: str) in region {
+  strings.push_byte(b, '"')
+  for ch in s {
+    if ch == '\\' {
+      strings.push(b, "\\\\")
+    } else if ch == '"' {
+      strings.push(b, "\\\"")
+    } else if ch == '\n' {
+      strings.push(b, "\\n")
+    } else if ch == '\r' {
+      strings.push(b, "\\r")
+    } else if ch == '\t' {
+      strings.push(b, "\\t")
+    } else {
+      strings.push_byte(b, ch)
+    }
+  }
+  strings.push_byte(b, '"')
+}
+
+fn resolve_ca_flag(args: []const str) str {
+  ca := find_flag(args, "--cacert", "")
+  if ca.len > 0 { return ca }
+  return find_flag(args, "--ca", "")
+}
+
+fn resolve_ca_env() str in region {
+  ca := env_or("DIAL_CACERT", "")
+  if ca.len > 0 { return ca }
+  return env_or("DIAL_CA", "")
+}
+
+fn cmd_login(args: []const str) i32 {
+  region cmd(label: "dial.cli.login", limit: 4 * 1024 * 1024) {
+    pos := positional_args(args)
+    store := load_context_store()
+    cur := kit.context_current(&store)
+    pcfg := find_project_config()
+
+    ctx_name := find_flag(args, "--name", "")
+    if ctx_name.len == 0 { ctx_name = find_flag(args, "--context", "") }
+    if ctx_name.len == 0 {
+      if store.current.len > 0 {
+        ctx_name = store.current
+      } else {
+        ctx_name = "default"
+      }
+    }
+
+    srv := find_flag(args, "--server", "")
+    if srv.len == 0 && pos.len >= 1 { srv = pos[0] }
+    if srv.len == 0 { srv = env_or("DIAL_ADDR", "") }
+    if srv.len == 0 && pcfg.server.len > 0 { srv = pcfg.server }
+    if srv.len == 0 && cur.server.len > 0 { srv = cur.server }
+    if srv.len == 0 { srv = "http://127.0.0.1:8200" }
+    srv = normalize_server_url(srv)
+
+    ca := resolve_ca_flag(args)
+    if ca.len == 0 { ca = resolve_ca_env() }
+    if ca.len == 0 && pcfg.cacert.len > 0 && (pcfg.server.len == 0 || normalize_server_url(pcfg.server) == srv) {
+      ca = pcfg.cacert
+    }
+    if ca.len == 0 && cur.cacert.len > 0 && (cur.name == ctx_name || normalize_server_url(cur.server) == srv) {
+      ca = cur.cacert
+    }
+
+    ns := find_flag(args, "--ns", "")
+    if ns.len == 0 { ns = find_flag(args, "--namespace", "") }
+    if ns.len == 0 { ns = env_or("DIAL_NAMESPACE", "") }
+    if ns.len == 0 && pcfg.namespace.len > 0 { ns = pcfg.namespace }
+
+    tok := find_flag(args, "--token", "")
+    if tok.len == 0 {
+      si := secret_arg(args, pos, 1, "value")
+      if si.error.len > 0 { return 2 }
+      if si.given {
+        tok = strings.trim(si.value)
+      } else {
+        if !terminal.is_attached(0) {
+          console.eprintln("usage: dial login [SERVER_URL] [--name CTX] [--token TOK | --value-env VAR | --value-file F|-] [--ca PEM]")
+          return 2
+        }
+        pr := kit.read_secret(strings.format("Bearer token for {}: ", srv))
+        if pr.cancelled {
+          console.eprintln("error: cancelled")
+          return 130
+        }
+        if !pr.ok || strings.trim(pr.value).len == 0 {
+          console.eprintln("error: token cannot be empty")
+          return 2
+        }
+        tok = strings.trim(pr.value)
+      }
+    }
+
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/auth/token/lookup-self", "") catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
+    if !resp.ok {
+      print_api_error(args, #cast(str, resp.body))
+      return 1
+    }
+
+    cfg_path := store.path
+    if cfg_path.len == 0 { cfg_path = user_config_path() }
+    if cfg_path.len == 0 {
+      console.eprintln("error: cannot determine config path (set HOME, XDG_CONFIG_HOME, or DIAL_CONFIG)")
+      return 1
+    }
+    store.path = cfg_path
+    kit.context_upsert(&store, .{
+      name: ctx_name,
+      server: srv,
+      token: tok,
+      namespace: ns,
+      cacert: ca,
+    }, true)
+    save_context_store(&store) catch {
+      console.eprintln("error: failed to save credentials to '{}'", cfg_path)
+      return 1
+    }
+
+    subj := ""
+    pols := ""
+    parsed := json.parse_borrowed_bytes(resp.body) catch nil
+    if parsed != nil {
+      subj = json.get<str>(parsed, "subject") catch ""
+      pols = json.get<str>(parsed, "policies") catch ""
+    }
+    if has_flag(args, "--json") {
+      console.println("{}", resp.body)
+      return 0
+    }
+    if subj.len > 0 {
+      console.println("Logged in as {} @ {} [context: {}] (policies: {})", subj, srv, ctx_name, pols)
+    } else {
+      console.println("Logged in to {} [context: {}]", srv, ctx_name)
+    }
+    console.println("Saved credentials to {} (mode 0600)", cfg_path)
+    return 0
+  }
+}
+
+fn cmd_logout(args: []const str) i32 {
+  region cmd(label: "dial.cli.logout", limit: 512 * 1024) {
+    pos := positional_args(args)
+    all := has_flag(args, "--all")
+    named := find_flag(args, "--context", "")
+    if named.len == 0 { named = find_flag(args, "--name", "") }
+    if named.len == 0 && pos.len >= 1 { named = pos[0] }
+    if (all && named.len > 0) || pos.len > 1 {
+      console.eprintln("usage: dial logout [CONTEXT | --all]")
+      return 2
+    }
+
+    store := load_context_store()
+    cfg_path := store.path
+    if cfg_path.len == 0 { cfg_path = user_config_path() }
+    if cfg_path.len == 0 || !fs.exists(cfg_path) || store.entries.len == 0 {
+      if cfg_path.len > 0 && fs.exists(cfg_path) {
+        fs.remove(cfg_path) catch {}
+      }
+      console.println("Not logged in (no saved credentials found).")
+      return 0
+    }
+
+    if all {
+      fs.remove(cfg_path) catch {
+        console.eprintln("error: failed to remove '{}'", cfg_path)
+        return 1
+      }
+      console.println("Logged out of all contexts (removed {}).", cfg_path)
+      return 0
+    }
+
+    target := named
+    if target.len == 0 { target = store.current }
+    if target.len == 0 && store.entries.len > 0 { target = store.entries[0].name }
+    if !kit.context_remove(&store, target) {
+      console.eprintln("error: context '{}' not found", target)
+      return 1
+    }
+    if store.entries.len == 0 {
+      fs.remove(cfg_path) catch {
+        console.eprintln("error: failed to remove '{}'", cfg_path)
+        return 1
+      }
+      console.println("Logged out of '{}' (removed {}).", target, cfg_path)
+      return 0
+    }
+    store.path = cfg_path
+    save_context_store(&store) catch {
+      console.eprintln("error: failed to update '{}'", cfg_path)
+      return 1
+    }
+    console.println("Logged out of '{}' (active context is now '{}').", target, store.current)
+    return 0
+  }
+}
+
+fn format_contexts_json(store: *const kit.ContextStore) str in region {
+  w := json.region_writer(256 + store.entries.len * 128)
+  json.object_begin(&w)
+  json.field(&w, "current", store.current)
+  json.key(&w, "contexts")
+  json.array_begin(&w)
+  for e in store.entries {
+    json.object_begin(&w)
+    json.field(&w, "name", e.name)
+    json.field(&w, "server", e.server)
+    if e.namespace.len > 0 { json.field(&w, "namespace", e.namespace) }
+    if e.cacert.len > 0 { json.field(&w, "cacert", e.cacert) }
+    json.field(&w, "has_token", e.token.len > 0)
+    json.field(&w, "current", e.name == store.current)
+    json.object_end(&w)
+  }
+  json.array_end(&w)
+  json.object_end(&w)
+  return json.finish(&w) catch "{\"current\":\"\",\"contexts\":[]}"
+}
+
+fn format_contexts_table(store: *const kit.ContextStore, color: bool) str in region {
+  if store.entries.len == 0 { return "No saved contexts (run `dial login <server-url>`)." }
+  headers: [5]str = ["", "NAME", "SERVER", "NAMESPACE", "CA"]
+  rows: [..][]const str
+  #reserve(&rows, store.entries.len)
+  for e in store.entries {
+    row := #alloc([]str, 5)
+    if e.name == store.current {
+      row[0] = kit.green("*", color)
+    } else {
+      row[0] = " "
+    }
+    row[1] = e.name
+    row[2] = e.server
+    if e.namespace.len > 0 {
+      row[3] = e.namespace
+    } else {
+      row[3] = "-"
+    }
+    if e.cacert.len > 0 {
+      row[4] = e.cacert
+    } else {
+      row[4] = "-"
+    }
+    #push(&rows, row[..])
+  }
+  return kit.format_table_styled(headers[..], rows[..], color)
+}
+
+fn cmd_context(args: []const str) i32 {
+  region cmd(label: "dial.cli.context", limit: 1024 * 1024) {
+    pos := positional_args(args)
+    sub := "list"
+    if pos.len > 0 { sub = pos[0] }
+    as_json := has_flag(args, "--json")
+
+    if sub == "list" || sub == "ls" {
+      if pos.len > 1 {
+        console.eprintln("usage: dial context list [--json]")
+        return 2
+      }
+      store := load_context_store()
+      if as_json {
+        console.println("{}", format_contexts_json(&store))
+        return 0
+      }
+      console.println("{}", format_contexts_table(&store, kit.use_color(1)))
+      return 0
+    }
+
+    if sub == "current" {
+      if pos.len > 1 {
+        console.eprintln("usage: dial context current [--json]")
+        return 2
+      }
+      store := load_context_store()
+      cur := kit.context_current(&store)
+      if as_json {
+        w := json.region_writer(256)
+        json.object_begin(&w)
+        json.field(&w, "name", cur.name)
+        json.field(&w, "server", cur.server)
+        if cur.namespace.len > 0 { json.field(&w, "namespace", cur.namespace) }
+        if cur.cacert.len > 0 { json.field(&w, "cacert", cur.cacert) }
+        json.field(&w, "has_token", cur.token.len > 0)
+        json.object_end(&w)
+        console.println("{}", json.finish(&w) catch "{}")
+        return 0
+      }
+      if cur.name.len == 0 {
+        console.eprintln("No active context (run `dial login <server-url>`).")
+        return 1
+      }
+      console.println("{}", cur.name)
+      return 0
+    }
+
+    if sub == "use" {
+      if pos.len != 2 {
+        console.eprintln("usage: dial context use <name>")
+        return 2
+      }
+      target := pos[1]
+      store := load_context_store()
+      if !kit.context_use(&store, target) {
+        cands: [..]str
+        #reserve(&cands, store.entries.len)
+        for e in store.entries { #push(&cands, e.name) }
+        sugg := kit.did_you_mean(target, cands[..])
+        if sugg.len > 0 {
+          console.eprintln("error: context '{}' not found — did you mean '{}'?", target, sugg)
+        } else {
+          console.eprintln("error: context '{}' not found (run `dial context list`)", target)
+        }
+        return 1
+      }
+      save_context_store(&store) catch {
+        console.eprintln("error: failed to save context config '{}'", store.path)
+        return 1
+      }
+      cur := kit.context_current(&store)
+      console.println("Switched active context to '{}' ({}).", cur.name, cur.server)
+      return 0
+    }
+
+    if sub == "rm" || sub == "remove" || sub == "delete" {
+      if pos.len != 2 {
+        console.eprintln("usage: dial context rm <name>")
+        return 2
+      }
+      target := pos[1]
+      store := load_context_store()
+      if !kit.context_remove(&store, target) {
+        console.eprintln("error: context '{}' not found", target)
+        return 1
+      }
+      cfg_path := store.path
+      if cfg_path.len == 0 { cfg_path = user_config_path() }
+      if store.entries.len == 0 {
+        if cfg_path.len > 0 && fs.exists(cfg_path) {
+          fs.remove(cfg_path) catch {
+            console.eprintln("error: failed to remove '{}'", cfg_path)
+            return 1
+          }
+        }
+        console.println("Removed context '{}' (no remaining contexts).", target)
+        return 0
+      }
+      store.path = cfg_path
+      save_context_store(&store) catch {
+        console.eprintln("error: failed to save context config '{}'", cfg_path)
+        return 1
+      }
+      console.println("Removed context '{}' (active context: '{}').", target, store.current)
+      return 0
+    }
+
+    ctx_subs: [4]str = ["list", "current", "use", "rm"]
+    sugg := kit.did_you_mean(sub, ctx_subs[..])
+    if sugg.len > 0 {
+      console.eprintln("error: unknown context command '{}' — did you mean '{}'?", sub, sugg)
+    } else {
+      console.eprintln("error: unknown context command '{}'; usage: dial context list|use|rm|current", sub)
+    }
+    return 2
+  }
+}
+
+fn cmd_whoami(args: []const str) i32 {
+  region cmd(label: "dial.cli.whoami", limit: 4 * 1024 * 1024) {
+    srv := resolve_server(args)
+    tok := resolve_token(args)
+    ca := resolve_cacert(args)
+    pcfg := find_project_config()
+    actx := load_active_context(args)
+    if tok.len == 0 {
+      console.eprintln("Not logged in to {} (run `dial login {}` or set DIAL_TOKEN).", srv, srv)
+      return 1
+    }
+    resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/auth/token/lookup-self", "") catch {
+      console.eprintln("error: cannot reach dial server at {}", srv)
+      return 1
+    }
+    if !resp.ok {
+      print_api_error(args, #cast(str, resp.body))
+      return 1
+    }
+    if has_flag(args, "--json") {
+      console.println("{}", resp.body)
+      return 0
+    }
+    parsed := json.parse_borrowed_bytes(resp.body) catch {
+      console.println("{}", resp.body)
+      return 0
+    }
+    subj := json.get<str>(parsed, "subject") catch ""
+    pols := json.get<str>(parsed, "policies") catch ""
+    id := json.get<str>(parsed, "id") catch ""
+    console.println("Subject:   {}", subj)
+    console.println("Server:    {}", srv)
+    if actx.name.len > 0 && normalize_server_url(actx.server) == normalize_server_url(srv) {
+      console.println("Context:   {}", actx.name)
+    }
+    console.println("Policies:  {}", pols)
+    if id.len > 0 { console.println("Token ID:  {}", id) }
+    if pcfg.path.len > 0 {
+      console.println("Project:   {} (namespace: {})", pcfg.path, pcfg.namespace)
+    }
+    return 0
+  }
+}
+
+fn cmd_link(args: []const str) i32 {
+  region cmd(label: "dial.cli.link", limit: 1024 * 1024) {
+    pos := positional_args(args)
+    ns := find_flag(args, "--ns", "")
+    if ns.len == 0 { ns = find_flag(args, "--namespace", "") }
+    if ns.len == 0 && pos.len >= 1 { ns = pos[0] }
+    if ns.len == 0 {
+      console.eprintln("usage: dial link <namespace> [--server URL] [--ca PEM]")
+      return 2
+    }
+    core.validate_path_name(ns, false) catch {
+      console.eprintln("error: invalid namespace '{}' (cannot contain '/' or control characters)", ns)
+      return 2
+    }
+    srv := normalize_server_url(find_flag(args, "--server", ""))
+    ca := resolve_ca_flag(args)
+
+    b := strings.make_builder(256)
+    strings.push(&b, "//@schema $dial/project\n")
+    strings.push(&b, "// Dial project config — safe to commit to Git (contains no secrets).\n")
+    strings.push(&b, "namespace = ")
+    dcf_quote_escaped(&b, ns)
+    strings.push_byte(&b, '\n')
+    if srv.len > 0 {
+      strings.push(&b, "server = ")
+      dcf_quote_escaped(&b, srv)
+      strings.push_byte(&b, '\n')
+    }
+    if ca.len > 0 {
+      strings.push(&b, "cacert = ")
+      dcf_quote_escaped(&b, ca)
+      strings.push_byte(&b, '\n')
+    }
+
+    atomic_write_text(".dial.dcf", strings.text(&b)) catch {
+      console.eprintln("error: failed to write .dial.dcf")
+      return 1
+    }
+    console.println("Linked this directory to namespace '{}' in .dial.dcf (safe to commit to Git).", ns)
+    console.println("Run `dial run -- <cmd>` to inject secrets from '{}'.", ns)
+    return 0
+  }
+}
+
+fn check_ca_bundle_file(path: str) kit.DoctorCheck in region {
+  if !fs.exists(path) {
+    return .{
+      name: "tls ca bundle",
+      status: .Fail,
+      detail: strings.format("'{}' does not exist", path),
+      hint: "pass a valid PEM CA bundle via --ca / --cacert or DIAL_CA / DIAL_CACERT",
+    }
+  }
+  raw := fs.read_all(path, 4 * 1024 * 1024) catch {
+    return .{
+      name: "tls ca bundle",
+      status: .Fail,
+      detail: strings.format("cannot read '{}'", path),
+      hint: "check file permissions on the CA bundle",
+    }
+  }
+  anchors := tls.load_pem_roots(raw) catch {
+    return .{
+      name: "tls ca bundle",
+      status: .Fail,
+      detail: strings.format("'{}' is not a valid PEM certificate bundle", path),
+      hint: "export the root CA PEM with `dial pki ca --raw > ca.pem`",
+    }
+  }
+  if anchors.len == 0 {
+    return .{
+      name: "tls ca bundle",
+      status: .Fail,
+      detail: strings.format("'{}' contains no certificates", path),
+      hint: "ensure the file contains at least one PEM CERTIFICATE block",
+    }
+  }
+  return .{
+    name: "tls ca bundle",
+    status: .Ok,
+    detail: strings.format("{} ({} root cert(s))", path, anchors.len),
+  }
+}
+
+fn check_server_tls_env_files(cert_path: str, key_path: str) kit.DoctorCheck in region {
+  if !core.tls_server_supported() {
+    return .{
+      name: "server tls",
+      status: .Fail,
+      detail: "native HTTPS server TLS is only supported on Linux",
+      hint: "run dial behind a TLS reverse proxy on this OS or unset DIAL_TLS_CERT / DIAL_TLS_KEY",
+    }
+  }
+  pair_err := core.validate_server_tls_pair(cert_path, key_path)
+  if pair_err.len > 0 {
+    return .{
+      name: "server tls",
+      status: .Fail,
+      detail: pair_err,
+      hint: "set both DIAL_TLS_CERT and DIAL_TLS_KEY (or unset both for plaintext dev mode)",
+    }
+  }
+  if !fs.exists(cert_path) {
+    return .{
+      name: "server tls",
+      status: .Fail,
+      detail: strings.format("cert file '{}' not found", cert_path),
+      hint: "update DIAL_TLS_CERT to point to a PEM certificate chain",
+    }
+  }
+  if !fs.exists(key_path) {
+    return .{
+      name: "server tls",
+      status: .Fail,
+      detail: strings.format("key file '{}' not found", key_path),
+      hint: "update DIAL_TLS_KEY to point to the matching PEM private key",
+    }
+  }
+  cert_raw := fs.read_text_bounded(cert_path, 1024 * 1024) catch ""
+  key_raw := fs.read_text_bounded(key_path, 1024 * 1024) catch ""
+  if !strings.contains(cert_raw, "-----BEGIN CERTIFICATE-----") {
+    return .{
+      name: "server tls",
+      status: .Fail,
+      detail: strings.format("'{}' does not contain a PEM CERTIFICATE block", cert_path),
+      hint: "verify DIAL_TLS_CERT is PEM-encoded",
+    }
+  }
+  if !strings.contains(key_raw, "PRIVATE KEY-----") {
+    return .{
+      name: "server tls",
+      status: .Fail,
+      detail: strings.format("'{}' does not contain a PEM PRIVATE KEY block", key_path),
+      hint: "verify DIAL_TLS_KEY is PEM-encoded",
+    }
+  }
+  return .{
+    name: "server tls",
+    status: .Ok,
+    detail: strings.format("cert={} key={}", cert_path, key_path),
+  }
+}
+
+fn cmd_doctor(args: []const str) i32 {
+  region cmd(label: "dial.cli.doctor", limit: 8 * 1024 * 1024) {
+    as_json := has_flag(args, "--json")
+    checks: [..]kit.DoctorCheck
+
+    // 1. dial version
+    #push(&checks, .{
+      name: "dial version",
+      status: .Ok,
+      detail: strings.format("v{}", core.dial_version()),
+    })
+
+    // 2. dcf binary on PATH
+    #push(&checks, kit.check_binary_on_path("dcf", false, "install dcf for .dial.dcf schema validation and editor LSP support"))
+
+    // 3. $dial schema prefix
+    #push(&checks, kit.check_dcf_prefix("dial"))
+
+    // 4. Saved CLI contexts
+    store := load_context_store()
+    actx := load_active_context(args)
+    if store.entries.len == 0 {
+      #push(&checks, .{
+        name: "active context",
+        status: .Warn,
+        detail: "no saved contexts",
+        hint: "run `dial login <server-url>` to save a context, or set DIAL_ADDR / DIAL_TOKEN",
+      })
+    } else if actx.name.len == 0 {
+      want_ctx := find_flag(args, "--context", env_or("DIAL_CONTEXT", ""))
+      #push(&checks, .{
+        name: "active context",
+        status: .Fail,
+        detail: strings.format("requested context '{}' not found", want_ctx),
+        hint: "run `dial context list` to see available contexts",
+      })
+    } else {
+      #push(&checks, .{
+        name: "active context",
+        status: .Ok,
+        detail: strings.format("{} -> {} ({} saved in {})", actx.name, actx.server, store.entries.len, store.path),
+      })
+    }
+
+    // 5. Project `.dial.dcf`
+    pcfg := find_project_config()
+    if pcfg.path.len == 0 {
+      #push(&checks, .{
+        name: "project .dial.dcf",
+        status: .Ok,
+        detail: "none found in current directory tree",
+      })
+    } else if pcfg.parse_error {
+      #push(&checks, .{
+        name: "project .dial.dcf",
+        status: .Fail,
+        detail: strings.format("failed to parse {}", pcfg.path),
+        hint: "run `dcf check .dial.dcf` to inspect syntax errors",
+      })
+    } else if pcfg.has_token_key {
+      #push(&checks, .{
+        name: "project .dial.dcf",
+        status: .Warn,
+        detail: strings.format("{} contains a 'token' key (ignored for security)", pcfg.path),
+        hint: "remove 'token' from .dial.dcf and store tokens via `dial login` or DIAL_TOKEN",
+      })
+    } else {
+      ns_disp := pcfg.namespace
+      if ns_disp.len == 0 { ns_disp = "default" }
+      #push(&checks, .{
+        name: "project .dial.dcf",
+        status: .Ok,
+        detail: strings.format("{} (namespace: {})", pcfg.path, ns_disp),
+      })
+    }
+
+    // 6. Client CA bundle validity (if configured)
+    ca := resolve_cacert(args)
+    if ca.len > 0 {
+      #push(&checks, check_ca_bundle_file(ca))
+    }
+
+    // 7. Server TLS cert/key files (if DIAL_TLS_CERT / DIAL_TLS_KEY set)
+    env_cert := env_or("DIAL_TLS_CERT", "")
+    env_key := env_or("DIAL_TLS_KEY", "")
+    if env_cert.len > 0 || env_key.len > 0 {
+      #push(&checks, check_server_tls_env_files(env_cert, env_key))
+    }
+
+    // 8. Server health & seal status (if configured)
+    explicit_srv := find_flag(args, "--server", "")
+    if explicit_srv.len == 0 { explicit_srv = env_or("DIAL_ADDR", "") }
+    if explicit_srv.len == 0 && pcfg.server.len > 0 { explicit_srv = pcfg.server }
+    if explicit_srv.len == 0 && actx.server.len > 0 { explicit_srv = actx.server }
+
+    if explicit_srv.len == 0 {
+      #push(&checks, .{
+        name: "server health",
+        status: .Warn,
+        detail: "no server configured",
+        hint: "pass --server URL, set DIAL_ADDR, or run `dial login <url>`",
+      })
+    } else {
+      srv := normalize_server_url(explicit_srv)
+      hresp := core.dial_api_request_with_ca(srv, "", ca, "GET", "/v1/sys/health", "") catch .{
+        status: 0,
+        ok: false,
+      }
+      if hresp.status == 0 {
+        #push(&checks, .{
+          name: "server health",
+          status: .Fail,
+          detail: strings.format("cannot reach {}", srv),
+          hint: "check that `dial server` is running and --ca / DIAL_CA matches if using HTTPS",
+        })
+      } else if !hresp.ok {
+        #push(&checks, .{
+          name: "server health",
+          status: .Fail,
+          detail: strings.format("{} returned HTTP {}", srv, hresp.status),
+          hint: "inspect server logs for errors",
+        })
+      } else {
+        parsed := json.parse_borrowed_bytes(hresp.body) catch nil
+        if parsed == nil {
+          #push(&checks, .{
+            name: "server health",
+            status: .Warn,
+            detail: strings.format("{} returned non-JSON health response", srv),
+          })
+        } else {
+          init_ok := json.get<bool>(parsed, "initialized") catch false
+          sealed := json.get<bool>(parsed, "sealed") catch true
+          sver := json.get<str>(parsed, "version") catch ""
+          tls_on := json.get<bool>(parsed, "tls") catch false
+          prog := json.get<i64>(parsed, "unseal_progress") catch 0
+          thr := json.get<i64>(parsed, "threshold") catch 0
+          if !init_ok {
+            #push(&checks, .{
+              name: "server health",
+              status: .Warn,
+              detail: strings.format("{} reachable (v{}, uninitialized)", srv, sver),
+              hint: "initialize the vault with `dial init`",
+            })
+          } else if sealed {
+            #push(&checks, .{
+              name: "server health",
+              status: .Warn,
+              detail: strings.format("{} reachable (v{}, sealed {}/{})", srv, sver, prog, thr),
+              hint: "unseal the vault with `dial unseal`",
+            })
+          } else {
+            tls_txt := "http"
+            if tls_on { tls_txt = "tls" }
+            #push(&checks, .{
+              name: "server health",
+              status: .Ok,
+              detail: strings.format("{} healthy (v{}, unsealed, {})", srv, sver, tls_txt),
+            })
+          }
+        }
+      }
+    }
+
+    return kit.run_doctor_report("dial", core.dial_version(), checks[..], as_json)
+  }
+}

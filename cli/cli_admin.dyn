@@ -7,6 +7,7 @@ use "std/console"
 use "std/fs"
 use "std/terminal"
 use core "../core"
+use kit "../deps/kit"
 
 // Shows secrets that `dial server` generated itself. At a terminal they are printed.
 // Otherwise stdout is a log (systemd sends it to journald), so they go to a 0600 file
@@ -53,6 +54,13 @@ fn cmd_server(args: []const str) i32 {
 
   region app(label: "dial.server", limit: 1024 * 1024) {
     webhook := find_flag(args, "--audit-webhook", env_or("DIAL_AUDIT_WEBHOOK", ""))
+    tls_cert := find_flag(args, "--tls-cert", env_or("DIAL_TLS_CERT", ""))
+    tls_key := find_flag(args, "--tls-key", env_or("DIAL_TLS_KEY", ""))
+    tls_err := core.validate_server_tls_pair(tls_cert, tls_key)
+    if tls_err.len > 0 {
+      console.eprintln("error: {}", tls_err)
+      return 2
+    }
 
     store := core.open_store(state_path) catch {
       console.eprintln("error: failed to open dial store '{}'", state_path)
@@ -136,7 +144,10 @@ fn cmd_server(args: []const str) i32 {
       bind_addr: bind_addr,
       port: port,
       enable_ui: ui_on,
+      dev_mode: dev_mode,
       audit_webhook: webhook,
+      tls_cert: tls_cert,
+      tls_key: tls_key,
     }
     core.serve_dial(&store, &cfg) catch {
       console.eprintln("error: dial server exited with error")
@@ -162,8 +173,18 @@ fn cmd_init(args: []const str) i32 {
       console.eprintln("error: cannot reach dial server at {}", srv)
       return 1
     }
-    console.println("{}", resp.body)
-    return exit_code(resp.ok)
+    body_s := #cast(str, resp.body)
+    if !resp.ok {
+      print_api_error(args, body_s)
+      return 1
+    }
+    if wants_human(args) {
+      out := format_init_detail(body_s, kit.use_color(1)) catch body_s
+      console.println("{}", out)
+      return 0
+    }
+    console.println("{}", body_s)
+    return 0
   }
 }
 
@@ -172,19 +193,42 @@ fn cmd_unseal(args: []const str) i32 {
     pos := positional_args(args)
     share := secret_arg(args, pos, 0, "value")
     if share.error.len > 0 { return 2 }
+    share_val := strings.trim(share.value)
     if !share.given {
-      console.eprintln("usage: dial unseal <share | --value-env VAR | --value-file F|-> [--server URL]")
-      return 2
+      if !terminal.is_attached(0) {
+        console.eprintln("usage: dial unseal [share | --value-env VAR | --value-file F|-] [--server URL]")
+        return 2
+      }
+      pr := kit.read_secret("Unseal share: ")
+      if pr.cancelled {
+        console.eprintln("error: cancelled")
+        return 130
+      }
+      if !pr.ok || strings.trim(pr.value).len == 0 {
+        console.eprintln("error: unseal share cannot be empty")
+        return 2
+      }
+      share_val = strings.trim(pr.value)
     }
     srv := resolve_server(args)
     ca := resolve_cacert(args)
-    body := strings.format("{{\"share\":{}}}", json.write_string(strings.trim(share.value)))
+    body := strings.format("{{\"share\":{}}}", json.write_string(share_val))
     resp := core.dial_api_request_with_ca(srv, "", ca, "POST", "/v1/sys/unseal", body) catch {
       console.eprintln("error: cannot reach dial server at {}", srv)
       return 1
     }
-    console.println("{}", resp.body)
-    return exit_code(resp.ok)
+    body_s := #cast(str, resp.body)
+    if !resp.ok {
+      print_api_error(args, body_s)
+      return 1
+    }
+    if wants_human(args) {
+      out := format_unseal_detail(body_s, kit.use_color(1)) catch body_s
+      console.println("{}", out)
+      return 0
+    }
+    console.println("{}", body_s)
+    return 0
   }
 }
 
@@ -197,8 +241,18 @@ fn cmd_seal(args: []const str) i32 {
       console.eprintln("error: cannot reach dial server at {}", srv)
       return 1
     }
-    console.println("{}", resp.body)
-    return exit_code(resp.ok)
+    body_s := #cast(str, resp.body)
+    if !resp.ok {
+      print_api_error(args, body_s)
+      return 1
+    }
+    if wants_human(args) {
+      out := format_seal_detail(body_s, kit.use_color(1)) catch body_s
+      console.println("{}", out)
+      return 0
+    }
+    console.println("{}", body_s)
+    return 0
   }
 }
 
@@ -210,8 +264,18 @@ fn cmd_status(args: []const str) i32 {
       console.eprintln("error: cannot reach dial server at {}", srv)
       return 1
     }
-    console.println("{}", resp.body)
-    return exit_code(resp.ok)
+    body_s := #cast(str, resp.body)
+    if !resp.ok {
+      print_api_error(args, body_s)
+      return 1
+    }
+    if wants_human(args) {
+      out := format_status_detail(body_s, kit.use_color(1)) catch body_s
+      console.println("{}", out)
+      return 0
+    }
+    console.println("{}", body_s)
+    return 0
   }
 }
 
@@ -227,14 +291,26 @@ fn cmd_transit(args: []const str) i32 {
     tok := resolve_token(args)
     ca := resolve_cacert(args)
     raw_out := has_flag(args, "--raw")
+    human := wants_human(args)
+    color := kit.use_color(1)
 
     if sub == "list" {
       resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/transit/keys", "") catch {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
-      console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      body_s := #cast(str, resp.body)
+      if !resp.ok {
+        print_api_error(args, body_s)
+        return 1
+      }
+      if human {
+        out := format_transit_list_table(body_s, color) catch body_s
+        console.println("{}", out)
+        return 0
+      }
+      console.println("{}", body_s)
+      return 0
     }
     if pos.len < 2 {
       console.eprintln("usage: dial transit {} <key> [value]", sub)
@@ -248,16 +324,36 @@ fn cmd_transit(args: []const str) i32 {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
-      console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      body_s := #cast(str, resp.body)
+      if !resp.ok {
+        print_api_error(args, body_s)
+        return 1
+      }
+      if human {
+        out := format_transit_key_detail(body_s, "Created", color) catch body_s
+        console.println("{}", out)
+        return 0
+      }
+      console.println("{}", body_s)
+      return 0
     }
     if sub == "rotate" {
       resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", strings.format("/v1/transit/keys/{}/rotate", enc(key_name)), "{}") catch {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
-      console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      body_s := #cast(str, resp.body)
+      if !resp.ok {
+        print_api_error(args, body_s)
+        return 1
+      }
+      if human {
+        out := format_transit_key_detail(body_s, "Rotated", color) catch body_s
+        console.println("{}", out)
+        return 0
+      }
+      console.println("{}", body_s)
+      return 0
     }
     if sub == "config" {
       mv_f := int_flag(args, "--min-decryption-version", 0)
@@ -271,8 +367,18 @@ fn cmd_transit(args: []const str) i32 {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
-      console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      body_s := #cast(str, resp.body)
+      if !resp.ok {
+        print_api_error(args, body_s)
+        return 1
+      }
+      if human {
+        out := format_transit_key_detail(body_s, "Updated", color) catch body_s
+        console.println("{}", out)
+        return 0
+      }
+      console.println("{}", body_s)
+      return 0
     }
     if sub == "verify" {
       if pos.len < 4 {
@@ -284,8 +390,18 @@ fn cmd_transit(args: []const str) i32 {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
-      console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      body_s := #cast(str, resp.body)
+      if !resp.ok {
+        print_api_error(args, body_s)
+        return 1
+      }
+      if human {
+        out := format_transit_data_detail(body_s, "verify", color) catch body_s
+        console.println("{}", out)
+        return 0
+      }
+      console.println("{}", body_s)
+      return 0
     }
     if sub == "encrypt" || sub == "decrypt" || sub == "rewrap" || sub == "sign" {
       tv := secret_arg(args, pos, 2, "value")
@@ -301,7 +417,12 @@ fn cmd_transit(args: []const str) i32 {
           console.eprintln("error: cannot reach dial server at {}", srv)
           return 1
         }
-        if resp.ok && raw_out {
+        body_s := #cast(str, resp.body)
+        if !resp.ok {
+          print_api_error(args, body_s)
+          return 1
+        }
+        if raw_out {
           parsed := json.parse_borrowed_bytes(resp.body) catch nil
           if parsed != nil {
             data := json.object_get(parsed, "data")
@@ -312,8 +433,13 @@ fn cmd_transit(args: []const str) i32 {
             }
           }
         }
-        console.println("{}", resp.body)
-        return exit_code(resp.ok)
+        if human {
+          out := format_transit_data_detail(body_s, "encrypt", color) catch body_s
+          console.println("{}", out)
+          return 0
+        }
+        console.println("{}", body_s)
+        return 0
       }
       if sub == "sign" {
         body := strings.format("{{\"input\":{}}}", json.write_string(core.b64_encode(val)))
@@ -321,7 +447,12 @@ fn cmd_transit(args: []const str) i32 {
           console.eprintln("error: cannot reach dial server at {}", srv)
           return 1
         }
-        if resp.ok && raw_out {
+        body_s := #cast(str, resp.body)
+        if !resp.ok {
+          print_api_error(args, body_s)
+          return 1
+        }
+        if raw_out {
           parsed := json.parse_borrowed_bytes(resp.body) catch nil
           if parsed != nil {
             data := json.object_get(parsed, "data")
@@ -332,15 +463,25 @@ fn cmd_transit(args: []const str) i32 {
             }
           }
         }
-        console.println("{}", resp.body)
-        return exit_code(resp.ok)
+        if human {
+          out := format_transit_data_detail(body_s, "sign", color) catch body_s
+          console.println("{}", out)
+          return 0
+        }
+        console.println("{}", body_s)
+        return 0
       }
       body := strings.format("{{\"ciphertext\":{}}}", json.write_string(val))
       resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", strings.format("/v1/transit/{}/{}", sub, enc(key_name)), body) catch {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
-      if resp.ok && raw_out {
+      body_s := #cast(str, resp.body)
+      if !resp.ok {
+        print_api_error(args, body_s)
+        return 1
+      }
+      if raw_out {
         parsed := json.parse_borrowed_bytes(resp.body) catch nil
         if parsed != nil {
           data := json.object_get(parsed, "data")
@@ -357,11 +498,16 @@ fn cmd_transit(args: []const str) i32 {
           }
         }
       }
-      console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      if human {
+        out := format_transit_data_detail(body_s, sub, color) catch body_s
+        console.println("{}", out)
+        return 0
+      }
+      console.println("{}", body_s)
+      return 0
     }
     tr_subs: [9]str = ["list", "create", "encrypt", "decrypt", "rotate", "rewrap", "sign", "verify", "config"]
-    sugg := suggest_command(sub, tr_subs[..])
+    sugg := kit.did_you_mean(sub, tr_subs[..])
     if sugg.len > 0 {
       console.eprintln("error: unknown transit command '{}' — did you mean '{}'?", sub, sugg)
     } else {
@@ -382,6 +528,9 @@ fn cmd_pki(args: []const str) i32 {
     srv := resolve_server(args)
     tok := resolve_token(args)
     ca := resolve_cacert(args)
+    human := wants_human(args)
+    color := kit.use_color(1)
+
     if sub == "init" {
       cn := find_flag(args, "--cn", "Dial Internal Root CA")
       force_s := "false"
@@ -391,15 +540,30 @@ fn cmd_pki(args: []const str) i32 {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
-      console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      body_s := #cast(str, resp.body)
+      if !resp.ok {
+        print_api_error(args, body_s)
+        return 1
+      }
+      if human {
+        out := format_pki_ca_detail(body_s, color) catch body_s
+        console.println("{}", out)
+        return 0
+      }
+      console.println("{}", body_s)
+      return 0
     }
     if sub == "ca" {
       resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/pki/ca", "") catch {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
-      if resp.ok && has_flag(args, "--raw") {
+      body_s := #cast(str, resp.body)
+      if !resp.ok {
+        print_api_error(args, body_s)
+        return 1
+      }
+      if has_flag(args, "--raw") {
         parsed := json.parse_borrowed_bytes(resp.body) catch nil
         if parsed != nil {
           pem := json.get<str>(parsed, "cert_pem") catch ""
@@ -409,8 +573,13 @@ fn cmd_pki(args: []const str) i32 {
           }
         }
       }
-      console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      if human {
+        out := format_pki_ca_detail(body_s, color) catch body_s
+        console.println("{}", out)
+        return 0
+      }
+      console.println("{}", body_s)
+      return 0
     }
     if sub == "issue" {
       if pos.len < 2 {
@@ -441,8 +610,18 @@ fn cmd_pki(args: []const str) i32 {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
-      console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      body_s := #cast(str, resp.body)
+      if !resp.ok {
+        print_api_error(args, body_s)
+        return 1
+      }
+      if has_flag(args, "--table") && !has_flag(args, "--json") {
+        out := format_pki_issued_detail(body_s, color) catch body_s
+        console.println("{}", out)
+        return 0
+      }
+      console.println("{}", body_s)
+      return 0
     }
     if sub == "access-cert" {
       subj := find_flag(args, "--subject", "")
@@ -471,16 +650,31 @@ fn cmd_pki(args: []const str) i32 {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
-      console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      body_s := #cast(str, resp.body)
+      if !resp.ok {
+        print_api_error(args, body_s)
+        return 1
+      }
+      console.println("{}", body_s)
+      return 0
     }
     if sub == "certs" {
       resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", "/v1/pki/certs", "") catch {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
-      console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      body_s := #cast(str, resp.body)
+      if !resp.ok {
+        print_api_error(args, body_s)
+        return 1
+      }
+      if human {
+        out := format_pki_certs_table(body_s, color) catch body_s
+        console.println("{}", out)
+        return 0
+      }
+      console.println("{}", body_s)
+      return 0
     }
     if sub == "revoke" {
       if pos.len < 2 {
@@ -500,11 +694,20 @@ fn cmd_pki(args: []const str) i32 {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
-      console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      body_s := #cast(str, resp.body)
+      if !resp.ok {
+        print_api_error(args, body_s)
+        return 1
+      }
+      if human {
+        console.println("Revoked certificate serial {}.", ser)
+        return 0
+      }
+      console.println("{}", body_s)
+      return 0
     }
     pki_subs: [6]str = ["init", "ca", "issue", "access-cert", "certs", "revoke"]
-    sugg := suggest_command(sub, pki_subs[..])
+    sugg := kit.did_you_mean(sub, pki_subs[..])
     if sugg.len > 0 {
       console.eprintln("error: unknown pki command '{}' — did you mean '{}'?", sub, sugg)
     } else {
@@ -525,6 +728,9 @@ fn cmd_token(args: []const str) i32 {
     srv := resolve_server(args)
     tok := resolve_token(args)
     ca := resolve_cacert(args)
+    human := wants_human(args)
+    color := kit.use_color(1)
+
     if sub == "create" {
       region sec(label: "dial.cli.token_create", limit: 256 * 1024, zero_on_exit: true) {
         // Without --subject the server gives the token a subject of its own ("tok-<id>").
@@ -540,8 +746,18 @@ fn cmd_token(args: []const str) i32 {
           console.eprintln("error: cannot reach dial server at {}", srv)
           return 1
         }
-        console.println("{}", resp.body)
-        return exit_code(resp.ok)
+        body_s := #cast(str, resp.body)
+        if !resp.ok {
+          print_api_error(args, body_s)
+          return 1
+        }
+        if human {
+          out := format_token_create_detail(body_s, color) catch body_s
+          console.println("{}", out)
+          return 0
+        }
+        console.println("{}", body_s)
+        return 0
       }
     }
     if sub == "list" {
@@ -549,8 +765,18 @@ fn cmd_token(args: []const str) i32 {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
-      console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      body_s := #cast(str, resp.body)
+      if !resp.ok {
+        print_api_error(args, body_s)
+        return 1
+      }
+      if human {
+        out := format_tokens_list_table(body_s, color) catch body_s
+        console.println("{}", out)
+        return 0
+      }
+      console.println("{}", body_s)
+      return 0
     }
     if sub == "revoke" {
       if pos.len < 2 {
@@ -562,11 +788,20 @@ fn cmd_token(args: []const str) i32 {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
-      console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      body_s := #cast(str, resp.body)
+      if !resp.ok {
+        print_api_error(args, body_s)
+        return 1
+      }
+      if human {
+        console.println("Revoked token '{}'.", pos[1])
+        return 0
+      }
+      console.println("{}", body_s)
+      return 0
     }
     tok_subs: [3]str = ["create", "list", "revoke"]
-    sugg := suggest_command(sub, tok_subs[..])
+    sugg := kit.did_you_mean(sub, tok_subs[..])
     if sugg.len > 0 {
       console.eprintln("error: unknown token command '{}' — did you mean '{}'?", sub, sugg)
     } else {
@@ -578,6 +813,8 @@ fn cmd_token(args: []const str) i32 {
 
 fn cmd_audit(args: []const str) i32 {
   region cmd(label: "dial.cli.audit", limit: 8 * 1024 * 1024) {
+    human := wants_human(args)
+    color := kit.use_color(1)
     state := find_flag(args, "--state", "")
     if state.len > 0 {
       if !has_flag(args, "--verify") {
@@ -595,7 +832,13 @@ fn cmd_audit(args: []const str) i32 {
       }
       defer core.close_store(&store)
       vr := core.verify_audit_chain(&store)
-      console.println("{}", core.audit_verify_json(&vr))
+      j := core.audit_verify_json(&vr)
+      if human {
+        out := format_audit_verify_detail(j, color) catch j
+        console.println("{}", out)
+      } else {
+        console.println("{}", j)
+      }
       return exit_code(vr.ok)
     }
     srv := resolve_server(args)
@@ -606,8 +849,23 @@ fn cmd_audit(args: []const str) i32 {
         console.eprintln("error: cannot reach dial server at {}", srv)
         return 1
       }
-      console.println("{}", resp.body)
-      return exit_code(resp.ok)
+      body_s := #cast(str, resp.body)
+      if !resp.ok {
+        if resp.status == 409 && human {
+          out := format_audit_verify_detail(body_s, color) catch body_s
+          console.println("{}", out)
+          return 1
+        }
+        print_api_error(args, body_s)
+        return 1
+      }
+      if human {
+        out := format_audit_verify_detail(body_s, color) catch body_s
+        console.println("{}", out)
+        return 0
+      }
+      console.println("{}", body_s)
+      return 0
     }
     lim_f := int_flag(args, "--limit", 100)
     if !lim_f.ok { return 2 }
@@ -623,7 +881,17 @@ fn cmd_audit(args: []const str) i32 {
       console.eprintln("error: cannot reach dial server at {}", srv)
       return 1
     }
-    console.println("{}", resp.body)
-    return exit_code(resp.ok)
+    body_s := #cast(str, resp.body)
+    if !resp.ok {
+      print_api_error(args, body_s)
+      return 1
+    }
+    if human {
+      out := format_audit_list_table(body_s, color) catch body_s
+      console.println("{}", out)
+      return 0
+    }
+    console.println("{}", body_s)
+    return 0
   }
 }

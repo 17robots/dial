@@ -194,6 +194,55 @@ DIAL_KEY="$KEY_HEX" "$DIAL_BIN" run --file "$TMP_DIR/sec.dcf" -- env | grep '^DB
 DIAL_KEY="$KEY_HEX" "$DIAL_BIN" decrypt "$TMP_DIR/sec.dcf" | grep -q 'my-prod-pass'
 pass "SOPS-style Git-safe DCF encrypt/decrypt; --key, DIAL_KEY and DIAL_KEY_FILE"
 
+# Full .env support: SOPS encrypt/decrypt, dial run --file .env, kv import (plain + encrypted) and kv export.
+cat > "$TMP_DIR/.env.prod" <<'EOF'
+# prod secrets
+DATABASE_URL=postgres://app:secret@db.internal:5432/app
+export STRIPE_KEY='sk_live_env_99'
+MSG="hello world #1"
+EOF
+"$DIAL_BIN" encrypt "$TMP_DIR/.env.prod" --key "$KEY_HEX" -i >/dev/null
+grep -q 'ENC\[dial-v1:' "$TMP_DIR/.env.prod"
+if grep -q 'sk_live_env_99' "$TMP_DIR/.env.prod"; then fail ".env encrypt left value plaintext"; fi
+if grep -q 'postgres://' "$TMP_DIR/.env.prod"; then fail ".env encrypt left unquoted URL plaintext"; fi
+DIAL_KEY="$KEY_HEX" "$DIAL_BIN" run --file "$TMP_DIR/.env.prod" -- env | grep '^DATABASE_URL=postgres://app:secret@db.internal:5432/app$' >/dev/null
+DIAL_KEY="$KEY_HEX" "$DIAL_BIN" run --file "$TMP_DIR/.env.prod" -- env | grep '^STRIPE_KEY=sk_live_env_99$' >/dev/null
+DIAL_KEY="$KEY_HEX" "$DIAL_BIN" run --file "$TMP_DIR/.env.prod" -- env | grep '^MSG=hello world #1$' >/dev/null
+DIAL_KEY="$KEY_HEX" "$DIAL_BIN" kv import "$TMP_DIR/.env.prod" --ns envsmoke >/dev/null
+[[ "$("$DIAL_BIN" kv get envsmoke/STRIPE_KEY)" == "sk_live_env_99" ]] || fail "kv import encrypted .env"
+"$DIAL_BIN" kv export envsmoke --out "$TMP_DIR/exported.env" >/dev/null
+grep -q '^STRIPE_KEY=sk_live_env_99$' "$TMP_DIR/exported.env"
+grep -q '^MSG="hello world #1"$' "$TMP_DIR/exported.env"
+# Whole-file (--full) encryption hides keys and comments and auto-decrypts everywhere.
+printf '# hidden comment\nSECRET_KEY=full_secret_42\n' > "$TMP_DIR/.env.full"
+"$DIAL_BIN" encrypt "$TMP_DIR/.env.full" --full --key "$KEY_HEX" -i >/dev/null
+grep -q '^ENC\[dial-file-v1:' "$TMP_DIR/.env.full"
+if grep -q 'SECRET_KEY' "$TMP_DIR/.env.full"; then fail "--full encrypt leaked key name"; fi
+if grep -q 'hidden comment' "$TMP_DIR/.env.full"; then fail "--full encrypt leaked comment"; fi
+DIAL_KEY="$KEY_HEX" "$DIAL_BIN" run --file "$TMP_DIR/.env.full" -- env | grep '^SECRET_KEY=full_secret_42$' >/dev/null
+DIAL_KEY="$KEY_HEX" "$DIAL_BIN" kv import "$TMP_DIR/.env.full" --ns envfull >/dev/null
+[[ "$("$DIAL_BIN" kv get envfull/SECRET_KEY)" == "full_secret_42" ]] || fail "kv import --full encrypted .env"
+DIAL_KEY="$KEY_HEX" "$DIAL_BIN" decrypt "$TMP_DIR/.env.full" | grep -q '^SECRET_KEY=full_secret_42$'
+pass "Full .env support: value-only & --full encrypt/decrypt, dial run --file .env, kv import & kv export"
+
+# dial login + dial whoami + dial link (.dial.dcf) + zero-flag dial run + cross-server token protection.
+DIAL_ABS="$(cd "$(dirname "$DIAL_BIN")" && pwd)/$(basename "$DIAL_BIN")"
+mkdir -p "$TMP_DIR/linked-repo/sub"
+CFG_PATH="$TMP_DIR/user-cfg/config.dcf"
+env -u DIAL_ADDR -u DIAL_TOKEN DIAL_CONFIG="$CFG_PATH" "$DIAL_ABS" login "$DIAL_ADDR" --token "$DIAL_TOKEN" >/dev/null
+[[ "$(stat -c %a "$CFG_PATH" 2>/dev/null || stat -f %Lp "$CFG_PATH")" == "600" ]] || fail "dial login config must be 0600"
+(cd "$TMP_DIR/linked-repo" && env -u DIAL_ADDR -u DIAL_TOKEN DIAL_CONFIG="$CFG_PATH" "$DIAL_ABS" link envsmoke >/dev/null)
+grep -q 'namespace = "envsmoke"' "$TMP_DIR/linked-repo/.dial.dcf"
+(cd "$TMP_DIR/linked-repo/sub" && env -u DIAL_ADDR -u DIAL_TOKEN DIAL_CONFIG="$CFG_PATH" "$DIAL_ABS" whoami | grep -q 'namespace: envsmoke')
+(cd "$TMP_DIR/linked-repo/sub" && env -u DIAL_ADDR -u DIAL_TOKEN DIAL_CONFIG="$CFG_PATH" "$DIAL_ABS" run -- env | grep -q '^STRIPE_KEY=sk_live_env_99$')
+# Saved token must NOT be sent to a different --server URL.
+if env -u DIAL_ADDR -u DIAL_TOKEN DIAL_CONFIG="$CFG_PATH" "$DIAL_ABS" whoami --server "http://127.0.0.1:1" >/dev/null 2>&1; then
+  fail "dial whoami sent saved token to a different server"
+fi
+env -u DIAL_ADDR -u DIAL_TOKEN DIAL_CONFIG="$CFG_PATH" "$DIAL_ABS" logout >/dev/null
+[[ ! -e "$CFG_PATH" ]] || fail "dial logout did not remove config file"
+pass "dial login (0600), dial link (.dial.dcf), zero-flag dial run, cross-server token isolation & logout"
+
 # --- policies --------------------------------------------------------------
 
 # Prefixes stop at path boundaries; KV list is scoped to the namespace asked for.
@@ -457,5 +506,61 @@ for f in au.db.init-secrets au.key au.db vault.db; do
   [[ "$mode" == "600" ]] || fail "$f is mode $mode, want 600"
 done
 pass "auto-unseal init secrets go to a 0600 file off a TTY; keyfile and vault.db are 0600"
+
+# --- Wave 3A: unknown flags, -- separator, multi-context, schemas, doctor, native TLS & dev suite links ---
+
+# Unknown flags fail with exit 2 and did-you-mean suggestion; literal `-` secret works after `--`.
+rc_unk=0
+"$DIAL_BIN" kv set prod/bad --ttl-secs 60 mysecret >"$TMP_DIR/unk.out" 2>&1 || rc_unk=$?
+[[ "$rc_unk" -eq 2 ]] || fail "unknown flag exited $rc_unk, want 2: $(cat "$TMP_DIR/unk.out")"
+grep -q "did you mean '--ttl'" "$TMP_DIR/unk.out" || fail "missing --ttl suggestion: $(cat "$TMP_DIR/unk.out")"
+"$DIAL_BIN" kv set prod/dash_val -- -literal-dash-secret >/dev/null
+[[ "$("$DIAL_BIN" kv get prod/dash_val)" == "-literal-dash-secret" ]] || fail "kv set -- -literal-dash-secret failed"
+# Non-TTY unseal without a share argument fails closed with exit 2.
+rc_uns=0
+"$DIAL_BIN" unseal </dev/null >"$TMP_DIR/uns.out" 2>&1 || rc_uns=$?
+[[ "$rc_uns" -eq 2 ]] || fail "non-TTY unseal exited $rc_uns, want 2: $(cat "$TMP_DIR/uns.out")"
+pass "unknown flag rejected (exit 2 + suggestion), -- separator works, non-TTY unseal fails closed"
+
+# Multi-context: login two named contexts, list/use/current/rm, and verify --table on admin commands.
+MCTX_CFG="$TMP_DIR/mctx/config.dcf"
+env -u DIAL_ADDR -u DIAL_TOKEN DIAL_CONFIG="$MCTX_CFG" "$DIAL_BIN" login "$DIAL_ADDR" --name primary --token "$DIAL_TOKEN" >/dev/null
+env -u DIAL_ADDR -u DIAL_TOKEN DIAL_CONFIG="$MCTX_CFG" "$DIAL_BIN" login "$DIAL_ADDR" --name secondary --token "$DIAL_TOKEN" >/dev/null
+[[ "$(env -u DIAL_ADDR -u DIAL_TOKEN DIAL_CONFIG="$MCTX_CFG" "$DIAL_BIN" context current)" == "secondary" ]] || fail "context current should be secondary"
+env -u DIAL_ADDR -u DIAL_TOKEN DIAL_CONFIG="$MCTX_CFG" "$DIAL_BIN" context use primary >/dev/null
+[[ "$(env -u DIAL_ADDR -u DIAL_TOKEN DIAL_CONFIG="$MCTX_CFG" "$DIAL_BIN" context current)" == "primary" ]] || fail "context use primary failed"
+MCTX_JSON="$(env -u DIAL_ADDR -u DIAL_TOKEN DIAL_CONFIG="$MCTX_CFG" "$DIAL_BIN" context list --json)"
+echo "$MCTX_JSON" | grep -q '"current":"primary"' || fail "context list --json missing current"
+if echo "$MCTX_JSON" | grep -q "$DIAL_TOKEN"; then fail "context list --json leaked bearer token"; fi
+env -u DIAL_ADDR -u DIAL_TOKEN DIAL_CONFIG="$MCTX_CFG" "$DIAL_BIN" context rm secondary >/dev/null
+"$DIAL_BIN" status --table | grep -q 'Seal State:' || fail "status --table missing human output"
+"$DIAL_BIN" audit --verify --table | grep -q 'Audit Chain: OK' || fail "audit --verify --table missing human output"
+pass "multi-context (login --name, context list/current/use/rm) and admin --table human output"
+
+# `dial schemas` installs project.schema.dcf and `dial doctor --json` reports healthy JSON.
+SCH_HOME="$TMP_DIR/sch-home"
+mkdir -p "$SCH_HOME"
+HOME="$SCH_HOME" XDG_CONFIG_HOME="$SCH_HOME/.config" "$DIAL_BIN" schemas >/dev/null
+[[ -f "$SCH_HOME/.dial/schemas/project.schema.dcf" ]] || fail "dial schemas did not write project.schema.dcf"
+grep -q 'dial = ' "$SCH_HOME/.config/dcf/prefixes.dcf" || fail "dial schemas did not register \$dial prefix"
+DOC_JSON="$(HOME="$SCH_HOME" XDG_CONFIG_HOME="$SCH_HOME/.config" DIAL_CONFIG="$MCTX_CFG" "$DIAL_BIN" doctor --json)"
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] is True, d; assert d["tool"]=="dial", d' "$DOC_JSON" || fail "dial doctor --json failed: $DOC_JSON"
+pass "dial schemas (project.schema.dcf + \$dial prefix) and dial doctor --json"
+
+# Native HTTPS (`--tls-cert`/`--tls-key`) + `--ca`/`DIAL_CA` + `--dev` auto-populated suite links (Linux).
+if [[ "$(uname -s)" == "Linux" ]]; then
+  read -r TLS_PORT <<<"$(free_ports 1)"
+  TLS_ISSUE="$("$DIAL_BIN" pki issue 127.0.0.1 --sans 127.0.0.1,localhost --ttl 3600)"
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); open(sys.argv[2],"w").write(d["cert_pem"]); open(sys.argv[3],"w").write(d["key_pem"]); open(sys.argv[4],"w").write(d["ca_pem"])' \
+    "$TLS_ISSUE" "$TMP_DIR/srv.crt" "$TMP_DIR/srv.key" "$TMP_DIR/ca.pem"
+  "$DIAL_BIN" server --dev --port "$TLS_PORT" --state "$TMP_DIR/tls.db" --tls-cert "$TMP_DIR/srv.crt" --tls-key "$TMP_DIR/srv.key" >"$TMP_DIR/tls.log" 2>&1 &
+  TLS_PID=$!
+  SERVER_PIDS="$SERVER_PIDS $TLS_PID"
+  wait_up env -u DIAL_ADDR -u DIAL_TOKEN "$DIAL_BIN" status --server "https://127.0.0.1:$TLS_PORT" --ca "$TMP_DIR/ca.pem" || fail "native TLS dial server did not answer: $(cat "$TMP_DIR/tls.log")"
+  TLS_HEALTH="$(env -u DIAL_ADDR -u DIAL_TOKEN DIAL_CA="$TMP_DIR/ca.pem" "$DIAL_BIN" status --server "https://127.0.0.1:$TLS_PORT")"
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["tls"] is True, d; assert "desk" in d["suite"] and "door" in d["suite"] and "deck" in d["suite"], d' "$TLS_HEALTH" || fail "TLS health / dev suite links check failed: $TLS_HEALTH"
+  stop "$TLS_PID"
+  pass "native HTTPS server (--tls-cert/--tls-key), --ca/DIAL_CA verification & --dev suite links"
+fi
 
 echo "DIAL SMOKE SUITE: ALL CHECKS PASSED"

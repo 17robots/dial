@@ -806,5 +806,50 @@ fn test_http_server_optimizations_end_to_end() {
       return
     }
     testing.expect(av.status == 200 && bytes.contains(av.body, "\"ok\":true") && bytes.contains(av.body, "\"mode\":\"full\""), "offloaded /v1/audit/verify returns ok:true full")
+
+    // 6. POST /v1/kv/import imports plaintext and SOPS-encrypted .env files atomically.
+    imp_plain := http.client_fetch(&client, strings.format("{}/v1/kv/import", base), "POST", root_hdr[..], "{\"namespace\":\"envtest\",\"content\":\"DB_URL=postgres://u:p@h/db\\nexport API_KEY='sk_123'\\n\"}", 0) catch {
+      testing.expect(false, "POST /v1/kv/import plain")
+      return
+    }
+    testing.expect(imp_plain.status == 200 && bytes.contains(imp_plain.body, "\"imported\":2") && bytes.contains(imp_plain.body, "\"decrypted\":false"), "HTTP /v1/kv/import plaintext succeeds")
+
+    sops_k := generate_key32() catch {
+      testing.expect(false, "sops key")
+      return
+    }
+    defer zero_bytes(sops_k[..])
+    sops_hex := hex_encode(sops_k[..])
+    enc_env := sops_encrypt_env(&sops_k, "STRIPE_KEY=sk_live_sops_99\nWEBHOOK=\"whsec_abc #1\"\n") catch ""
+    // Without key -> 400
+    imp_nokey := http.client_fetch(&client, strings.format("{}/v1/kv/import", base), "POST", root_hdr[..], strings.format("{{\"namespace\":\"envenc\",\"content\":{}}}", json.write_string(enc_env)), 0) catch {
+      testing.expect(false, "POST /v1/kv/import nokey")
+      return
+    }
+    testing.expect(imp_nokey.status == 400, "encrypted .env import without key rejected with 400")
+    // With key -> 200 and decrypted values stored
+    imp_enc := http.client_fetch(&client, strings.format("{}/v1/kv/import", base), "POST", root_hdr[..], strings.format("{{\"namespace\":\"envenc\",\"content\":{},\"key\":{}}}", json.write_string(enc_env), json.write_string(sops_hex)), 0) catch {
+      testing.expect(false, "POST /v1/kv/import enc")
+      return
+    }
+    testing.expect(imp_enc.status == 200 && bytes.contains(imp_enc.body, "\"imported\":2") && bytes.contains(imp_enc.body, "\"decrypted\":true"), "HTTP /v1/kv/import encrypted .env decrypts and imports")
+    got_stripe := http.client_fetch(&client, strings.format("{}/v1/kv/get?ns=envenc&path=STRIPE_KEY", base), "GET", root_hdr[..], "", 0) catch {
+      testing.expect(false, "GET imported secret")
+      return
+    }
+    testing.expect(got_stripe.status == 200 && bytes.contains(got_stripe.body, "\"value\":\"sk_live_sops_99\""), "decrypted imported secret reads back cleanly")
+
+    // Full-file encrypted .env import via /v1/kv/import
+    full_env := sops_encrypt_full(&sops_k, "SECRET_TOKEN=tok_full_777\n") catch ""
+    imp_full := http.client_fetch(&client, strings.format("{}/v1/kv/import", base), "POST", root_hdr[..], strings.format("{{\"namespace\":\"envfull\",\"content\":{},\"key\":{}}}", json.write_string(full_env), json.write_string(sops_hex)), 0) catch {
+      testing.expect(false, "POST /v1/kv/import full")
+      return
+    }
+    testing.expect(imp_full.status == 200 && bytes.contains(imp_full.body, "\"imported\":1") && bytes.contains(imp_full.body, "\"decrypted\":true"), "HTTP /v1/kv/import full-encrypted .env succeeds")
+    got_full := http.client_fetch(&client, strings.format("{}/v1/kv/get?ns=envfull&path=SECRET_TOKEN", base), "GET", root_hdr[..], "", 0) catch {
+      testing.expect(false, "GET full imported secret")
+      return
+    }
+    testing.expect(got_full.status == 200 && bytes.contains(got_full.body, "\"value\":\"tok_full_777\""), "full-encrypted imported secret reads back cleanly")
   }
 }

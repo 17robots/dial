@@ -34,13 +34,19 @@ dial server --dev
 - **Dev Root Token**: `dial-dev-root`
 - **Restarts**: the dev unseal key is saved beside the database (`.dial/vault.db.dev-unseal`, mode 0600), so a restarted dev server unseals itself. Dev mode is for local and homelab use only.
 
-Export environment variables in another terminal:
+Log in once from another terminal (saves credentials to `~/.config/dial/config.dcf`, mode `0600`):
 
 ```bash
-export DIAL_ADDR=http://127.0.0.1:8200
-export DIAL_TOKEN=dial-dev-root
-dial status
+dial login http://127.0.0.1:8200 --token dial-dev-root
+dial whoami
+
+# Link a repo to a namespace (writes Git-safe .dial.dcf — zero secrets)
+dial link myapp-dev
+dial kv import .env          # upload an existing .env once, then delete it
+dial run -- ./my-app         # injects secrets straight into RAM
 ```
+
+*(You can also configure `DIAL_ADDR` and `DIAL_TOKEN` via environment variables in CI or scripts.)*
 
 ## Production Seal & Unseal (Shamir GF(256))
 

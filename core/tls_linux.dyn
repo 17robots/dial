@@ -1,0 +1,29 @@
+#target(kernel: linux)
+// Native HTTPS for `dial server` on Linux: lazy-dlopen OpenSSL through kit/tls, TLS 1.2 minimum.
+
+use "core/io"
+use "std/net/http/evented"
+use kittls "../deps/kit/tls"
+
+pub fn tls_server_supported() bool {
+  return true
+}
+
+pub struct ApiTls {
+  ctx: rawptr,
+  transport: evented.Transport,
+}
+
+/// Serves the evented API over TLS from a PEM certificate chain and key. `holder` must
+/// outlive the server.
+pub fn api_tls_attach(cfg: *evented.Config, holder: *ApiTls, cert: str, key: str) !io.IoErr {
+  ctx := try kittls.server_config_alloc(cert, key)
+  _ = kittls.ssl_ctx_ctrl(ctx, kittls.SslCtrlSetMinProtoVersion, kittls.Tls12Version, nil)
+  holder.ctx = ctx
+  holder.transport = kittls.evented_transport(holder.ctx)
+  cfg.transport = &holder.transport
+}
+
+pub fn api_tls_release(holder: *ApiTls) {
+  if holder.ctx != nil { kittls.config_release(&holder.ctx) }
+}

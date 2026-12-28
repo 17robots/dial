@@ -35,6 +35,7 @@ pub fn dial_client_make(cacert_path: str, timeout_secs: i64) DialHttpClient!io.I
   region scratch(label: "dial.http_client.ca_load", limit: 8 * 1024 * 1024) {
     eff_ca := ca
     if eff_ca.len == 0 { eff_ca = kit.env_or("DIAL_CACERT", "") }
+    if eff_ca.len == 0 { eff_ca = kit.env_or("DIAL_CA", "") }
     if eff_ca.len > 0 {
       raw := fs.read_all(eff_ca, 4 * 1024 * 1024) catch { fail .NotFound }
       in c.roots_mem {

@@ -1,0 +1,3 @@
+// Embedded DCF schema sources for `dial schemas`.
+
+pub const ProjectSchemaSrc: str = #load("project.schema.dcf")

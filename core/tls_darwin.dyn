@@ -1,0 +1,23 @@
+#target(kernel: darwin)
+// Native HTTPS for `dial server` uses OpenSSL (kit/tls), which is Linux only: on macOS
+// the server refuses --tls-cert. Clients use the pure-Dyn TLS 1.3 client on both platforms.
+
+use "core/io"
+use "std/net/http/evented"
+
+pub fn tls_server_supported() bool {
+  return false
+}
+
+pub struct ApiTls {
+  ctx: rawptr,
+  transport: evented.Transport,
+}
+
+pub fn api_tls_attach(_cfg: *evented.Config, _holder: *ApiTls, _cert: str, _key: str) !io.IoErr {
+  fail .Unsupported
+}
+
+pub fn api_tls_release(holder: *ApiTls) {
+  holder.ctx = nil
+}

@@ -6,12 +6,19 @@ default = verify
 
 vars {
   dyn { env = DYN, default = "mise exec -- dyn" }
+  dcf { env = DCF, default = "mise exec -- dcf" }
 }
 
 recipes {
   deps {
     doc = "Fetch Dyn dependencies"
     sh = "{{dyn}} get"
+  }
+
+  schemas {
+    doc = "Validate schemas/project.schema.dcf"
+    aliases = [schema]
+    sh = "{{dcf}} schema schemas/project.schema.dcf"
   }
 
   check {
@@ -42,6 +49,17 @@ recipes {
     sh = "mkdir -p build && {{dyn}} build . --release --output build/dial"
   }
 
+  install {
+    doc = "Build release binary, install to ${PREFIX:-$HOME/.local}/bin/dial, and register DCF schemas"
+    deps = [release]
+    sh = """
+      dest="${PREFIX:-$HOME/.local}/bin"
+      mkdir -p "$dest"
+      install -m 755 build/dial "$dest/dial"
+      "$dest/dial" schemas
+      """
+  }
+
   fmt {
     doc = "Format all Dyn sources"
     sh = "{{dyn}} fmt ."
@@ -61,9 +79,19 @@ recipes {
     """
   }
 
-  verify {
-    doc = "Run vet, unit tests, release build, and live smoke suite"
-    deps = [vet, test, release]
+  "site-check" {
+    doc = "Build and validate the documentation site"
+    cmd = [mise, exec, "--", python3, "tests/site.py"]
+  }
+
+  smoke {
+    doc = "Run live end-to-end smoke suite against the release binary"
+    deps = [release]
     cmd = ["./scripts/smoke.sh", "./build/dial"]
+  }
+
+  verify {
+    doc = "Run check, vet, test, schemas, smoke, and site-check"
+    deps = [check, vet, test, schemas, smoke, "site-check"]
   }
 }

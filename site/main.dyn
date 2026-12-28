@@ -4,77 +4,68 @@
 use "core/strings"
 use kitsite "../deps/kit/site"
 
-const Tagline: str = "Pure-Dyn Secrets Manager, Vault-Compatible Transit KMS, Internal Ed25519 PKI CA, SOPS-style DCF encryption, and Personal Password & 2FA TOTP Vault."
+const Tagline: str = "Keep secrets out of plaintext files, git history, and third-party clouds — combining team secret management, KMS, internal PKI, and a personal 2FA vault in one self-hosted binary."
 
-const Logo: str = "<svg class=\"logo\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"6\"/><circle cx=\"16\" cy=\"16\" r=\"8.5\"/><path d=\"M16 7.5v3M16 21.5v3M7.5 16h3M21.5 16h3M16 16l4.2-4.2\"/></svg>"
+const Logo: str = "<svg class=\"logo\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"3\"/><circle cx=\"16\" cy=\"16\" r=\"8.5\"/><path d=\"M16 7.5v3M16 21.5v3M7.5 16h3M21.5 16h3M16 16l4.2-4.2\"/></svg>"
 
-const HeroSopsSample: str = "// Encrypted in-place by `dial encrypt secrets.dcf -i` — safe to commit to Git!\n// Keys stay readable for clean diffs; values are ChaCha20-Poly1305 authenticated.\n\ndb {\n  host = \"10.20.0.21\"\n  user = \"trackr\"\n  password = \"ENC[dial-v1:9f3a1c8e...:7b2e04a1...:4c12f8a0...]\"\n}\n\nstripe {\n  webhook_secret = \"ENC[dial-v1:4c12f8a0...:e91a5d33...:9f3a1c8e...]\"\n}\n"
+const HeroLiveSample: str = "// Day 1: `dial login`, `dial link prod`, then `dial run -- ./app`\n// Or reference live secrets directly in Desk & Dam with dial://\n\nworkload api {\n  image = ghcr.io/acme/api:1.4\n  env {\n    DATABASE_URL = \"dial://prod/DATABASE_URL\"\n    STRIPE_KEY   = \"dial://prod/STRIPE_KEY\"\n  }\n}\n\n// Rotate in Dial -> Desk detects the new version & rolls pods.\n"
 
-const HeroDeskSample: str = "// 100% Vault-compatible Transit KMS + Internal Ed25519 PKI CA\n// Point Desk's KMS and Door's Zero-Trust Gateway straight at Dial:\n\nDESK_KMS_KEY = \"vault+http://10.20.0.10:8200/v1/transit/keys/desk-root\"\n\n// Door automatically trusts Dial's Ed25519 Root CA for short-lived access certs:\n// $ door server --dial-addr http://10.20.0.10:8200 --config door.dcf\n"
+const HeroEnvSample: str = "# Git-safe .env encryption — keys & comments stay diffable\n# (or pass `--full` to encrypt the entire file, hiding keys too).\n\nDATABASE_URL=\"ENC[dial-v1:rjMw5ua3...:CwxOhkxt...:3v1wltFR...]\"\nSTRIPE_KEY=\"ENC[dial-v1:k9ZJVqDN...:7Z2jIGCE...:uk5pCl0J...]\"\n\n# Or upload directly into Dial's live vault (even encrypted):\n# $ dial kv import .env --ns prod --key-file ~/.dial.key\n"
+
+const HeroDeskSample: str = "// Vault-compatible Transit KMS + internal Ed25519 PKI CA\n// Point Desk's KMS and Door's access gateway at Dial:\n\nDESK_KMS_KEY = \"vault+http://10.20.0.10:8200/v1/transit/keys/desk-root\"\n\n// Door trusts Dial's Ed25519 Root CA for short-lived access certs:\n// $ door server --dial-addr http://10.20.0.10:8200 --config door.dcf\n"
 
 fn render_home(o: *kitsite.Out, site: *const kitsite.Site) in region {
-  kitsite.head(o, "", "Dial — Secrets, KMS, PKI & Personal 2FA Vault", Tagline)
+  kitsite.head(o, "", "Dial — Secrets, KMS, PKI & 2FA Vault", Tagline)
   kitsite.raw(o, "<body class=\"home\">\n")
   kitsite.top_bar(o, site.cfg, "", "", false)
   kitsite.raw(o, "<main id=\"dcf-content\">\n")
 
-  kitsite.raw(o, "<section class=\"band band-hero\">\n<div class=\"band-inner hero\">\n<div class=\"pitch\">\n<a class=\"release-pill\" href=\"docs/getting-started.html\"><span class=\"dot\" aria-hidden=\"true\"></span><span>v")
+  // Hero
+  kitsite.raw(o, "<section class=\"band band-hero\">\n<div class=\"band-inner hero\">\n<div class=\"pitch\">\n<p class=\"hero-ver\">v")
   kitsite.text(o, site.version)
-  kitsite.raw(o, "</span><span class=\"sep\" aria-hidden=\"true\">&#183;</span><span>Vault Transit KMS, Ed25519 PKI &amp; Personal 2FA Vault &#8594;</span></a>\n<h1>Dial</h1>\n<p class=\"lead\">")
+  kitsite.raw(o, "</p>\n<h1>Dial</h1>\n<p class=\"lead\">")
   kitsite.text(o, Tagline)
-  kitsite.raw(o, "</p>\n<p class=\"actions\"><a class=\"button primary\" href=\"docs/getting-started.html\">Get Started</a><a class=\"button\" href=\"docs/personal-vault.html\">Personal 2FA Vault</a><a class=\"button\" href=\"docs/cli.html\">CLI Reference</a></p>\n")
+  kitsite.raw(o, "</p>\n<p class=\"actions\"><a class=\"button primary\" href=\"docs/getting-started.html\">Get Started</a><a class=\"action-link\" href=\"docs/personal-vault.html\">2FA Vault</a><a class=\"action-link\" href=\"docs/cli.html\">CLI &amp; API</a></p>\n")
   kitsite.raw(o, "<div class=\"hero-install\">\n<div class=\"install-box\"><span class=\"prompt\" aria-hidden=\"true\">$</span><code id=\"dial-install-cmd\">mise use -g github:17robots/dial@")
   kitsite.text(o, site.version)
-  kitsite.raw(o, "</code><button type=\"button\" class=\"install-copy\" data-copy-target=\"dial-install-cmd\" aria-label=\"Copy install command\">Copy</button></div>\n<p class=\"install-meta\">Also via <a href=\"https://github.com/17robots/homebrew-tap\">Homebrew</a> &amp; <a href=\"https://17robots.github.io/docs/install.html\">install.sh</a> &#183; <a href=\"https://github.com/17robots/starter-stack\">starter-stack &#8599;</a> &#183; Embedded Web Console (/ui)</p>\n</div>\n</div>\n")
+  kitsite.raw(o, "</code><button type=\"button\" class=\"install-copy\" data-copy-target=\"dial-install-cmd\" aria-label=\"Copy install command\">Copy</button></div>\n<p class=\"install-meta\">Also via <a href=\"https://github.com/17robots/homebrew-tap\">Homebrew</a> &#183; Try locally with <code>dial server --dev</code></p>\n</div>\n</div>\n")
 
-  kitsite.raw(o, "<div class=\"hero-code\">\n<div class=\"hero-window\">\n<div class=\"hero-chrome\"><span class=\"dots\" aria-hidden=\"true\"><i></i><i></i><i></i></span><div class=\"hero-tabs\" role=\"tablist\" aria-label=\"Dial examples\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"hero-tab active\" data-tab=\"sops\">secrets.dcf</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"kms\">kms + pki</button></div><span class=\"chrome-tag\">ChaCha20-Poly1305</span></div>\n")
-  kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"sops\"><div class=\"code\" data-lang=\"dcf\"><pre><code>")
-  kitsite.highlight_dcf(o, strings.trim_right(HeroSopsSample))
+  // Workbench
+  kitsite.raw(o, "<div class=\"hero-code\">\n<div class=\"hero-window\">\n<div class=\"hero-chrome\"><div class=\"hero-tabs\" role=\"tablist\" aria-label=\"Dial examples\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"hero-tab active\" data-tab=\"live\" data-cmd=\"dial run -- ./app\" data-out=\"injected in RAM · 0 .env files\">dial://</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"sops\" data-cmd=\"dial run --file .env -- ./app\" data-out=\"decrypted in RAM · 0 plaintext files\">.env / .dcf</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"kms\" data-cmd=\"dial server --dev\" data-out=\"unsealed · listening on 127.0.0.1:8200/ui\">kms + pki</button></div><span class=\"chrome-tag\">ChaCha20-Poly1305</span></div>\n")
+  kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"live\"><div class=\"code\" data-lang=\"dcf\"><pre><code>")
+  kitsite.highlight_dcf(o, strings.trim_right(HeroLiveSample))
+  kitsite.raw(o, "</code></pre></div></div>\n")
+  kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"sops\" hidden><div class=\"code\" data-lang=\"bash\"><pre><code>")
+  kitsite.text(o, strings.trim_right(HeroEnvSample))
   kitsite.raw(o, "</code></pre></div></div>\n")
   kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"kms\" hidden><div class=\"code\" data-lang=\"dcf\"><pre><code>")
   kitsite.highlight_dcf(o, strings.trim_right(HeroDeskSample))
   kitsite.raw(o, "</code></pre></div></div>\n")
-  kitsite.raw(o, "<div class=\"hero-term\"><span class=\"t-prompt\">$</span> <span class=\"t-cmd\">dial run --ns prod -- ./app</span><span class=\"t-out\">injected 6 secrets · audit #42 verified</span></div>\n</div>\n</div>\n</div>\n")
+  kitsite.raw(o, "<div class=\"hero-term\"><span class=\"t-prompt\">$</span> <span class=\"t-cmd\" id=\"hero-term-cmd\">dial run -- ./app</span><span class=\"t-out\" id=\"hero-term-out\">injected in RAM &#183; 0 .env files</span></div>\n</div>\n</div>\n</div>\n</section>\n")
 
-  kitsite.raw(o, "<div class=\"band-inner\">\n<div class=\"stats-bar\">\n")
-  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">GF(256)</span><span class=\"stat-l\">Shamir M-of-N Seal &amp; Unseal Barrier</span></div>\n")
-  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">KMS</span><span class=\"stat-l\">100% Vault-Compatible Transit Wrap &amp; Rotate</span></div>\n")
-  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">X.509</span><span class=\"stat-l\">Internal Ed25519 PKI CA &amp; Door Certs</span></div>\n")
-  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">TOTP</span><span class=\"stat-l\">Personal Password &amp; Live RFC 6238 2FA UI</span></div>\n")
+  // Value
+  kitsite.raw(o, "<section class=\"band\">\n<div class=\"band-inner\">\n")
+  kitsite.section_head(o, "Why Dial", "Replace a pile of separate secret tools with one encrypted, auditable store you control.")
+  kitsite.raw(o, "<div class=\"point-grid\">\n")
+  kitsite.point_item(o, "No more plaintext .env files", "Upload or import existing .env files into encrypted namespaces and inject them live via dial:// or dial run — or encrypt .env and .dcf values in-place so key names stay cleanly diffable in git.", "")
+  kitsite.point_item(o, "Short-lived trust instead of static keys", "Issue short-lived Ed25519 and X.509 certificates from an internal CA and expose Vault-compatible Transit KMS endpoints for key wrapping and rotation.", "")
+  kitsite.point_item(o, "Verifiable security you can audit", "Every secret sits behind ChaCha20-Poly1305 encryption and Shamir seal/unseal, with a tamper-evident HMAC-SHA256 audit log recording every access.", "")
+  kitsite.point_item(o, "Own your personal passwords and 2FA too", "The same self-hosted binary includes a personal password manager and live TOTP authenticator via CLI or built-in web UI — no subscription or cloud custody.", "")
   kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-  kitsite.raw(o, "<section class=\"band band-why\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Why Dial?</h2>\n<div class=\"why-grid\">\n")
-  kitsite.raw(o, "<div class=\"why-card\"><span class=\"why-num\">01</span><h3>Vault + Doppler + SOPS in 311 KB</h3><p>Store versioned KV v2 secrets, inject them directly into processes with <code>dial run</code>, and encrypt <code>.dcf</code> files in-place for Git without running separate daemons.</p></div>\n")
-  kitsite.raw(o, "<div class=\"why-card\"><span class=\"why-num\">02</span><h3>Native Transit KMS &amp; Ed25519 CA</h3><p>Plug straight into <code>desk</code> as a drop-in Vault Transit KMS and into <code>door</code> as the trusted Ed25519 Certificate Authority for short-lived zero-trust SSH &amp; DB sessions.</p></div>\n")
-  kitsite.raw(o, "<div class=\"why-card\"><span class=\"why-num\">03</span><h3>Self-Hosted Password &amp; 2FA Vault</h3><p>Manage personal logins, CSPRNG passwords, and live 30-second RFC 6238 2FA TOTP codes right from Dial's built-in Web Console at <code>/ui</code>.</p></div>\n")
+  // Documentation
+  kitsite.raw(o, "<section class=\"band\">\n<div class=\"band-inner\">\n")
+  kitsite.section_head(o, "Documentation", "")
+  kitsite.raw(o, "<div class=\"doc-list\">\n")
+  kitsite.doc_row(o, "docs/secrets-and-sops.html", "KV Secrets, .env & SOPS", "Versioned namespaces, .env upload/import, memory-only env injection, and .env/.dcf encryption.")
+  kitsite.doc_row(o, "docs/kms-and-pki.html", "Transit KMS & PKI CA", "Vault-compatible Transit endpoints, key rotation, and Ed25519 certificates.")
+  kitsite.doc_row(o, "docs/personal-vault.html", "Personal Passwords & 2FA", "Web console (/ui) and CLI for personal logins, password generation, and TOTP.")
+  kitsite.doc_row(o, "security.html", "Security & Cryptography", "Shamir seal mechanics, AEAD barrier design, threat model, and audit verification.")
   kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-  kitsite.raw(o, "<section class=\"band band-build\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Everything Encrypted, Everything Audited</h2>\n<p class=\"band-sub\">ChaCha20-Poly1305 storage barrier, a Shamir-split master key, and an HMAC-SHA256 keyed tamper-evident audit chain.</p>\n<div class=\"domain-grid\">\n")
-  kitsite.feature_card(o, "docs/secrets-and-sops.html", "KV v2, dial run & SOPS", "Versioned secrets with TTLs, zero-disk-file env injection (dial run), and Git-friendly in-place .dcf encryption.", "Secrets & SOPS")
-  kitsite.feature_card(o, "docs/kms-and-pki.html", "Transit KMS & Internal PKI", "Vault-compatible encrypt/decrypt/rotate/rewrap API plus Ed25519 X.509 v3 root & leaf certs and Door access certs.", "KMS & PKI")
-  kitsite.feature_card(o, "docs/personal-vault.html", "Personal Passwords & 2FA", "Built-in Vaultwarden-style Web UI & CLI for personal logins, password generator, and live RFC 6238 TOTP codes.", "Personal Vault")
-  kitsite.feature_card(o, "docs/cli.html", "CLI & HTTP API Reference", "Every subcommand, environment variable, and Vault-compatible REST endpoint documented in one place.", "CLI Reference")
-  kitsite.raw(o, "</div>\n</div>\n</section>\n")
-
-  kitsite.raw(o, "<section class=\"band band-ecosystem\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">The 17robots Stack</h2>\n<p class=\"band-sub\">Six single-binary pure-Dyn tools sharing one typed config language — zero YAML, zero HCL, zero runtimes.</p>\n<div class=\"eco-grid\">\n")
-  kitsite.eco_card(o, "https://17robots.github.io/dcf/", "Config", "DCF", "Typed configuration language with schemas, units, use/extend composition, and a built-in LSP.", "dcf check · dcf lsp")
-  kitsite.eco_card(o, "https://17robots.github.io/dam/", "IaC", "Dam", "Declarative Infrastructure as Code with bare-metal SSH/nftables/NFS provisioning & cloud plugins.", "dam plan · dam apply")
-  kitsite.eco_card(o, "https://17robots.github.io/desk/", "Orchestrator", "Desk", "Multi-node container & workload orchestrator with CSI volumes, GPUs, Web Console & KMS.", "desk apply · desk ui")
-  kitsite.eco_card(o, "https://17robots.github.io/door/", "Zero-Trust", "Door", "Identity-aware SSH, Postgres & TCP access gateway with Ed25519 cert auth, JIT approvals & recording.", "door connect · door audit")
-  kitsite.eco_card(o, "https://17robots.github.io/draw/", "Images", "Draw", "Declarative OCI container & golden VM image baker with content-addressed caching and Ed25519 signing.", "draw build · draw verify")
-  kitsite.eco_card(o, "https://17robots.github.io/deck/", "Pipelines", "Deck", "Local recipe runner and server-side gated pipelines with non-bypassable approvals and audit chains.", "deck run · deck server")
-  kitsite.raw(o, "</div>\n</div>\n</section>\n")
-
-  kitsite.raw(o, "</main>\n<div class=\"band-foot\"><div class=\"band-inner\">\n<div class=\"foot-grid\">\n")
-  kitsite.raw(o, "<div class=\"foot-brand\"><div class=\"brand\">")
-  kitsite.raw(o, Logo)
-  kitsite.raw(o, "<span>Dial</span></div><p>Pure-Dyn Secrets, KMS, PKI &amp; 2FA Vault (v")
-  kitsite.text(o, site.version)
-  kitsite.raw(o, "). Built in Dyn with zero runtime dependencies.</p></div>\n")
-  kitsite.raw(o, "<div class=\"foot-col\"><h4>Guide</h4><ul><li><a href=\"docs/getting-started.html\">Getting started</a></li><li><a href=\"docs/secrets-and-sops.html\">KV secrets &amp; SOPS</a></li><li><a href=\"docs/kms-and-pki.html\">Transit KMS &amp; PKI</a></li><li><a href=\"docs/personal-vault.html\">Personal 2FA Vault</a></li></ul></div>\n")
-  kitsite.raw(o, "<div class=\"foot-col\"><h4>Reference</h4><ul><li><a href=\"docs/cli.html\">CLI &amp; API reference</a></li><li><a href=\"security.html\">Security &amp; cryptography</a></li></ul></div>\n")
-  kitsite.raw(o, "<div class=\"foot-col\"><h4>17robots</h4><ul><li><a href=\"https://17robots.github.io/\">All 17robots Tools</a></li><li><a href=\"https://17robots.github.io/dyn/\">Dyn Language</a></li><li><a href=\"https://17robots.github.io/dcf/\">DCF Config</a></li><li><a href=\"https://17robots.github.io/dam/\">Dam IaC</a></li><li><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator</a></li><li><a href=\"https://17robots.github.io/door/\">Door Gateway</a></li></ul></div>\n")
-  kitsite.raw(o, "</div>\n</div></div>\n</body>\n</html>\n")
+  kitsite.raw(o, "</main>\n")
+  kitsite.home_footer(o, "Dial", site.version, site.cfg.repository, "security.html", "Security")
+  kitsite.raw(o, "</body>\n</html>\n")
 }
 
 fn main() i32 {
@@ -83,13 +74,6 @@ fn main() i32 {
     .{ href: "docs/getting-started.html", label: "Guide", section: "guide" },
     .{ href: "docs/personal-vault.html", label: "2FA Vault", section: "" },
     .{ href: "docs/cli.html", label: "Reference", section: "reference" },
-  ]
-  side_links: [5]kitsite.NavLink = [
-    .{ href: "https://17robots.github.io/", label: "17robots Hub", section: "" },
-    .{ href: "https://17robots.github.io/dcf/", label: "DCF Config", section: "" },
-    .{ href: "https://17robots.github.io/dam/", label: "Dam IaC", section: "" },
-    .{ href: "https://17robots.github.io/desk/", label: "Desk Orchestrator", section: "" },
-    .{ href: "https://17robots.github.io/door/", label: "Door Gateway", section: "" },
   ]
   path_overrides: [1]kitsite.PathRule = [
     .{ source: "SECURITY.md", output: "security.html" },
@@ -103,7 +87,7 @@ fn main() i32 {
     search_placeholder: "Search Dial docs...",
     default_version: "0.1.0",
     top_tabs: top_tabs[..],
-    side_links: side_links[..],
+    side_links: [],
     path_overrides: path_overrides[..],
   }
   return kitsite.run(&cfg, render_home)

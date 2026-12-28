@@ -2,7 +2,7 @@
 // Implements:
 //   - Shamir Seal/Unseal API (`/v1/sys/health`, `/v1/sys/init`, `/v1/sys/unseal`, `/v1/sys/seal`)
 //   - 100% HashiCorp Vault Transit Wire-Compatible KMS API (`/v1/transit/keys/:name`, `/rotate`, `/encrypt/:name`, `/decrypt/:name`, `/rewrap/:name`, `/sign/:name`, `/verify/:name`, handlers in server_transit.dyn)
-//   - Versioned KV v2 Secrets API (`/v1/kv`, `/v1/kv/get`, `/v1/kv/list`, `/v1/kv/versions`, `/v1/kv/delete`)
+//   - Versioned KV v2 Secrets API (`/v1/kv`, `/v1/kv/get`, `/v1/kv/list`, `/v1/kv/versions`, `/v1/kv/delete`, `/v1/kv/import`)
 //   - Internal Ed25519 X.509 v3 PKI CA & `door` Access-Cert Issuer (`/v1/pki/*`, handlers in server_pki.dyn)
 //   - Personal Password + Live RFC 6238 TOTP Vault API (`/v1/vault/items*`)
 //   - Path-Scoped RBAC Tokens & Keyed (HMAC-SHA256) Tamper-Evident Audit Chain (`/v1/auth/token/*`, `/v1/audit*`)
@@ -34,7 +34,19 @@ pub struct DialServerConfig {
   bind_addr: str,
   port: u16,
   enable_ui: bool,
+  dev_mode: bool,
   audit_webhook: str,
+  tls_cert: str,
+  tls_key: str,
+}
+
+/// Validates `--tls-cert` / `--tls-key` pairing. Returns `""` when valid (either both empty
+/// or both provided) or an actionable error message when only one is specified.
+pub fn validate_server_tls_pair(tls_cert: str, tls_key: str) str {
+  if (tls_cert.len > 0) != (tls_key.len > 0) {
+    return "--tls-cert and --tls-key must be given together"
+  }
+  return ""
 }
 
 const AuthDeniedAuditWindowSecs: i64 = 10
@@ -83,6 +95,7 @@ struct MetricsCache {
 nocopy struct DialServerState {
   store: *DialStore,
   enable_ui: bool,
+  tls_on: bool,
   meta_mem: region = region(label: "dial.server.meta", limit: 256 * 1024),
   suite_json: str,
   auto_mode_initial: str,
@@ -96,7 +109,7 @@ nocopy struct DialServerState {
   gate: sq.Gate,
 }
 
-const dial_routes: [33]http.Route<DialServerState> = [
+const dial_routes: [34]http.Route<DialServerState> = [
   .{ method: "GET", pattern: "/ui", handler: h_web_ui },
   .{ method: "GET", pattern: "/ui/", handler: h_web_ui },
   .{ method: "GET", pattern: "/ui/style.css", handler: h_web_ui_css },
@@ -110,6 +123,7 @@ const dial_routes: [33]http.Route<DialServerState> = [
   .{ method: "GET", pattern: "/v1/kv/get", handler: h_kv_get },
   .{ method: "GET", pattern: "/v1/kv/versions", handler: h_kv_versions },
   .{ method: "POST", pattern: "/v1/kv", handler: h_kv_put },
+  .{ method: "POST", pattern: "/v1/kv/import", handler: h_kv_import },
   .{ method: "POST", pattern: "/v1/kv/delete", handler: h_kv_delete },
   .{ method: "GET", pattern: "/v1/transit/keys", handler: h_transit_list },
   .{ method: "POST", pattern: "/v1/transit/keys/:name", handler: h_transit_create },
@@ -289,6 +303,45 @@ fn lock_and_authorize(req: *const http.Request, st: *DialServerState, cap: str, 
   return .{ status: 200, token: chk.token }
 }
 
+fn check_req_authenticated(req: *const http.Request, st: *DialServerState, path: str) AuthOutcome in region {
+  if store_is_sealed(st.store) { return .{ status: 503, msg: "vault is sealed" } }
+  raw := extract_req_token(req)
+  if raw.len == 0 {
+    if auth_audit_limiter_allow(&st.auth_audit_limiter, now_unix_secs()) {
+      state_lock(st)
+      if st.store.sealed {
+        state_unlock(st)
+        return .{ status: 503, msg: "vault is sealed" }
+      }
+      record_audit(st.store, "anonymous", "auth_denied", path, "denied", "missing token") catch {}
+      state_unlock(st)
+    }
+    return .{ status: 401, msg: "unauthorized" }
+  }
+  th_buf: [64]u8
+  th := sha256_hex_into(&th_buf, raw)
+  state_lock(st)
+  if st.store.sealed {
+    state_unlock(st)
+    return .{ status: 503, msg: "vault is sealed" }
+  }
+  chk := check_token_authorized_hash(st.store, th, "read", path) catch {
+    sealed := st.store.sealed
+    state_unlock(st)
+    if sealed { return .{ status: 503, msg: "vault is sealed" } }
+    return .{ status: 401, msg: "unauthorized" }
+  }
+  if !chk.authenticated {
+    if auth_audit_limiter_allow(&st.auth_audit_limiter, now_unix_secs()) {
+      record_audit(st.store, "anonymous", "auth_denied", path, "denied", "invalid or expired token") catch {}
+    }
+    state_unlock(st)
+    return .{ status: 401, msg: "unauthorized" }
+  }
+  state_unlock(st)
+  return .{ status: 200, token: chk.token }
+}
+
 fn extract_req_token(req: *const http.Request) str {
   vt := http.header(req.raw, "X-Vault-Token") catch ""
   if vt.len > 0 { return strings.trim(vt) }
@@ -361,7 +414,7 @@ fn transit_name(req: *const http.Request) str!io.IoErr in region {
 
 const BadTransitName: str = "malformed transit key name (bad percent-escape, '/', or control character)"
 
-const WebUiCsp: str = "default-src 'self'; script-src 'self' 'sha256-kboOYP64jHKzJVdhdVchafTg+LEVQzJRKbfTwrWn7pA=' 'sha256-WYFRk0oAIarQ86vUW+P4kABj8DtM0Rk/URj8YqAX86g='; style-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+const WebUiCsp: str = "default-src 'self'; script-src 'self' 'sha256-kboOYP64jHKzJVdhdVchafTg+LEVQzJRKbfTwrWn7pA=' 'sha256-imZQyXO7re5XlRCtm0fRk4zit/anOzvUPoQ7VFZ/rhY=' 'sha256-VU26LKKE7pcAlMBs0JzFS24d1kIU88z014SqxCkDs1I='; style-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 fn h_web_ui(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   if !st.enable_ui {
@@ -446,6 +499,7 @@ fn write_health_json(
   json.field(w, "unseal_progress", prog)
   json.field(w, "auto_unseal", auto_mode.len > 0)
   json.field(w, "auto_unseal_mode", auto_mode)
+  json.field(w, "tls", st.tls_on)
   json.key(w, "suite")
   in st.meta_mem {
     if st.suite_json.len > 0 {
@@ -1058,6 +1112,184 @@ fn h_kv_put(res: *http.Response, req: *const http.Request, st: *DialServerState)
     json.field(&w, "namespace", ns)
     json.field(&w, "path", path)
     json.field(&w, "version", ver)
+    json.object_end(&w)
+    try send_json(res, 200, json.finish(&w) catch "{}")
+  }
+}
+
+fn h_kv_import(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
+  region req_mem(label: "dial.http.kv_import", limit: 8 * 1024 * 1024, block: 64 * 1024) {
+    auth0 := check_req_authenticated(req, st, "kv/import")
+    if auth0.status != 200 {
+      try send_json_err(res, auth0.status, auth0.msg)
+      return
+    }
+    parsed := json.parse_borrowed_bytes(req.body) catch {
+      try send_json_err(res, 400, "invalid JSON")
+      return
+    }
+    if !json.is_object(parsed) {
+      try send_json_err(res, 400, "expected a JSON object")
+      return
+    }
+    ns_v := json.object_get(parsed, "namespace")
+    ns: str = "default"
+    if !json.is_missing(ns_v) && !json.is_null(ns_v) {
+      if !json.is_string(ns_v) {
+        try send_json_err(res, 400, "'namespace' must be a string")
+        return
+      }
+      ns = ns_v.text
+    }
+    content_v := json.object_get(parsed, "content")
+    if json.is_missing(content_v) || !json.is_string(content_v) {
+      try send_json_err(res, 400, "'content' is required and must be a string")
+      return
+    }
+    content := content_v.text
+    if content.len == 0 {
+      try send_json_err(res, 400, "'content' cannot be empty")
+      return
+    }
+    ttl := json_opt_i64(parsed, "ttl_secs", 0) catch -1
+    if ttl < 0 || ttl > MaxTtlSecs {
+      try send_json(res, 400, json_err(strings.format("'ttl_secs' must be an integer from 0 to {}", MaxTtlSecs)))
+      return
+    }
+    validate_path_name(ns, false) catch {
+      try send_json_err(res, 400, "invalid namespace (cannot be empty or contain '/' or control characters)")
+      return
+    }
+
+    plain := content
+    decrypted := false
+    if has_dial_ciphertext(content) {
+      key_v := json.object_get(parsed, "key")
+      key_hex := ""
+      if !json.is_missing(key_v) && !json.is_null(key_v) {
+        if !json.is_string(key_v) {
+          try send_json_err(res, 400, "'key' must be a 64-hex-char string")
+          return
+        }
+        key_hex = strings.trim(key_v.text)
+      }
+      if key_hex.len != 64 {
+        try send_json_err(res, 400, "content is encrypted with Dial SOPS; provide the 64-hex-char SOPS 'key' to decrypt")
+        return
+      }
+      k32: [32]u8
+      defer zero_bytes(k32[..])
+      kbuf: [4096]u8
+      region ksec(kbuf[..], label: "dial.http.kv_import_key", zero_on_exit: true) {
+        kb := hex_decode(key_hex) catch {
+          try send_json_err(res, 400, "invalid 64-hex-char SOPS 'key'")
+          return
+        }
+        if kb.len != 32 {
+          try send_json_err(res, 400, "SOPS 'key' must be 32 bytes (64 hex chars)")
+          return
+        }
+        _ = slice.copy(k32[..], kb)
+      }
+      if is_full_encrypted(content) {
+        plain = sops_decrypt_full(&k32, content) catch {
+          try send_json_err(res, 400, "failed to decrypt full-encrypted .env file (wrong key or tampered ciphertext)")
+          return
+        }
+      } else {
+        plain = sops_decrypt_env(&k32, content) catch {
+          try send_json_err(res, 400, "failed to decrypt encrypted .env values (wrong key or tampered ciphertext)")
+          return
+        }
+      }
+      decrypted = true
+    }
+
+    entries := parse_env_file(plain) catch {
+      try send_json_err(res, 400, "invalid .env syntax (expected KEY=VALUE lines)")
+      return
+    }
+    if entries.len == 0 {
+      try send_json_err(res, 400, "no KEY=VALUE entries found in .env content")
+      return
+    }
+    if entries.len > 1000 {
+      try send_json_err(res, 400, "too many entries in one import (max 1000)")
+      return
+    }
+    for e in entries {
+      validate_kv_path(e.key) catch {
+        try send_json(res, 400, json_err(strings.format("invalid key '{}' in .env content", e.key)))
+        return
+      }
+    }
+
+    fp_buf: [1024]u8
+    first_p := kv_full_path_into(&fp_buf, ns, entries[0].key) catch strings.format("{}/{}", ns, entries[0].key)
+    auth := lock_and_authorize(req, st, "write", first_p)
+    if auth.status != 200 {
+      try send_json_err(res, auth.status, auth.msg)
+      return
+    }
+    tok := auth.token
+    for i in 1..entries.len {
+      region auth_chk(from: &req_mem, label: "dial.http.kv_import_auth") {
+        p_i := kv_full_path_into(&fp_buf, ns, entries[i].key) catch strings.format("{}/{}", ns, entries[i].key)
+        if !policy_allows(tok.policies, "write", p_i) {
+          record_audit(st.store, tok.subject, "policy_denied", p_i, "denied", "write") catch {}
+          state_unlock(st)
+          try send_json_err(res, 403, "forbidden: token policy does not allow writing all keys in this import")
+          return
+        }
+      }
+    }
+
+    sq.begin(st.store.db, .Immediate) catch err {
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to import secrets"))
+      return
+    }
+    for e in entries {
+      _ = kv_put(st.store, ns, e.key, e.value, ttl, tok.subject) catch err {
+        sq.rollback(st.store.db) catch {}
+        status := store_err_status(st.store, err)
+        state_unlock(st)
+        try send_json_err(res, status, store_err_msg(status, "failed to import secrets"))
+        return
+      }
+    }
+    detail := strings.format("{} secrets", entries.len)
+    if decrypted { detail = strings.format("{} secrets (decrypted)", entries.len) }
+    staged := stage_audit_in_tx(st.store, tok.subject, "kv_import", ns, "ok", detail) catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to import secrets"))
+      return
+    }
+    sq.commit(st.store.db) catch err {
+      sq.rollback(st.store.db) catch {}
+      status := store_err_status(st.store, err)
+      state_unlock(st)
+      try send_json_err(res, status, store_err_msg(status, "failed to import secrets"))
+      return
+    }
+    finish_staged_audit(st.store, &staged, tok.subject, "kv_import", ns, "ok", detail)
+    state_unlock(st)
+
+    w := json.region_writer(512)
+    json.object_begin(&w)
+    json.field(&w, "ok", true)
+    json.field(&w, "namespace", ns)
+    json.field(&w, "imported", #cast(i64, entries.len))
+    json.field(&w, "decrypted", decrypted)
+    json.key(&w, "keys")
+    json.array_begin(&w)
+    for e in entries {
+      json.text(&w, e.key)
+    }
+    json.array_end(&w)
     json.object_end(&w)
     try send_json(res, 200, json.finish(&w) catch "{}")
   }
@@ -1840,12 +2072,24 @@ pub fn serve_dial(store: *DialStore, cfg: *const DialServerConfig) !io.IoErr {
     }
     audit_webhook_start(store)
   }
+  tls_err := validate_server_tls_pair(cfg.tls_cert, cfg.tls_key)
+  if tls_err.len > 0 {
+    console.eprintln("error: {}", tls_err)
+    fail .InvalidInput
+  }
+  want_tls := cfg.tls_cert.len > 0 && cfg.tls_key.len > 0
+  if want_tls && !tls_server_supported() {
+    console.eprintln("error: native TLS server termination requires a Linux build of dial (kit/tls)")
+    fail .Unsupported
+  }
+
   st: DialServerState
   st.store = store
   st.enable_ui = cfg.enable_ui
+  st.tls_on = want_tls
   st.gate = sq.gate()
   in st.meta_mem {
-    suite_links := kit.suite_links_from_env()
+    suite_links := kit.suite_links_from_env_or_dev(cfg.dev_mode)
     st.suite_json = kit.suite_links_json(&suite_links)
     in store.mem {
       if store.auto_unseal_mode.len > 0 {
@@ -1896,16 +2140,27 @@ pub fn serve_dial(store: *DialStore, cfg: *const DialServerConfig) !io.IoErr {
     run_cfg.pool = verify_pool
     run_cfg.job_size = #sizeof(AuditVerifyJob)
 
+    api_tls := ApiTls{}
+    scheme: str = "http"
+    if want_tls {
+      api_tls_attach(&run_cfg, &api_tls, cfg.tls_cert, cfg.tls_key) catch {
+        console.eprintln("error: cannot load --tls-cert '{}' / --tls-key '{}' (PEM certificate chain and matching private key)", cfg.tls_cert, cfg.tls_key)
+        fail .InvalidInput
+      }
+      scheme = "https"
+    }
+    defer api_tls_release(&api_tls)
+
     try evented.start(workers[..], &listener, run_cfg, dial_dispatch, &router)
     actual_port := evented.local_port(workers[..])
-    console.println("dial server listening on http://{}:{} (sealed={}, ui={})", cfg.bind_addr, actual_port, store.sealed, cfg.enable_ui)
-    if cfg.bind_addr != "127.0.0.1" && cfg.bind_addr != "localhost" {
-      console.eprintln("warning: dial server is bound to {} over plaintext HTTP; terminate TLS with a reverse proxy (e.g. Caddy/nginx) in production", cfg.bind_addr)
+    console.println("dial server listening on {}://{}:{} (sealed={}, tls={}, ui={})", scheme, cfg.bind_addr, actual_port, store.sealed, st.tls_on, cfg.enable_ui)
+    if !st.tls_on && cfg.bind_addr != "127.0.0.1" && cfg.bind_addr != "localhost" {
+      console.eprintln("warning: dial server is bound to {} over plaintext HTTP; pass --tls-cert and --tls-key or terminate TLS with a reverse proxy in production", cfg.bind_addr)
     }
     if cfg.enable_ui {
       ui_host := cfg.bind_addr
       if ui_host == "0.0.0.0" { ui_host = "127.0.0.1" }
-      console.println("  Web Console: http://{}:{}/ui", ui_host, actual_port)
+      console.println("  Web Console: {}://{}:{}/ui", scheme, ui_host, actual_port)
     }
     _ = signal.wait(&signals) catch err {
       evented.stop(workers[..])

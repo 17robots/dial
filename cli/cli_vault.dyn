@@ -33,7 +33,7 @@ fn cmd_kv(args: []const str) i32 {
   region cmd(label: "dial.cli.kv", limit: 8 * 1024 * 1024) {
     pos := positional_args(args)
     if pos.len < 1 {
-      console.eprintln("usage: dial kv set|get|list|versions|rm ...")
+      console.eprintln("usage: dial kv set|get|list|versions|rm|import|export ...")
       return 2
     }
     sub := pos[0]
@@ -55,7 +55,7 @@ fn cmd_kv(args: []const str) i32 {
           console.eprintln("usage: dial kv set <ns/path> <value | --value-env VAR | --value-file F|-> [--ttl SECS]")
           return 2
         }
-        pr := prompt_secret_tty(strings.format("Secret value for {}: ", pos[1]))
+        pr := kit.read_secret(strings.format("Secret value for {}: ", pos[1]))
         if pr.cancelled {
           console.eprintln("error: cancelled")
           return 130
@@ -158,7 +158,7 @@ fn cmd_kv(args: []const str) i32 {
       }
       if human {
         body_s := #cast(str, resp.body)
-        tbl := format_kv_versions_table(body_s) catch body_s
+        tbl := format_kv_versions_table_styled(body_s, kit.use_color(1)) catch body_s
         console.println("{}", tbl)
         return 0
       }
@@ -168,7 +168,8 @@ fn cmd_kv(args: []const str) i32 {
     if sub == "list" {
       ns_fallback := ""
       if pos.len >= 2 { ns_fallback = pos[1] }
-      ns := find_flag(args, "--ns", ns_fallback)
+      ns := find_flag(args, "--ns", "")
+      if ns.len == 0 { ns = find_flag(args, "--namespace", ns_fallback) }
       q := "/v1/kv/list"
       if ns.len > 0 { q = strings.format("/v1/kv/list?ns={}", enc(ns)) }
       resp := core.dial_api_request_with_ca(srv, tok, ca, "GET", q, "") catch {
@@ -181,7 +182,7 @@ fn cmd_kv(args: []const str) i32 {
       }
       if human {
         body_s := #cast(str, resp.body)
-        tbl := format_kv_list_table(body_s) catch body_s
+        tbl := format_kv_list_table_styled(body_s, kit.use_color(1)) catch body_s
         console.println("{}", tbl)
         return 0
       }
@@ -210,12 +211,197 @@ fn cmd_kv(args: []const str) i32 {
       console.println("{}", resp.body)
       return 0
     }
-    kv_subs: [5]str = ["set", "get", "list", "versions", "rm"]
-    sugg := suggest_command(sub, kv_subs[..])
+    if sub == "import" {
+      if pos.len < 2 {
+        console.eprintln("usage: dial kv import <file|-> [--ns prod] [--ttl SECS] [--key HEX | --key-file PATH] [--format auto|env|dcf]")
+        return 2
+      }
+      file_path := pos[1]
+      ns := resolve_namespace(args, "")
+      ttl_f := int_flag(args, "--ttl", 0)
+      if !ttl_f.ok { return 2 }
+      ttl := ttl_f.value
+
+      fmt_res := resolve_file_format(args, file_path, file_path == "-")
+      if fmt_res.error.len > 0 {
+        console.eprintln("error: {}", fmt_res.error)
+        return 2
+      }
+
+      raw := ""
+      if file_path == "-" {
+        raw = #cast(str, console.read_all(4 * 1024 * 1024) catch {
+          console.eprintln("error: cannot read stdin")
+          return 1
+        })
+      } else {
+        raw = fs.read_text_bounded(expand_home_path(file_path), 4 * 1024 * 1024) catch {
+          console.eprintln("error: cannot read '{}'", file_path)
+          return 1
+        }
+      }
+
+      plain := raw
+      if core.has_dial_ciphertext(raw) {
+        k32: [32]u8
+        defer core.zero_bytes(k32[..])
+        kbuf: [4096]u8
+        region ksec(kbuf[..], label: "dial.cli.kv_import_key", zero_on_exit: true) {
+          dk := resolve_dcf_key(args)
+          if dk.error.len > 0 {
+            console.eprintln("error: {}", dk.error)
+            return 1
+          }
+          kb := core.hex_decode(dk.hex) catch {
+            console.eprintln("error: file is encrypted with Dial SOPS; pass --key, --key-file, DIAL_KEY or DIAL_KEY_FILE")
+            return 1
+          }
+          if kb.len != 32 {
+            console.eprintln("error: key must be 32 bytes (64 hex chars)")
+            return 1
+          }
+          _ = slice.copy(k32[..], kb)
+        }
+        if core.is_full_encrypted(raw) {
+          plain = core.sops_decrypt_full(&k32, raw) catch {
+            console.eprintln("error: failed to decrypt '{}'", file_path)
+            return 1
+          }
+        } else if fmt_res.is_env {
+          plain = core.sops_decrypt_env(&k32, raw) catch {
+            console.eprintln("error: failed to decrypt '{}'", file_path)
+            return 1
+          }
+        } else {
+          plain = core.sops_decrypt_dcf(&k32, raw) catch {
+            console.eprintln("error: failed to decrypt '{}'", file_path)
+            return 1
+          }
+        }
+      }
+
+      env_payload := plain
+      if !fmt_res.is_env {
+        tree := dcf.parse_value(plain) catch {
+          console.eprintln("error: failed to parse DCF file '{}'", file_path)
+          return 1
+        }
+        flat: [..]str
+        dcf_flatten_into_env(&flat, "", tree)
+        eb := strings.make_builder(plain.len + 64)
+        for kv_entry in flat {
+          parts := strings.cut(kv_entry, "=")
+          strings.push(&eb, parts.before)
+          strings.push_byte(&eb, '=')
+          core.format_env_value_into(&eb, parts.after)
+          strings.push_byte(&eb, '\n')
+        }
+        env_payload = strings.text(&eb)
+      }
+
+      w := json.region_writer(env_payload.len + 128)
+      json.object_begin(&w)
+      json.field(&w, "namespace", ns)
+      json.field(&w, "content", env_payload)
+      json.field(&w, "ttl_secs", ttl)
+      json.object_end(&w)
+      body := json.finish(&w) catch "{}"
+      resp := core.dial_api_request_with_ca(srv, tok, ca, "POST", "/v1/kv/import", body) catch {
+        console.eprintln("error: cannot reach dial server at {}", srv)
+        return 1
+      }
+      if !resp.ok {
+        print_api_error(args, #cast(str, resp.body))
+        return 1
+      }
+      if human {
+        cnt: i64 = 0
+        parsed := json.parse_borrowed_bytes(resp.body) catch nil
+        if parsed != nil { cnt = json.get<i64>(parsed, "imported") catch 0 }
+        console.println("Imported {} secret(s) into namespace '{}'", cnt, ns)
+        return 0
+      }
+      console.println("{}", resp.body)
+      return 0
+    }
+    if sub == "export" {
+      ns_pos := ""
+      if pos.len >= 2 { ns_pos = pos[1] }
+      ns := resolve_namespace(args, ns_pos)
+      out_path := find_flag(args, "--out", "")
+      client := core.dial_client_make(ca, 30) catch {
+        console.eprintln("error: failed to initialize HTTP/TLS client (check --cacert / DIAL_CACERT)")
+        return 1
+      }
+      defer core.dial_client_close(&client)
+      q := strings.format("/v1/kv/list?ns={}", enc(ns))
+      lresp := core.dial_client_api_request(&client, srv, tok, "GET", q, "") catch {
+        console.eprintln("error: cannot reach dial server at {}", srv)
+        return 1
+      }
+      if !lresp.ok {
+        print_api_error(args, #cast(str, lresp.body))
+        return 1
+      }
+      parsed := json.parse_borrowed_bytes(lresp.body) catch {
+        console.eprintln("error: invalid JSON response from {}", srv)
+        return 1
+      }
+      eb := strings.make_builder(512)
+      arr := json.object_get(parsed, "secrets")
+      if json.is_array(arr) {
+        it := arr.first
+        for it != nil {
+          if json.is_object(it) {
+            p := json.get<str>(it, "path") catch ""
+            if p.len > 0 {
+              region scratch(from: &cmd, label: "dial.cli.kv_export", limit: 4 * 1024 * 1024) {
+                gq := strings.format("/v1/kv/get?ns={}&path={}", enc(ns), enc(p))
+                gresp := core.dial_client_api_request(&client, srv, tok, "GET", gq, "") catch {
+                  console.eprintln("error: failed to fetch secret '{}/{}' from {}", ns, p, srv)
+                  return 1
+                }
+                if !gresp.ok {
+                  print_api_error(args, #cast(str, gresp.body))
+                  return 1
+                }
+                gp := json.parse_borrowed_bytes(gresp.body) catch {
+                  console.eprintln("error: invalid JSON reading secret '{}/{}'", ns, p)
+                  return 1
+                }
+                val := json.get<str>(gp, "value") catch ""
+                ekey := p
+                if strings.contains(p, "/") { ekey = env_name_upper(p) }
+                in cmd {
+                  strings.push(&eb, ekey)
+                  strings.push_byte(&eb, '=')
+                  core.format_env_value_into(&eb, val)
+                  strings.push_byte(&eb, '\n')
+                }
+              }
+            }
+          }
+          it = it.next
+        }
+      }
+      text := strings.text(&eb)
+      if out_path.len > 0 {
+        core.write_private_file(expand_home_path(out_path), text) catch {
+          console.eprintln("error: failed to write '{}'", out_path)
+          return 1
+        }
+        console.println("Exported namespace '{}' to '{}' (mode 0600)", ns, out_path)
+        return 0
+      }
+      console.print("{}", text)
+      return 0
+    }
+    kv_subs: [7]str = ["set", "get", "list", "versions", "rm", "import", "export"]
+    sugg := kit.did_you_mean(sub, kv_subs[..])
     if sugg.len > 0 {
       console.eprintln("error: unknown kv command '{}' — did you mean '{}'?", sub, sugg)
     } else {
-      console.eprintln("error: unknown kv command '{}'; usage: dial kv set|get|list|versions|rm ...", sub)
+      console.eprintln("error: unknown kv command '{}'; usage: dial kv set|get|list|versions|rm|import|export ...", sub)
     }
     return 2
   }
@@ -244,7 +430,24 @@ fn expand_home_path(p: str) str in region {
   return p
 }
 
-// The hex `.dcf` key for `dial encrypt|decrypt|run --file`: --key, else --key-file, else
+struct FileFormat {
+  is_env: bool,
+  error: str,
+}
+
+fn resolve_file_format(args: []const str, path: str, default_env: bool) FileFormat in region {
+  f := find_flag(args, "--format", "")
+  if f.len == 0 || f == "auto" {
+    if core.is_env_filename(path) { return .{ is_env: true } }
+    if strings.ends_with(path, ".dcf") { return .{ is_env: false } }
+    return .{ is_env: default_env }
+  }
+  if f == "env" || f == "dotenv" { return .{ is_env: true } }
+  if f == "dcf" { return .{ is_env: false } }
+  return .{ error: strings.format("invalid --format '{}' (expected auto, env, or dcf)", f) }
+}
+
+// The hex `.dcf`/`.env` key for `dial encrypt|decrypt|run --file`: --key, else --key-file, else
 // DIAL_KEY, else DIAL_KEY_FILE. `hex` is empty when none is given; `error` is set when the
 // key file cannot be read.
 struct DcfKey {
@@ -322,7 +525,7 @@ fn cmd_run(args: []const str) i32 {
     srv := resolve_server(args)
     tok := resolve_token(args)
     ca := resolve_cacert(args)
-    ns := find_flag(args, "--ns", "default")
+    ns := resolve_namespace(args, "")
     sops_file := find_flag(args, "--file", "")
     pass_token := has_flag(args, "--pass-token")
 
@@ -334,7 +537,7 @@ fn cmd_run(args: []const str) i32 {
       }
     }
     if sep_idx + 1 >= args.len {
-      console.eprintln("usage: dial run [--ns prod | --file secrets.dcf --key-file K] [--pass-token] [--server URL --token TOK] -- <cmd...>")
+      console.eprintln("usage: dial run [--ns prod | --file .env|secrets.dcf [--key-file K] [--format auto|env|dcf]] [--pass-token] [--server URL --token TOK] -- <cmd...>")
       return 2
     }
     cmd_args := args[sep_idx + 1..]
@@ -352,15 +555,20 @@ fn cmd_run(args: []const str) i32 {
     }
 
     if sops_file.len > 0 {
-      // Mode 1: Decrypt SOPS-encrypted `.dcf` file in a scoped region that reclaims
-      // plaintext DCF and parse trees before spawning and waiting on the child process.
+      // Mode 1: Decrypt SOPS-encrypted `.env` or `.dcf` file in a scoped region that reclaims
+      // plaintext buffers and parse trees before spawning and waiting on the child process.
+      fmt_res := resolve_file_format(args, sops_file, false)
+      if fmt_res.error.len > 0 {
+        console.eprintln("error: {}", fmt_res.error)
+        return 2
+      }
       region sops_work(from: &cmd, label: "dial.cli.run_sops", limit: 8 * 1024 * 1024) {
-        raw_dcf := fs.read_text_bounded(expand_home_path(sops_file), 4 * 1024 * 1024) catch {
+        raw_src := fs.read_text_bounded(expand_home_path(sops_file), 4 * 1024 * 1024) catch {
           console.eprintln("error: cannot read secrets file '{}'", sops_file)
           return 1
         }
-        plain_dcf: str = raw_dcf
-        if strings.contains(raw_dcf, "ENC[dial-v1:") {
+        plain_src: str = raw_src
+        if core.has_dial_ciphertext(raw_src) {
           k32: [32]u8
           defer core.zero_bytes(k32[..])
           kbuf: [4096]u8
@@ -380,17 +588,41 @@ fn cmd_run(args: []const str) i32 {
             }
             _ = slice.copy(k32[..], kb)
           }
-          plain_dcf = core.sops_decrypt_dcf(&k32, raw_dcf) catch {
-            console.eprintln("error: failed to decrypt '{}'", sops_file)
-            return 1
+          if core.is_full_encrypted(raw_src) {
+            plain_src = core.sops_decrypt_full(&k32, raw_src) catch {
+              console.eprintln("error: failed to decrypt '{}'", sops_file)
+              return 1
+            }
+          } else if fmt_res.is_env {
+            plain_src = core.sops_decrypt_env(&k32, raw_src) catch {
+              console.eprintln("error: failed to decrypt '{}'", sops_file)
+              return 1
+            }
+          } else {
+            plain_src = core.sops_decrypt_dcf(&k32, raw_src) catch {
+              console.eprintln("error: failed to decrypt '{}'", sops_file)
+              return 1
+            }
           }
         }
-        tree := dcf.parse_value(plain_dcf) catch {
-          console.eprintln("error: failed to parse DCF secrets file '{}'", sops_file)
-          return 1
-        }
-        in cmd {
-          dcf_flatten_into_env(&env, "", tree)
+        if fmt_res.is_env {
+          entries := core.parse_env_file(plain_src) catch {
+            console.eprintln("error: failed to parse .env secrets file '{}'", sops_file)
+            return 1
+          }
+          in cmd {
+            for e in entries {
+              env_set(&env, e.key, e.value)
+            }
+          }
+        } else {
+          tree := dcf.parse_value(plain_src) catch {
+            console.eprintln("error: failed to parse DCF secrets file '{}'", sops_file)
+            return 1
+          }
+          in cmd {
+            dcf_flatten_into_env(&env, "", tree)
+          }
         }
       }
     } else {
@@ -486,10 +718,16 @@ fn cmd_sops(args: []const str, is_encrypt: bool) i32 {
   region cmd(label: "dial.cli.sops", limit: 64 * 1024 * 1024) {
     pos := positional_args(args)
     if pos.len < 1 {
-      console.eprintln("usage: dial encrypt|decrypt <file.dcf> [--key HEX | --key-file PATH] [-i]")
+      console.eprintln("usage: dial encrypt|decrypt <file> [--key HEX | --key-file PATH] [--format auto|env|dcf] [--full] [-i]")
       return 2
     }
     path := pos[0]
+    full_mode := has_flag(args, "--full")
+    fmt_res := resolve_file_format(args, path, false)
+    if fmt_res.error.len > 0 {
+      console.eprintln("error: {}", fmt_res.error)
+      return 2
+    }
     key: [32]u8
     defer core.zero_bytes(key[..])
     kbuf: [4096]u8
@@ -517,14 +755,38 @@ fn cmd_sops(args: []const str, is_encrypt: bool) i32 {
     }
     out := ""
     if is_encrypt {
-      out = core.sops_encrypt_dcf(&key, src) catch {
-        console.eprintln("error: encryption failed")
-        return 1
+      if full_mode {
+        out = core.sops_encrypt_full(&key, src) catch {
+          console.eprintln("error: full-file encryption failed")
+          return 1
+        }
+      } else if fmt_res.is_env {
+        out = core.sops_encrypt_env(&key, src) catch {
+          console.eprintln("error: encryption failed (invalid .env syntax?)")
+          return 1
+        }
+      } else {
+        out = core.sops_encrypt_dcf(&key, src) catch {
+          console.eprintln("error: encryption failed")
+          return 1
+        }
       }
     } else {
-      out = core.sops_decrypt_dcf(&key, src) catch {
-        console.eprintln("error: decryption/authentication failed (wrong key or tampered ciphertext)")
-        return 1
+      if core.is_full_encrypted(src) {
+        out = core.sops_decrypt_full(&key, src) catch {
+          console.eprintln("error: decryption/authentication failed (wrong key or tampered ciphertext)")
+          return 1
+        }
+      } else if fmt_res.is_env {
+        out = core.sops_decrypt_env(&key, src) catch {
+          console.eprintln("error: decryption/authentication failed (wrong key or tampered ciphertext)")
+          return 1
+        }
+      } else {
+        out = core.sops_decrypt_dcf(&key, src) catch {
+          console.eprintln("error: decryption/authentication failed (wrong key or tampered ciphertext)")
+          return 1
+        }
       }
     }
     if has_flag(args, "-i") {
@@ -562,9 +824,7 @@ fn vault_reveal_by_query(args: []const str, srv: str, tok: str, ca: str, query: 
     return .{ exit_code: 1 }
   }
   body_s := #cast(str, resp.body)
-  if resp.ok {
-    return .{ ok: true, body: body_s, exit_code: 0 }
-  }
+  if resp.ok { return .{ ok: true, body: body_s, exit_code: 0 } }
   if resp.status != 404 {
     print_api_error(args, body_s)
     return .{ exit_code: 1 }
@@ -632,7 +892,7 @@ fn cmd_vault(args: []const str) i32 {
       }
       if human {
         body_s := #cast(str, resp.body)
-        tbl := format_vault_list_table(body_s, "No vault items found.") catch body_s
+        tbl := format_vault_list_table_styled(body_s, "No vault items found.", kit.use_color(1)) catch body_s
         console.println("{}", tbl)
         return 0
       }
@@ -657,7 +917,7 @@ fn cmd_vault(args: []const str) i32 {
       filtered := filter_vault_list_json(body_s, query) catch body_s
       if human {
         empty_msg := strings.format("No vault items matching '{}'.", query)
-        tbl := format_vault_list_table(filtered, empty_msg) catch filtered
+        tbl := format_vault_list_table_styled(filtered, empty_msg, kit.use_color(1)) catch filtered
         console.println("{}", tbl)
         return 0
       }
@@ -677,7 +937,7 @@ fn cmd_vault(args: []const str) i32 {
           console.eprintln("usage: dial vault add <title> <password | --value-env VAR | --value-file F|-> [--user U] [--url URL] [--folder F] [--notes N] [--totp SECRET | --totp-env VAR | --totp-file F] [--favorite]")
           return 2
         }
-        pr := prompt_secret_tty(strings.format("Password for '{}': ", pos[1]))
+        pr := kit.read_secret(strings.format("Password for '{}': ", pos[1]))
         if pr.cancelled {
           console.eprintln("error: cancelled")
           return 130
@@ -860,7 +1120,7 @@ fn cmd_vault(args: []const str) i32 {
       return 0
     }
     vault_subs: [6]str = ["list", "search", "add", "update", "get", "rm"]
-    sugg := suggest_command(sub, vault_subs[..])
+    sugg := kit.did_you_mean(sub, vault_subs[..])
     if sugg.len > 0 {
       console.eprintln("error: unknown vault command '{}' — did you mean '{}'?", sub, sugg)
     } else {
@@ -898,28 +1158,11 @@ fn cmd_totp(args: []const str) i32 {
 }
 
 fn cmd_gen(args: []const str) i32 {
-  first_pos: str = ""
-  i: usize = 0
-  for i < args.len {
-    a := args[i]
-    if a == "--" { break }
-    if is_value_flag(a) {
-      if !strings.contains(a, "=") && i + 1 < args.len {
-        i += 2
-      } else {
-        i += 1
-      }
-      continue
-    }
-    if is_bool_flag(a) {
-      i += 1
-      continue
-    }
-    first_pos = a
-    break
-  }
   buf: [4096]u8
   region sec(buf[..], label: "dial.cli.gen", zero_on_exit: true) {
+    pos := positional_args(args)
+    first_pos: str = ""
+    if pos.len > 0 { first_pos = pos[0] }
     if has_flag(args, "--hex") {
       nbytes: usize = 32
       if first_pos.len > 0 {

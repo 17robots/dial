@@ -1,0 +1,516 @@
+// First-class `.env` file support: parsing, formatting, and SOPS-style Git-safe
+// in-place encryption/decryption (`dial encrypt` / `dial decrypt` / `dial run --file` / `dial kv import`).
+//
+// Each encrypted `.env` value uses ChaCha20-Poly1305 with AEAD AAD bound to `sops:env:<KEY>`,
+// preventing ciphertext swapping across variables while preserving keys, `export ` prefixes,
+// comments, blank lines, and ordering for clean git diffs.
+
+use "core/fmt"
+use "core/io"
+use "core/strings"
+
+pub struct EnvEntry {
+  key: str,
+  value: str,
+}
+
+// Returns true when `path` refers to a `.env` file (`.env`, `.env.*`, or `*.env`),
+// excluding explicit `.dcf` files such as `.env.dcf`.
+pub fn is_env_filename(path: str) bool {
+  base := path
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' || path[i] == '\\' {
+      base = path[i + 1..]
+      break
+    }
+  }
+  if base.len == 0 { return false }
+  if strings.ends_with(base, ".dcf") { return false }
+  if base == ".env" { return true }
+  if strings.starts_with(base, ".env.") { return true }
+  if strings.ends_with(base, ".env") { return true }
+  return false
+}
+
+fn env_is_key_start(c: u8) bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn env_is_key_char(c: u8) bool {
+  return env_is_key_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '.'
+}
+
+fn env_valid_key(k: str) bool {
+  if k.len == 0 || k.len > 256 { return false }
+  if !env_is_key_start(k[0]) { return false }
+  for ch in k {
+    if !env_is_key_char(ch) { return false }
+  }
+  return true
+}
+
+fn env_build_aad_into(dst: []u8, key_name: str) str! {
+  fb := fmt.buffer(dst)
+  fmt.write_str(&fb, "sops:env:")
+  fmt.write_str(&fb, key_name)
+  return #cast(str, try fmt.finish(&fb))
+}
+
+fn env_build_aad(key_name: str) str in region {
+  b := strings.make_builder(9 + key_name.len)
+  strings.push(&b, "sops:env:")
+  strings.push(&b, key_name)
+  return strings.text(&b)
+}
+
+fn env_needs_quoting(val: str) bool {
+  if val.len == 0 { return false }
+  if val[0] == ' ' || val[0] == '\t' || val[val.len - 1] == ' ' || val[val.len - 1] == '\t' {
+    return true
+  }
+  for ch in val {
+    if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '#' || ch == '"' || ch == '\'' || ch == '\\' || ch == '$' || ch == '`' {
+      return true
+    }
+  }
+  return false
+}
+
+fn env_can_single_quote(val: str) bool {
+  has_dollar := false
+  for ch in val {
+    if ch == '\'' || ch == '\n' || ch == '\r' || ch == '\t' { return false }
+    if ch == '$' { has_dollar = true }
+  }
+  return has_dollar
+}
+
+// Appends `val` formatted as a valid `.env` RHS (unquoted when safe, single-quoted when
+// containing `$` without quotes/newlines, or double-quoted with standard escapes otherwise).
+pub fn format_env_value_into(b: *strings.Builder, val: str) in region {
+  if val.len == 0 { return }
+  if !env_needs_quoting(val) {
+    strings.push(b, val)
+    return
+  }
+  if env_can_single_quote(val) {
+    strings.push_byte(b, '\'')
+    strings.push(b, val)
+    strings.push_byte(b, '\'')
+    return
+  }
+  strings.push_byte(b, '"')
+  for ch in val {
+    if ch == '\\' {
+      strings.push(b, "\\\\")
+    } else if ch == '"' {
+      strings.push(b, "\\\"")
+    } else if ch == '\n' {
+      strings.push(b, "\\n")
+    } else if ch == '\r' {
+      strings.push(b, "\\r")
+    } else if ch == '\t' {
+      strings.push(b, "\\t")
+    } else {
+      strings.push_byte(b, ch)
+    }
+  }
+  strings.push_byte(b, '"')
+}
+
+pub fn format_env_line(key: str, val: str) str in region {
+  b := strings.make_builder(key.len + val.len + 8)
+  strings.push(&b, key)
+  strings.push_byte(&b, '=')
+  format_env_value_into(&b, val)
+  return strings.text(&b)
+}
+
+struct EnvValScan {
+  value: str,
+  raw_end: usize,
+  trail_start: usize,
+  line_end: usize,
+  was_empty_unquoted: bool,
+  is_enc: bool,
+  enc_inner: str,
+}
+
+fn env_is_enc_token(s: str) bool {
+  return strings.starts_with(s, "ENC[dial-v1:") && strings.ends_with(s, "]")
+}
+
+// Scans one `.env` value starting at `val_start` (just after `=` and optional spaces/tabs).
+// `line_end` points to the `\n` (or `src.len`) terminating the entry; `trail_start` points to
+// any trailing spaces/inline `# comment` before `\r`/`\n` so formatting/comments are preserved.
+fn env_scan_value(src: str, val_start: usize) EnvValScan!io.IoErr in region {
+  n := src.len
+  if val_start >= n || src[val_start] == '\n' || src[val_start] == '\r' {
+    le := val_start
+    if le < n && src[le] == '\r' { le += 1 }
+    return .{
+      value: "",
+      raw_end: val_start,
+      trail_start: val_start,
+      line_end: le,
+      was_empty_unquoted: true,
+    }
+  }
+
+  first := src[val_start]
+
+  // Double-quoted value (supports escapes and multiline).
+  if first == '"' {
+    b := strings.make_builder(64)
+    i := val_start + 1
+    closed := false
+    for i < n {
+      c := src[i]
+      if c == '\\' {
+        if i + 1 >= n { fail .InvalidInput }
+        nxt := src[i + 1]
+        if nxt == 'n' {
+          strings.push_byte(&b, '\n')
+        } else if nxt == 'r' {
+          strings.push_byte(&b, '\r')
+        } else if nxt == 't' {
+          strings.push_byte(&b, '\t')
+        } else if nxt == '"' {
+          strings.push_byte(&b, '"')
+        } else if nxt == '\\' {
+          strings.push_byte(&b, '\\')
+        } else {
+          strings.push_byte(&b, '\\')
+          strings.push_byte(&b, nxt)
+        }
+        i += 2
+        continue
+      }
+      if c == '"' {
+        closed = true
+        i += 1
+        break
+      }
+      strings.push_byte(&b, c)
+      i += 1
+    }
+    if !closed { fail .InvalidInput }
+    raw_end := i
+    j := raw_end
+    for j < n && (src[j] == ' ' || src[j] == '\t') { j += 1 }
+    if j < n && src[j] != '\n' && src[j] != '\r' && src[j] != '#' { fail .InvalidInput }
+    le := j
+    for le < n && src[le] != '\n' { le += 1 }
+    val := strings.text(&b)
+    return .{
+      value: val,
+      raw_end: raw_end,
+      trail_start: raw_end,
+      line_end: le,
+      is_enc: env_is_enc_token(val),
+      enc_inner: val,
+    }
+  }
+
+  // Single-quoted value (literal, supports multiline).
+  if first == '\'' {
+    i := val_start + 1
+    for i < n && src[i] != '\'' { i += 1 }
+    if i >= n { fail .InvalidInput }
+    val := src[val_start + 1..i]
+    raw_end := i + 1
+    j := raw_end
+    for j < n && (src[j] == ' ' || src[j] == '\t') { j += 1 }
+    if j < n && src[j] != '\n' && src[j] != '\r' && src[j] != '#' { fail .InvalidInput }
+    le := j
+    for le < n && src[le] != '\n' { le += 1 }
+    return .{
+      value: val,
+      raw_end: raw_end,
+      trail_start: raw_end,
+      line_end: le,
+      is_enc: env_is_enc_token(val),
+      enc_inner: val,
+    }
+  }
+
+  // Unquoted value: runs to end of line, stopping at `#` when preceded by space/tab.
+  le := val_start
+  for le < n && src[le] != '\n' { le += 1 }
+  content_end := le
+  if content_end > val_start && src[content_end - 1] == '\r' { content_end -= 1 }
+
+  comment_pos := content_end
+  k := val_start
+  for k < content_end {
+    if src[k] == '#' && ((k > val_start && (src[k - 1] == ' ' || src[k - 1] == '\t')) || (k == val_start && val_start > 0 && (src[val_start - 1] == ' ' || src[val_start - 1] == '\t'))) {
+      comment_pos = k
+      break
+    }
+    k += 1
+  }
+
+  val_end := comment_pos
+  for val_end > val_start && (src[val_end - 1] == ' ' || src[val_end - 1] == '\t') {
+    val_end -= 1
+  }
+  val := src[val_start..val_end]
+  return .{
+    value: val,
+    raw_end: val_end,
+    trail_start: val_end,
+    line_end: le,
+    was_empty_unquoted: val.len == 0,
+    is_enc: env_is_enc_token(val),
+    enc_inner: val,
+  }
+}
+
+struct EnvLineHeader {
+  key: str,
+  val_start: usize,
+  is_assignment: bool,
+  line_end: usize,
+}
+
+fn env_scan_line_header(src: str, line_start: usize) EnvLineHeader!io.IoErr {
+  n := src.len
+  le := line_start
+  for le < n && src[le] != '\n' { le += 1 }
+  eff_end := le
+  if eff_end > line_start && src[eff_end - 1] == '\r' { eff_end -= 1 }
+
+  p := line_start
+  for p < eff_end && (src[p] == ' ' || src[p] == '\t') { p += 1 }
+  if p >= eff_end || src[p] == '#' { return .{ is_assignment: false, line_end: le } }
+
+  // Optional `export ` prefix
+  if p + 7 <= eff_end && src[p..p + 6] == "export" && (src[p + 6] == ' ' || src[p + 6] == '\t') {
+    p += 6
+    for p < eff_end && (src[p] == ' ' || src[p] == '\t') { p += 1 }
+  }
+
+  eq := p
+  for eq < eff_end && src[eq] != '=' { eq += 1 }
+  if eq >= eff_end { fail .InvalidInput }
+
+  kend := eq
+  for kend > p && (src[kend - 1] == ' ' || src[kend - 1] == '\t') { kend -= 1 }
+  key := src[p..kend]
+  if !env_valid_key(key) { fail .InvalidInput }
+
+  vs := eq + 1
+  for vs < eff_end && (src[vs] == ' ' || src[vs] == '\t') { vs += 1 }
+  return .{
+    key: key,
+    val_start: vs,
+    is_assignment: true,
+    line_end: le,
+  }
+}
+
+// Parses a `.env` file into key/value pairs (supporting `export `, `#` comments,
+// inline comments on unquoted lines, single/double quotes, escapes, and multiline quoted values).
+pub fn parse_env_file(src: str) []EnvEntry!io.IoErr in region {
+  entries: [..]EnvEntry
+  #reserve(&entries, 16)
+  pos: usize = 0
+  // Strip UTF-8 BOM if present
+  if src.len >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf {
+    pos = 3
+  }
+  for pos < src.len {
+    hdr := try env_scan_line_header(src, pos)
+    if !hdr.is_assignment {
+      pos = hdr.line_end
+      if pos < src.len && src[pos] == '\n' { pos += 1 }
+      continue
+    }
+    vs := try env_scan_value(src, hdr.val_start)
+    #push(&entries, EnvEntry{ key: hdr.key, value: vs.value })
+    pos = vs.line_end
+    if pos < src.len && src[pos] == '\n' { pos += 1 }
+  }
+  return entries[..]
+}
+
+fn sops_env_seal_into(
+  b: *strings.Builder,
+  key: *const [32]u8,
+  key_name: str,
+  plain: str,
+) !io.IoErr in region out {
+  aad_buf: [280]u8
+  aad := env_build_aad_into(aad_buf[..], key_name) catch ""
+  if aad.len > 0 && aead_envelope_len(8, plain.len) <= 1024 {
+    ebuf: [1024]u8
+    env := try aead_seal_prefixed_to(ebuf[..], "dial-v1:", key, aad, plain)
+    strings.push(b, "\"ENC[")
+    strings.push(b, env)
+    strings.push(b, "]\"")
+    return
+  }
+  region scratch(from: &out, label: "dial.sops.env_seal") {
+    aad_use := aad
+    if aad_use.len == 0 { aad_use = env_build_aad(key_name) }
+    env := try aead_seal_str(key, aad_use, plain)
+    in out {
+      strings.push(b, "\"ENC[")
+      strings.push(b, env)
+      strings.push(b, "]\"")
+    }
+  }
+}
+
+fn sops_env_open_into(
+  b: *strings.Builder,
+  key: *const [32]u8,
+  key_name: str,
+  enc_inner: str,
+) !io.IoErr in region out {
+  env := enc_inner[4..enc_inner.len - 1]
+  aad_buf: [280]u8
+  aad := env_build_aad_into(aad_buf[..], key_name) catch ""
+  if aad.len > 0 && env.len <= 1024 {
+    pbuf: [1024]u8
+    plain := try aead_open_prefixed_to(pbuf[..], key, aad, env[8..])
+    defer zero_bytes(pbuf[..plain.len])
+    format_env_value_into(b, #cast(str, plain))
+    return
+  }
+  region scratch(from: &out, label: "dial.sops.env_open") {
+    aad_use := aad
+    if aad_use.len == 0 { aad_use = env_build_aad(key_name) }
+    plain := try aead_open_str(key, aad_use, env)
+    defer zero_bytes(plain)
+    in out {
+      format_env_value_into(b, #cast(str, plain))
+    }
+  }
+}
+
+fn sops_transform_env(key: *const [32]u8, src: str, is_encrypt: bool) str!io.IoErr in region out {
+  init_cap := src.len + 64
+  if is_encrypt { init_cap = src.len * 2 + 64 }
+  b := strings.make_builder(init_cap)
+  pos: usize = 0
+  if src.len >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf {
+    strings.push(&b, src[0..3])
+    pos = 3
+  }
+  for pos < src.len {
+    hdr := try env_scan_line_header(src, pos)
+    if !hdr.is_assignment {
+      end := hdr.line_end
+      if end < src.len && src[end] == '\n' { end += 1 }
+      strings.push(&b, src[pos..end])
+      pos = end
+      continue
+    }
+    vs := try env_scan_value(src, hdr.val_start)
+    // Copy prefix up to value start (`export KEY = `) verbatim.
+    strings.push(&b, src[pos..hdr.val_start])
+    if is_encrypt {
+      if vs.was_empty_unquoted || vs.is_enc {
+        strings.push(&b, src[hdr.val_start..vs.raw_end])
+      } else {
+        try sops_env_seal_into(&b, key, hdr.key, vs.value)
+      }
+    } else {
+      if vs.is_enc {
+        try sops_env_open_into(&b, key, hdr.key, vs.enc_inner)
+      } else {
+        strings.push(&b, src[hdr.val_start..vs.raw_end])
+      }
+    }
+    // Preserve trailing whitespace, inline comments, and line ending.
+    end := vs.line_end
+    if end < src.len && src[end] == '\n' { end += 1 }
+    strings.push(&b, src[vs.trail_start..end])
+    pos = end
+  }
+  return strings.text(&b)
+}
+
+// Encrypts every non-empty value (unquoted, single-quoted, double-quoted, or multiline)
+// in a `.env` file into `"ENC[dial-v1:...]"`, leaving keys, `export `, and comments intact.
+// Re-running on an already encrypted `.env` file is idempotent.
+pub fn sops_encrypt_env(key: *const [32]u8, src: str) str!io.IoErr in region {
+  return try sops_transform_env(key, src, true)
+}
+
+// Decrypts every `ENC[dial-v1:...]` value in a `.env` file back into valid `.env` syntax.
+pub fn sops_decrypt_env(key: *const [32]u8, src: str) str!io.IoErr in region {
+  return try sops_transform_env(key, src, false)
+}
+
+// Returns true when `src` is a whole-file encrypted `ENC[dial-file-v1:...]` envelope.
+pub fn is_full_encrypted(src: str) bool {
+  t := strings.trim(src)
+  return strings.starts_with(t, "ENC[dial-file-v1:") && strings.ends_with(t, "]")
+}
+
+fn env_line_value_is_enc(src: str, val_start: usize, fallback_end: usize, next_pos: *usize) bool {
+  region line_mem(label: "dial.env.line", limit: 64 * 1024) {
+    vs := env_scan_value(src, val_start) catch {
+      next_pos.* = fallback_end
+      return false
+    }
+    next_pos.* = vs.line_end
+    return vs.is_enc
+  }
+}
+
+// Returns true when `src` contains either value-level (`ENC[dial-v1:...]`) or
+// whole-file (`ENC[dial-file-v1:...]`) Dial SOPS ciphertext (ignoring `#` comments).
+pub fn has_dial_ciphertext(src: str) bool {
+  if is_full_encrypted(src) { return true }
+  if !strings.contains(src, "ENC[dial-v1:") { return false }
+  region scratch(label: "dial.env.has_ct", limit: 2 * 1024 * 1024) {
+    pos: usize = 0
+    if src.len >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf { pos = 3 }
+    for pos < src.len {
+      hdr := env_scan_line_header(src, pos) catch {
+        for pos < src.len && src[pos] != '\n' { pos += 1 }
+        if pos < src.len { pos += 1 }
+        continue
+      }
+      if !hdr.is_assignment {
+        pos = hdr.line_end
+        if pos < src.len && src[pos] == '\n' { pos += 1 }
+        continue
+      }
+      next_pos: usize = hdr.line_end
+      if env_line_value_is_enc(src, hdr.val_start, hdr.line_end, &next_pos) { return true }
+      pos = next_pos
+      if pos < src.len && src[pos] == '\n' { pos += 1 }
+    }
+  }
+  return false
+}
+
+// Encrypts the entire file contents (keys, values, comments, and structure) into a single
+// authenticated `ENC[dial-file-v1:<nonce>:<tag>:<ct>]` ChaCha20-Poly1305 envelope.
+// Re-running on an already encrypted envelope is idempotent.
+pub fn sops_encrypt_full(key: *const [32]u8, src: str) str!io.IoErr in region out {
+  if is_full_encrypted(src) { return src }
+  env := try aead_seal_prefixed("dial-file-v1:", key, "sops:file:v1", src)
+  b := strings.make_builder(env.len + 6)
+  strings.push(&b, "ENC[")
+  strings.push(&b, env)
+  strings.push(&b, "]\n")
+  return strings.text(&b)
+}
+
+// Decrypts a whole-file `ENC[dial-file-v1:...]` envelope back to its exact original contents.
+pub fn sops_decrypt_full(key: *const [32]u8, src: str) str!io.IoErr in region {
+  t := strings.trim(src)
+  if !strings.starts_with(t, "ENC[dial-file-v1:") || !strings.ends_with(t, "]") {
+    fail .InvalidInput
+  }
+  payload := t[17..t.len - 1]
+  plain := try aead_open_prefixed(key, "sops:file:v1", payload)
+  return #cast(str, plain)
+}

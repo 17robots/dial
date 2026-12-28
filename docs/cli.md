@@ -4,29 +4,34 @@
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `DIAL_ADDR` | `http://127.0.0.1:8200` | Dial server base URL |
-| `DIAL_TOKEN` | *(none)* | Authentication token (sent via `X-Vault-Token` / `Authorization: Bearer`) |
+| `DIAL_ADDR` | `http://127.0.0.1:8200` | Dial server base URL (overrides `.dial.dcf` and `~/.config/dial/config.dcf`) |
+| `DIAL_TOKEN` | *(none)* | Authentication token (overrides `~/.config/dial/config.dcf`; sent via `X-Vault-Token` / `Authorization: Bearer`) |
+| `DIAL_CONFIG` | `~/.config/dial/config.dcf` | Path to saved CLI credentials file managed by `dial login` / `dial logout` |
 | `DIAL_CACERT` | *(none)* | PEM CA certificate bundle trusted by the `dial` CLI for HTTPS servers |
 | `DIAL_AUTO_UNSEAL_KEYFILE` | *(none)* | Path to 0600 keyfile for unattended reboot auto-unseal |
 | `DIAL_AUTO_UNSEAL_TPM` | *(none)* | Set to `1` to auto-unseal via Linux TPM 2.0 (`/dev/tpmrm0`) |
 | `DIAL_TPM_HANDLE` | `0x81000001` | `dial server` TPM persistent handle when `--tpm-handle` is not given |
 | `DIAL_ROOT_TOKEN` | *(none)* | `dial server` root token when `--root-token` is not given; keeps it out of the process arguments |
 | `DIAL_AUDIT_WEBHOOK` | *(none)* | `dial server` audit webhook URL when `--audit-webhook` is not given |
-| `DIAL_KEY` | *(none)* | Hex `.dcf` key for `dial encrypt`, `decrypt` and `run --file` when neither `--key` nor `--key-file` is given |
+| `DIAL_KEY` | *(none)* | Hex `.env`/`.dcf` key for `dial encrypt`, `decrypt`, `run --file`, and `kv import` when neither `--key` nor `--key-file` is given |
 | `DIAL_KEY_FILE` | *(none)* | File holding that key, used when `DIAL_KEY` is not set either |
 
 ## Commands
 
 ```text
 dial server   [--port 8200] [--bind 127.0.0.1] [--dev] [--root-token TOK] [--audit-webhook URL] [--state PATH] [--ui | --no-ui] [--auto-unseal-keyfile P | --auto-unseal-tpm [--tpm-handle H]]
+dial login    [SERVER_URL] [--token TOK | --value-env VAR | --value-file F|-] [--cacert PEM]
+dial logout
+dial whoami   [--json]
+dial link     <namespace> [--server URL] [--cacert PEM]
 dial init     [--shares 5] [--threshold min(3,shares)] [--server URL]
 dial unseal   <share | --value-env VAR | --value-file F|-> [--server URL]
 dial seal     [--server URL --token TOK]
 dial status   [--server URL]
-dial kv       set|get|list|versions|rm <ns/path> [value | --value-env VAR | --value-file F|-] [--ttl SECS]   (list: [NS | --ns NS])
-dial run      [--ns prod | --file f.dcf --key-file K] [--pass-token] -- <cmd...>
-dial encrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]
-dial decrypt  <file.dcf> [--key HEX | --key-file PATH] [-i]
+dial kv       set|get|list|versions|rm|import|export ...
+dial run      [--ns prod | --file .env|f.dcf --key-file K] [--format auto|env|dcf] [--pass-token] -- <cmd...>
+dial encrypt  <file> [--key HEX | --key-file PATH] [--format auto|env|dcf] [--full] [-i]
+dial decrypt  <file> [--key HEX | --key-file PATH] [--format auto|env|dcf] [-i]
 dial transit  list | create|encrypt|decrypt|rotate|rewrap|sign|verify|config <key> [value | --value-env VAR | --value-file F|-] [--raw]
 dial pki      init [--cn NAME] [--force] | ca [--raw] | issue <cn> [--ttl S] [--sans a,b] | access-cert | certs | revoke <serial>
 dial vault    list|add|get|rm ...
@@ -95,7 +100,7 @@ So `read:prod` and `read:prod/` both work with `dial run --ns prod`, and `transi
 | `GET` | `/v1/sys/health` | Health & seal status (always `200`; `initialized`, `sealed` and `unseal_progress` are in the body) |
 | `POST` | `/v1/sys/init`, `/v1/sys/unseal`, `/v1/sys/seal` | Shamir GF(256) initialization & barrier seal/unseal |
 | `GET` | `/v1/kv/get`, `/v1/kv/list`, `/v1/kv/versions` (`?ns=&path=&version=`) | Versioned KV v2 secrets |
-| `POST` | `/v1/kv`, `/v1/kv/delete` | Write and soft-delete KV secrets |
+| `POST` | `/v1/kv`, `/v1/kv/import`, `/v1/kv/delete` | Write, bulk-import `.env` (plaintext or SOPS-encrypted), and soft-delete KV secrets |
 | `GET` | `/v1/transit/keys` | List transit keys |
 | `POST` | `/v1/transit/keys/:name`, `/encrypt/:name`, `/decrypt/:name`, `/rewrap/:name`, `/sign/:name`, `/verify/:name`, `/keys/:name/rotate` | 100% Vault-compatible Transit KMS |
 | `GET/POST` | `/v1/pki/ca`, `/v1/pki/init`, `/v1/pki/issue`, `/v1/pki/access-cert`, `/v1/pki/certs`, `/v1/pki/revoke` | Internal Ed25519 X.509 v3 PKI CA & Door access certs |

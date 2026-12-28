@@ -1,6 +1,6 @@
-// dial CLI ergonomics: aligned human tables, key-value summaries, fuzzy vault
-// lookup/search, Levenshtein "did you mean", clipboard copy with 30s auto-clear,
-// and hidden-echo TTY secret prompting.
+// dial CLI ergonomics: aligned human tables (via kit/term), key-value summaries for
+// vault, KV, and admin commands, fuzzy vault lookup/search, and clipboard copy with
+// 30s auto-clear.
 
 use "core/io"
 use "core/slice"
@@ -9,11 +9,10 @@ use "core/strings"
 use "std/console"
 use "std/fs"
 use "std/process"
-use "std/terminal"
 use core "../core"
 use kit "../deps/kit"
 
-// --- Case-insensitive ASCII helpers & Levenshtein "did you mean" -----------
+// --- Case-insensitive ASCII helpers ----------------------------------------
 
 fn ascii_lower_byte(b: u8) u8 {
   if b >= 'A' && b <= 'Z' { return b + 32 }
@@ -45,114 +44,19 @@ fn ascii_contains_ci(hay: str, needle: str) bool {
   return false
 }
 
-// Case-insensitive ASCII Levenshtein edit distance (bounded stack DP, zero heap).
-fn levenshtein(a: str, b: str) usize {
-  if a.len == 0 { return b.len }
-  if b.len == 0 { return a.len }
-  if a.len > 63 || b.len > 63 { return 999 }
-  prev: [64]usize
-  curr: [64]usize
-  for j in 0..b.len + 1 { prev[j] = j }
-  for i in 0..a.len {
-    curr[0] = i + 1
-    ca := ascii_lower_byte(a[i])
-    for j in 0..b.len {
-      cost: usize = 1
-      if ca == ascii_lower_byte(b[j]) { cost = 0 }
-      del := prev[j + 1] + 1
-      ins := curr[j] + 1
-      sub := prev[j] + cost
-      best := del
-      if ins < best { best = ins }
-      if sub < best { best = sub }
-      curr[j + 1] = best
-    }
-    for j in 0..b.len + 1 { prev[j] = curr[j] }
-  }
-  return prev[b.len]
-}
-
-fn suggest_command(input: str, candidates: []const str) str {
-  if input.len == 0 { return "" }
-  max_dist: usize = 2
-  if input.len <= 2 {
-    max_dist = 1
-  } else if input.len >= 7 {
-    max_dist = 3
-  }
-  best_dist: usize = max_dist + 1
-  best: str = ""
-  for cand in candidates {
-    d := levenshtein(input, cand)
-    if d < best_dist {
-      best_dist = d
-      best = cand
-    }
-  }
-  return best
-}
-
 // --- Output mode & UTF-8 table alignment -----------------------------------
 
 // True when human-readable output should be printed: `--json` always forces JSON,
-// `--table` always forces human output, and otherwise TTY stdout defaults to human
-// while piped/scripted stdout stays JSON for backwards compatibility.
+// `--table` always forces human output, and otherwise an interactive TTY defaults
+// to human while piped/scripted stdout stays JSON for backwards compatibility.
 fn wants_human(args: []const str) bool {
   if has_flag(args, "--json") { return false }
   if has_flag(args, "--table") { return true }
-  return terminal.is_attached(1)
+  return kit.is_interactive_tty()
 }
 
-fn display_width(s: str) usize {
-  w: usize = 0
-  for b in s {
-    if (b & 0xc0) != 0x80 { w += 1 }
-  }
-  return w
-}
-
-fn push_spaces(sb: *strings.Builder, count: usize) in region {
-  for _ in 0..count { strings.push_byte(sb, ' ') }
-}
-
-fn format_table(headers: []const str, rows: []const []str) str in region {
-  ncols := headers.len
-  if ncols == 0 { return "" }
-  widths := #alloc([]usize, ncols)
-  for c in 0..ncols { widths[c] = display_width(headers[c]) }
-  for r in 0..rows.len {
-    row := rows[r]
-    for c in 0..ncols {
-      if c < row.len {
-        w := display_width(row[c])
-        if w > widths[c] { widths[c] = w }
-      }
-    }
-  }
-  sb: strings.Builder
-  for c in 0..ncols {
-    if c > 0 { strings.push(&sb, "  ") }
-    strings.push(&sb, headers[c])
-    if c + 1 < ncols {
-      w := display_width(headers[c])
-      if widths[c] > w { push_spaces(&sb, widths[c] - w) }
-    }
-  }
-  for r in 0..rows.len {
-    strings.push_byte(&sb, '\n')
-    row := rows[r]
-    for c in 0..ncols {
-      if c > 0 { strings.push(&sb, "  ") }
-      cell := ""
-      if c < row.len { cell = row[c] }
-      strings.push(&sb, cell)
-      if c + 1 < ncols {
-        w := display_width(cell)
-        if widths[c] > w { push_spaces(&sb, widths[c] - w) }
-      }
-    }
-  }
-  return strings.text(&sb)
+fn format_table(headers: []const str, rows: []const []const str, color: bool) str in region {
+  return kit.format_table_styled(headers, rows, color)
 }
 
 fn format_totp_spaced(code: str) str in region {
@@ -179,7 +83,7 @@ fn extract_json_error(body: str) str in region {
 fn print_api_error(args: []const str, body: str) {
   region scratch(label: "dial.cli.err", limit: 64 * 1024) {
     if wants_human(args) {
-      console.eprintln("error: {}", extract_json_error(body))
+      console.eprintln("{}", kit.format_error(extract_json_error(body), kit.use_color(2)))
     } else {
       console.println("{}", body)
     }
@@ -189,10 +93,14 @@ fn print_api_error(args: []const str, body: str) {
 // --- Vault & KV human formatters -------------------------------------------
 
 fn format_vault_list_table(body: str, empty_msg: str) str!io.IoErr in region {
+  return try format_vault_list_table_styled(body, empty_msg, false)
+}
+
+fn format_vault_list_table_styled(body: str, empty_msg: str, color: bool) str!io.IoErr in region {
   parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
   arr := json.object_get(parsed, "items")
   if !json.is_array(arr) { fail .InvalidInput }
-  rows: [..][]str
+  rows: [..][]const str
   it := arr.first
   for it != nil {
     if json.is_object(it) {
@@ -227,13 +135,13 @@ fn format_vault_list_table(body: str, empty_msg: str) str!io.IoErr in region {
       cols[3] = fdisp
       cols[4] = totp_disp
       cols[5] = url_disp
-      #push(&rows, cols)
+      #push(&rows, cols[..])
     }
     it = it.next
   }
   if rows.len == 0 { return empty_msg }
   headers: [6]str = ["ID", "TITLE", "USERNAME", "FOLDER", "2FA", "URL"]
-  return format_table(headers[..], rows[..])
+  return format_table(headers[..], rows[..], color)
 }
 
 fn format_vault_item_detail(body: str) str!io.IoErr in region {
@@ -269,10 +177,14 @@ fn format_vault_item_detail(body: str) str!io.IoErr in region {
 }
 
 fn format_kv_list_table(body: str) str!io.IoErr in region {
+  return try format_kv_list_table_styled(body, false)
+}
+
+fn format_kv_list_table_styled(body: str, color: bool) str!io.IoErr in region {
   parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
   arr := json.object_get(parsed, "secrets")
   if !json.is_array(arr) { fail .InvalidInput }
-  rows: [..][]str
+  rows: [..][]const str
   it := arr.first
   for it != nil {
     if json.is_object(it) {
@@ -288,20 +200,24 @@ fn format_kv_list_table(body: str) str!io.IoErr in region {
       cols[2] = strings.format("v{}", ver)
       cols[3] = format_duration_human(ttl)
       cols[4] = by
-      #push(&rows, cols)
+      #push(&rows, cols[..])
     }
     it = it.next
   }
   if rows.len == 0 { return "No KV secrets found." }
   headers: [5]str = ["NAMESPACE", "PATH", "VERSION", "TTL", "CREATED BY"]
-  return format_table(headers[..], rows[..])
+  return format_table(headers[..], rows[..], color)
 }
 
 fn format_kv_versions_table(body: str) str!io.IoErr in region {
+  return try format_kv_versions_table_styled(body, false)
+}
+
+fn format_kv_versions_table_styled(body: str, color: bool) str!io.IoErr in region {
   parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
   arr := json.object_get(parsed, "versions")
   if !json.is_array(arr) { fail .InvalidInput }
-  rows: [..][]str
+  rows: [..][]const str
   it := arr.first
   for it != nil {
     if json.is_object(it) {
@@ -317,13 +233,13 @@ fn format_kv_versions_table(body: str) str!io.IoErr in region {
       cols[1] = status
       cols[2] = format_duration_human(ttl)
       cols[3] = by
-      #push(&rows, cols)
+      #push(&rows, cols[..])
     }
     it = it.next
   }
   if rows.len == 0 { return "No versions found." }
   headers: [4]str = ["VERSION", "STATUS", "TTL", "CREATED BY"]
-  return format_table(headers[..], rows[..])
+  return format_table(headers[..], rows[..], color)
 }
 
 fn format_kv_get_detail(body: str) str!io.IoErr in region {
@@ -339,6 +255,351 @@ fn format_kv_get_detail(body: str) str!io.IoErr in region {
   strings.push_format(&sb, "\nVersion: v{}", ver)
   strings.push_format(&sb, "\nTTL:     {}", format_duration_human(ttl))
   strings.push_format(&sb, "\nValue:   {}", val)
+  return strings.text(&sb)
+}
+
+// --- Admin command human formatters (status, init, unseal, seal, transit, pki, token, audit) ---
+
+fn format_status_detail(body: str, color: bool) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  if !json.is_object(parsed) { fail .InvalidInput }
+  status := json.get<str>(parsed, "status") catch "ok"
+  ver := json.get<str>(parsed, "version") catch ""
+  init_ok := json.get<bool>(parsed, "initialized") catch false
+  sealed := json.get<bool>(parsed, "sealed") catch true
+  shn := json.get<i64>(parsed, "shares") catch 0
+  thr := json.get<i64>(parsed, "threshold") catch 0
+  prog := json.get<i64>(parsed, "unseal_progress") catch 0
+  auto_on := json.get<bool>(parsed, "auto_unseal") catch false
+  auto_mode := json.get<str>(parsed, "auto_unseal_mode") catch ""
+  has_tls := !json.is_missing(json.object_get(parsed, "tls"))
+  tls_on := json.get<bool>(parsed, "tls") catch false
+
+  state_txt := kit.green("unsealed", color)
+  if !init_ok {
+    state_txt = kit.yellow("uninitialized", color)
+  } else if sealed {
+    state_txt = kit.yellow("sealed", color)
+  }
+  init_txt := "no"
+  if init_ok { init_txt = "yes" }
+
+  sb: strings.Builder
+  strings.push_format(&sb, "Status:      {}", kit.bold(status, color))
+  if ver.len > 0 { strings.push_format(&sb, "\nVersion:     {}", ver) }
+  strings.push_format(&sb, "\nInitialized: {}", init_txt)
+  strings.push_format(&sb, "\nSeal State:  {}", state_txt)
+  if has_tls {
+    tls_txt := "disabled"
+    if tls_on { tls_txt = kit.green("enabled", color) }
+    strings.push_format(&sb, "\nTLS:         {}", tls_txt)
+  }
+  if init_ok && shn > 0 {
+    strings.push_format(&sb, "\nThreshold:   {} of {} shares", thr, shn)
+  }
+  if init_ok && sealed {
+    strings.push_format(&sb, "\nProgress:    {}/{}", prog, thr)
+  }
+  if auto_on && auto_mode.len > 0 {
+    strings.push_format(&sb, "\nAuto-Unseal: {}", auto_mode)
+  }
+  return strings.text(&sb)
+}
+
+fn format_init_detail(body: str, color: bool) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  if !json.is_object(parsed) { fail .InvalidInput }
+  thr := json.get<i64>(parsed, "threshold") catch 0
+  root_tok := json.get<str>(parsed, "root_token") catch ""
+  arr := json.object_get(parsed, "shares")
+  if !json.is_array(arr) { fail .InvalidInput }
+
+  shares: [..]str
+  it := arr.first
+  for it != nil {
+    s := json.as<str>(it) catch ""
+    if s.len > 0 { #push(&shares, s) }
+    it = it.next
+  }
+
+  sb: strings.Builder
+  strings.push_format(&sb, "{} (threshold: {} of {})\n", kit.bold("Vault initialized", color), thr, shares.len)
+  strings.push_format(&sb, "Root Token: {}\n", kit.cyan(root_tok, color))
+  for i in 0..shares.len {
+    strings.push_format(&sb, "Share {}:    {}\n", i + 1, shares[i])
+  }
+  strings.push(&sb, kit.dim("Save these recovery shares and root token offline.", color))
+  return strings.text(&sb)
+}
+
+fn format_unseal_detail(body: str, color: bool) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  if !json.is_object(parsed) { fail .InvalidInput }
+  sealed := json.get<bool>(parsed, "sealed") catch true
+  prog := json.get<i64>(parsed, "unseal_progress") catch 0
+  thr := json.get<i64>(parsed, "threshold") catch 0
+  if !sealed {
+    if thr > 0 {
+      return strings.format("{} ({}/{} shares)", kit.green("Vault unsealed", color), prog, thr)
+    }
+    return kit.green("Vault already unsealed", color)
+  }
+  return strings.format("{} (progress: {}/{} shares)", kit.yellow("Vault still sealed", color), prog, thr)
+}
+
+fn format_seal_detail(body: str, color: bool) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  if !json.is_object(parsed) { fail .InvalidInput }
+  sealed := json.get<bool>(parsed, "sealed") catch false
+  if sealed { return kit.yellow("Vault sealed.", color) }
+  return body
+}
+
+fn format_transit_list_table(body: str, color: bool) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  arr := json.object_get(parsed, "keys")
+  if !json.is_array(arr) { fail .InvalidInput }
+  rows: [..][]const str
+  it := arr.first
+  for it != nil {
+    if json.is_object(it) {
+      name := json.get<str>(it, "name") catch ""
+      ktype := json.get<str>(it, "key_type") catch ""
+      latest := json.get<i64>(it, "latest_version") catch 0
+      mindec := json.get<i64>(it, "min_decryption_version") catch 1
+      cols := #alloc([]str, 4)
+      cols[0] = name
+      cols[1] = ktype
+      cols[2] = strings.format("v{}", latest)
+      cols[3] = strings.format("v{}", mindec)
+      #push(&rows, cols[..])
+    }
+    it = it.next
+  }
+  if rows.len == 0 { return "No transit keys found." }
+  headers: [4]str = ["NAME", "TYPE", "LATEST", "MIN DECRYPT"]
+  return format_table(headers[..], rows[..], color)
+}
+
+fn format_transit_key_detail(body: str, verb: str, color: bool) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  if !json.is_object(parsed) { fail .InvalidInput }
+  name := json.get<str>(parsed, "name") catch ""
+  ktype := json.get<str>(parsed, "key_type") catch ""
+  latest := json.get<i64>(parsed, "latest_version") catch 0
+  mindec := json.get<i64>(parsed, "min_decryption_version") catch 0
+  sb: strings.Builder
+  strings.push_format(&sb, "{} transit key {}", kit.bold(verb, color), kit.cyan(name, color))
+  if ktype.len > 0 { strings.push_format(&sb, "\nType:        {}", ktype) }
+  if latest > 0 { strings.push_format(&sb, "\nLatest:      v{}", latest) }
+  if mindec > 0 { strings.push_format(&sb, "\nMin Decrypt: v{}", mindec) }
+  return strings.text(&sb)
+}
+
+fn format_transit_data_detail(body: str, sub: str, color: bool) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  if !json.is_object(parsed) { fail .InvalidInput }
+  data := json.object_get(parsed, "data")
+  if !json.is_object(data) { fail .InvalidInput }
+  if sub == "verify" {
+    valid := json.get<bool>(data, "valid") catch false
+    if valid { return strings.format("Valid: {}", kit.green("true", color)) }
+    return strings.format("Valid: {}", kit.red("false", color))
+  }
+  if sub == "sign" {
+    sig := json.get<str>(data, "signature") catch ""
+    return strings.format("Signature: {}", sig)
+  }
+  if sub == "decrypt" {
+    pt_b64 := json.get<str>(data, "plaintext") catch ""
+    plain := core.b64_decode(pt_b64) catch []
+    if plain.len > 0 { return strings.format("Plaintext: {}", #cast(str, plain)) }
+    return strings.format("Plaintext (base64): {}", pt_b64)
+  }
+  ct := json.get<str>(data, "ciphertext") catch ""
+  ver := json.get<i64>(data, "key_version") catch 0
+  if ver > 0 { return strings.format("Ciphertext: {}\nVersion:    v{}", ct, ver) }
+  return strings.format("Ciphertext: {}", ct)
+}
+
+fn format_pki_ca_detail(body: str, color: bool) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  if !json.is_object(parsed) { fail .InvalidInput }
+  cn := json.get<str>(parsed, "common_name") catch ""
+  fp := json.get<str>(parsed, "fingerprint") catch ""
+  pk := json.get<str>(parsed, "pub_key_b64") catch ""
+  sb: strings.Builder
+  strings.push_format(&sb, "Common Name: {}", kit.bold(cn, color))
+  if fp.len > 0 { strings.push_format(&sb, "\nFingerprint: {}", fp) }
+  if pk.len > 0 { strings.push_format(&sb, "\nPublic Key:  {}", pk) }
+  strings.push_format(&sb, "\n{}", kit.dim("Use `dial pki ca --raw` to output the PEM certificate.", color))
+  return strings.text(&sb)
+}
+
+fn format_pki_issued_detail(body: str, color: bool) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  if !json.is_object(parsed) { fail .InvalidInput }
+  serial := json.get<i64>(parsed, "serial") catch 0
+  cn := json.get<str>(parsed, "common_name") catch ""
+  fp := json.get<str>(parsed, "fingerprint") catch ""
+  na := json.get<i64>(parsed, "not_after") catch 0
+  cert_pem := json.get<str>(parsed, "cert_pem") catch ""
+  sb: strings.Builder
+  strings.push_format(&sb, "Issued certificate {} ({})", kit.bold(strings.format("#{}", serial), color), cn)
+  if fp.len > 0 { strings.push_format(&sb, "\nFingerprint: {}", fp) }
+  if na > 0 { strings.push_format(&sb, "\nExpires:     {}", na) }
+  if cert_pem.len > 0 {
+    strings.push_format(&sb, "\n\n{}", strings.trim(cert_pem))
+  }
+  strings.push_format(&sb, "\n{}", kit.dim("Pass --json to retrieve cert_pem, key_pem, and ca_pem.", color))
+  return strings.text(&sb)
+}
+
+fn format_pki_certs_table(body: str, color: bool) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  arr := json.object_get(parsed, "certs")
+  if !json.is_array(arr) { fail .InvalidInput }
+  rows: [..][]const str
+  it := arr.first
+  for it != nil {
+    if json.is_object(it) {
+      serial := json.get<i64>(it, "serial") catch 0
+      cn := json.get<str>(it, "common_name") catch ""
+      sans := json.get<str>(it, "sans") catch ""
+      fp := json.get<str>(it, "fingerprint") catch ""
+      revoked := json.get<bool>(it, "revoked") catch false
+      if sans.len == 0 { sans = "—" }
+      fp_short := fp
+      if fp_short.len > 16 { fp_short = strings.format("{}…", fp_short[..16]) }
+      status := kit.green("active", color)
+      if revoked { status = kit.red("revoked", color) }
+      cols := #alloc([]str, 5)
+      cols[0] = strings.format("{}", serial)
+      cols[1] = cn
+      cols[2] = sans
+      cols[3] = status
+      cols[4] = fp_short
+      #push(&rows, cols[..])
+    }
+    it = it.next
+  }
+  if rows.len == 0 { return "No issued certificates found." }
+  headers: [5]str = ["SERIAL", "COMMON NAME", "SANS", "STATUS", "FINGERPRINT"]
+  return format_table(headers[..], rows[..], color)
+}
+
+fn format_tokens_list_table(body: str, color: bool) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  arr := json.object_get(parsed, "tokens")
+  if !json.is_array(arr) { fail .InvalidInput }
+  rows: [..][]const str
+  it := arr.first
+  for it != nil {
+    if json.is_object(it) {
+      id := json.get<str>(it, "id") catch ""
+      subj := json.get<str>(it, "subject") catch ""
+      pols := json.get<str>(it, "policies") catch ""
+      revoked := json.get<bool>(it, "revoked") catch false
+      exp := json.get<i64>(it, "expires_at") catch 0
+      status := kit.green("active", color)
+      if revoked {
+        status = kit.red("revoked", color)
+      } else if exp > 0 {
+        status = strings.format("exp:{}", exp)
+      }
+      cols := #alloc([]str, 4)
+      cols[0] = id
+      cols[1] = subj
+      cols[2] = pols
+      cols[3] = status
+      #push(&rows, cols[..])
+    }
+    it = it.next
+  }
+  if rows.len == 0 { return "No tokens found." }
+  headers: [4]str = ["ID", "SUBJECT", "POLICIES", "STATUS"]
+  return format_table(headers[..], rows[..], color)
+}
+
+fn format_token_create_detail(body: str, color: bool) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  if !json.is_object(parsed) { fail .InvalidInput }
+  id := json.get<str>(parsed, "id") catch ""
+  subj := json.get<str>(parsed, "subject") catch ""
+  pols := json.get<str>(parsed, "policies") catch ""
+  tok := json.get<str>(parsed, "token") catch ""
+  sb: strings.Builder
+  strings.push_format(&sb, "ID:       {}", id)
+  strings.push_format(&sb, "\nSubject:  {}", subj)
+  strings.push_format(&sb, "\nPolicies: {}", pols)
+  strings.push_format(&sb, "\nToken:    {}", kit.cyan(tok, color))
+  return strings.text(&sb)
+}
+
+fn format_audit_list_table(body: str, color: bool) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  arr := json.object_get(parsed, "audit")
+  if !json.is_array(arr) { fail .InvalidInput }
+  rows: [..][]const str
+  it := arr.first
+  for it != nil {
+    if json.is_object(it) {
+      id := json.get<i64>(it, "id") catch 0
+      subj := json.get<str>(it, "subject") catch ""
+      act := json.get<str>(it, "action") catch ""
+      path := json.get<str>(it, "path") catch ""
+      outcome := json.get<str>(it, "outcome") catch ""
+      detail := json.get<str>(it, "detail") catch ""
+      if path.len == 0 { path = "—" }
+      if detail.len == 0 { detail = "—" }
+      out_disp := outcome
+      if outcome == "ok" {
+        out_disp = kit.green("ok", color)
+      } else if outcome == "denied" || outcome == "error" {
+        out_disp = kit.red(outcome, color)
+      }
+      cols := #alloc([]str, 6)
+      cols[0] = strings.format("{}", id)
+      cols[1] = subj
+      cols[2] = act
+      cols[3] = path
+      cols[4] = out_disp
+      cols[5] = detail
+      #push(&rows, cols[..])
+    }
+    it = it.next
+  }
+  if rows.len == 0 { return "No audit entries found." }
+  headers: [6]str = ["ID", "SUBJECT", "ACTION", "PATH", "OUTCOME", "DETAIL"]
+  return format_table(headers[..], rows[..], color)
+}
+
+fn format_audit_verify_detail(body: str, color: bool) str!io.IoErr in region {
+  parsed := json.parse_borrowed_bytes(body) catch { fail .InvalidInput }
+  if !json.is_object(parsed) { fail .InvalidInput }
+  ok := json.get<bool>(parsed, "ok") catch false
+  mode := json.get<str>(parsed, "mode") catch ""
+  checked := json.get<i64>(parsed, "checked") catch 0
+  sb: strings.Builder
+  if ok {
+    strings.push_format(&sb, "Audit Chain: {}", kit.green("OK", color))
+    if mode.len > 0 { strings.push_format(&sb, "\nMode:        {}", mode) }
+    strings.push_format(&sb, "\nChecked:     {} entries", checked)
+    hv := json.get<bool>(parsed, "head_verified") catch false
+    hh := json.get<str>(parsed, "head_hash") catch ""
+    hv_s := "no"
+    if hv { hv_s = "yes" }
+    strings.push_format(&sb, "\nHead Anchor: {}", hv_s)
+    if hh.len > 0 { strings.push_format(&sb, "\nHead Hash:   {}", hh) }
+  } else {
+    broken := json.get<i64>(parsed, "broken_id") catch 0
+    err := json.get<str>(parsed, "error") catch ""
+    strings.push_format(&sb, "Audit Chain: {}", kit.red("FAILED", color))
+    if mode.len > 0 { strings.push_format(&sb, "\nMode:        {}", mode) }
+    strings.push_format(&sb, "\nChecked:     {} entries", checked)
+    if broken > 0 { strings.push_format(&sb, "\nBroken ID:   {}", broken) }
+    if err.len > 0 { strings.push_format(&sb, "\nError:       {}", err) }
+  }
   return strings.text(&sb)
 }
 
@@ -453,66 +714,6 @@ fn filter_vault_list_json(list_json: str, query: str) str!io.IoErr in region {
   json.array_end(&w)
   json.object_end(&w)
   return json.finish(&w) catch "{\"items\":[]}"
-}
-
-// --- Hidden-echo TTY secret prompt -----------------------------------------
-
-struct SecretPromptResult {
-  value: str,
-  ok: bool,
-  cancelled: bool,
-}
-
-// Reads a line from TTY stdin with echo disabled via `std/terminal.raw(0)`.
-fn prompt_secret_tty(prompt: str) SecretPromptResult in region {
-  if !terminal.is_attached(0) { return .{} }
-  console.eprint("{}", prompt)
-  saved := terminal.raw(0) catch {
-    console.eprintln("")
-    return .{}
-  }
-  defer terminal.restore(0, &saved) catch {}
-
-  stdin_file := fs.adopt_handle(0)
-  out: [..]u8
-  #reserve(&out, 128)
-  buf: [1]u8
-  for {
-    n := fs.read(&stdin_file, buf[..]) catch {
-      console.eprintln("")
-      return .{}
-    }
-    if n == 0 { break }
-    ch := buf[0]
-    if ch == '\r' || ch == '\n' { break }
-    if ch == 3 {
-      // Ctrl-C
-      core.zero_bytes(out[..])
-      console.eprintln("")
-      return .{ cancelled: true }
-    }
-    if ch == 4 {
-      // Ctrl-D
-      if out.len == 0 {
-        console.eprintln("")
-        return .{ cancelled: true }
-      }
-      break
-    }
-    if ch == 127 || ch == 8 {
-      // Backspace / DEL
-      if out.len > 0 {
-        out[out.len - 1] = 0
-        _ = #pop(&out) catch 0
-      }
-      continue
-    }
-    if out.len < core.SecretInputMax {
-      #push(&out, ch)
-    }
-  }
-  console.eprintln("")
-  return .{ value: #cast(str, out[..]), ok: true }
 }
 
 // --- Clipboard copy + 30s background auto-clear ----------------------------

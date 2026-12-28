@@ -1,0 +1,24 @@
+// Declarative project configuration schema for `dial` (`.dial.dcf`).
+// Safe to commit to Git — contains no bearer tokens or secret values.
+// Usage: add `//@schema $dial/project` on line 1 of your `.dial.dcf` file.
+
+/// Dial server URL (e.g. "https://dial.internal:8200" or "http://127.0.0.1:8200").
+server?: string min 1
+
+/// Alias for `server` (matching DIAL_ADDR).
+addr?: string min 1
+
+/// Default KV namespace for `dial run`, `dial kv import`, and `dial kv export`.
+namespace?: string min 1
+
+/// Optional KV mount or logical prefix (default: "kv").
+mount?: string min 1
+
+/// Path to a custom PEM CA certificate bundle to trust for this server.
+cacert?: string min 1
+
+/// Alias for `cacert` (matching `--ca` and DIAL_CA).
+ca?: string min 1
+
+/// Optional declared secret keys or env-var-to-secret-path mappings for this project.
+secrets?: map { string min 1 } | [string min 1]
