@@ -17,6 +17,7 @@ use "core/slice"
 use "core/strings"
 use "std/fs"
 use "std/process"
+use "core/mem"
 
 pub struct AutoUnsealBootResult {
   ok: bool,
@@ -238,7 +239,7 @@ pub fn bootstrap_auto_unseal(
     }
     if !ok {
       msg := "auto-unseal wrap key did not decrypt vault master key"
-      if store.unseal_refusal.len > 0 { msg = #clone(store.unseal_refusal) }
+      if store.unseal_refusal.len > 0 { msg = mem.clone(store.unseal_refusal) }
       return .{
         ok: false,
         mode: mode,

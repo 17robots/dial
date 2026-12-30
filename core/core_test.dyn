@@ -142,7 +142,7 @@ fn test_vault_seal_unseal_kv_transit_personal_and_audit() {
     dec := transit_decrypt(&store, "desk-kek", enc2.ciphertext) catch ""
     testing.expect(dec == pt_b64, "transit decrypt matches original plaintext")
 
-    _ = transit_create_key(&store, "signing-key", "ed25519") catch .{}
+    _ = transit_create_key(&store, "signing-key", "ed25519") catch {}
     msg_b64 := b64_encode("release-payload")
     sig := transit_sign(&store, "signing-key", msg_b64) catch ""
     testing.expect(transit_verify(&store, "signing-key", msg_b64, sig) catch false, "transit Ed25519 verify ok")
@@ -205,7 +205,7 @@ fn test_auto_unseal_keyfile_init_and_reboot_recovery() {
     b1 := bootstrap_auto_unseal(&st1, false, key_path, "", "")
     testing.expect(b1.ok && b1.freshly_initialized && b1.recovery_shares.len == 5 && b1.root_token.len > 10, b1.error)
     testing.expect(!st1.sealed && st1.auto_unseal_mode == "keyfile", "vault unsealed after boot 1")
-    _ = kv_put(&st1, "homelab", "db_pass", "s3cr3t-survives-reboot", 0, "root") catch 0
+    _ = kv_put(&st1, "homelab", "db_pass", "s3cr3t-survives-reboot", 0, "root") catch {}
     close_store(&st1)
 
     // Boot #2 with wrong keyfile: fails cleanly and keeps barrier sealed
@@ -286,8 +286,8 @@ fn test_deleted_and_expired_kv_secrets_are_not_found() {
     defer close_store(&store)
 
     // A delete hides every version; writing again starts a new, readable version.
-    _ = kv_put(&store, "prod", "gone", "v1", 0, "root") catch 0
-    _ = kv_put(&store, "prod", "gone", "v2", 0, "root") catch 0
+    _ = kv_put(&store, "prod", "gone", "v1", 0, "root") catch {}
+    _ = kv_put(&store, "prod", "gone", "v2", 0, "root") catch {}
     kv_delete(&store, "prod", "gone") catch { testing.expect(false, "kv_delete") }
     latest := kv_get(&store, "prod", "gone", 0) catch .{}
     first := kv_get(&store, "prod", "gone", 1) catch .{}
@@ -297,7 +297,7 @@ fn test_deleted_and_expired_kv_secrets_are_not_found() {
     testing.expect(v3 == 3 && again.value == "v3", "a secret written after a delete is readable")
 
     // A secret past its expiry is not returned.
-    _ = kv_put(&store, "prod", "short", "brief", 60, "root") catch 0
+    _ = kv_put(&store, "prod", "short", "brief", 60, "root") catch {}
     live := kv_get(&store, "prod", "short", 0) catch .{}
     testing.expect(live.value == "brief" && live.expires_at > 0, "a secret with a TTL is readable before it expires")
     exec_sql(&store, "UPDATE kv_secrets SET expires_at = 1 WHERE namespace = 'prod' AND path = 'short';")
@@ -319,8 +319,8 @@ fn test_transit_cache_rotation_seal_and_ed25519() {
     }
     testing.expect(store.audit_key_ready && !store_is_sealed(&store), "audit key cached and atomic unsealed on init")
 
-    _ = transit_create_key(&store, "app-aead", TransitTypeAead) catch .{}
-    _ = transit_create_key(&store, "app-ed", TransitTypeEd25519) catch .{}
+    _ = transit_create_key(&store, "app-aead", TransitTypeAead) catch {}
+    _ = transit_create_key(&store, "app-ed", TransitTypeEd25519) catch {}
     testing.expect(store.transit_cache != nil && store.transit_cache.count == 2, "transit keys populated in cache")
 
     pt_b64 := b64_encode("secret-payload-for-cache-test")
@@ -336,7 +336,7 @@ fn test_transit_cache_rotation_seal_and_ed25519() {
 
     msg_b64 := b64_encode("signed-message")
     s1 := transit_sign(&store, "app-ed", msg_b64) catch ""
-    _ = transit_rotate_key(&store, "app-ed") catch .{}
+    _ = transit_rotate_key(&store, "app-ed") catch {}
     s2 := transit_sign(&store, "app-ed", msg_b64) catch ""
     testing.expect(strings.starts_with(s1, "vault:v1:") && strings.starts_with(s2, "vault:v2:"), "ed25519 signed v1 and v2")
     v1_ok := transit_verify(&store, "app-ed", msg_b64, s1) catch false
@@ -383,13 +383,13 @@ fn test_audit_verify_bounded_arena_and_metrics_counts() {
     }
 
     // Verify SQL COUNT(*) metric queries match list counts (including deleted & expired KV secrets).
-    _ = kv_put(&store, "prod", "a", "1", 0, "root") catch 0
-    _ = kv_put(&store, "prod", "b", "2", 0, "root") catch 0
-    _ = kv_put(&store, "prod", "c", "3", 60, "root") catch 0
+    _ = kv_put(&store, "prod", "a", "1", 0, "root") catch {}
+    _ = kv_put(&store, "prod", "b", "2", 0, "root") catch {}
+    _ = kv_put(&store, "prod", "c", "3", 60, "root") catch {}
     kv_delete(&store, "prod", "b") catch {}
     exec_sql(&store, "UPDATE kv_secrets SET expires_at = 1 WHERE namespace = 'prod' AND path = 'c';")
-    _ = transit_create_key(&store, "k1", "") catch .{}
-    _ = transit_create_key(&store, "k2", "ed25519") catch .{}
+    _ = transit_create_key(&store, "k1", "") catch {}
+    _ = transit_create_key(&store, "k2", "ed25519") catch {}
     rec := PkiCertRecord{
       serial: 2,
       ca_name: "default",
@@ -493,7 +493,7 @@ fn test_transit_split_resolve_and_crypto_roundtrip() {
     testing.expect(enc_zero && er.key_version == 1 && strings.starts_with(er.ciphertext, "vault:v1:"), "split encrypt works and zeroes key")
 
     // Rotate and rewrap via split helpers.
-    _ = transit_rotate_key(&store, "split-aead") catch .{}
+    _ = transit_rotate_key(&store, "split-aead") catch {}
     rw_keys := transit_resolve_rewrap_keys(&store, "split-aead", er.ciphertext) catch {
       testing.expect(false, "transit_resolve_rewrap_keys")
       return
@@ -515,7 +515,7 @@ fn test_transit_split_resolve_and_crypto_roundtrip() {
     testing.expect(dec == pt_b64, "split decrypt recovers exact plaintext")
 
     // Ed25519 sign + verify via split helpers.
-    _ = transit_create_key(&store, "split-ed", TransitTypeEd25519) catch .{}
+    _ = transit_create_key(&store, "split-ed", TransitTypeEd25519) catch {}
     msg_b64 := b64_encode("ed25519-unlocked-msg")
     rv_sig := transit_resolve_sign_key(&store, "split-ed") catch {
       testing.expect(false, "transit_resolve_sign_key")
@@ -564,7 +564,7 @@ fn test_single_tx_staged_audit_commit_and_rollback() {
       testing.expect(false, "begin tx 2")
       return
     }
-    _ = kv_put(&store, "prod", "k2", "val2", 0, "root") catch 0
+    _ = kv_put(&store, "prod", "k2", "val2", 0, "root") catch {}
     _ = stage_audit_in_tx(&store, "root", "kv_write", "prod/k2", "ok", "v1") catch {
       testing.expect(false, "stage_audit_in_tx 2")
       return
@@ -670,7 +670,7 @@ fn test_http_server_optimizations_end_to_end() {
       return
     }
     ro_raw := mint_bearer_token(&store.master_key, "tok_metrics", "prom") catch ""
-    _ = create_token_raw(&store, "tok_metrics", "prom", "read", ro_raw, 0) catch .{}
+    _ = create_token_raw(&store, "tok_metrics", "prom", "read", ro_raw, 0) catch {}
 
     st: DialServerState
     st.store = &store
@@ -697,7 +697,7 @@ fn test_http_server_optimizations_end_to_end() {
     ecfg.request_arena_size = 64 * 1024
     ecfg.inbox_bytes = 32 * 1024
     ecfg.pool = pool
-    ecfg.job_size = #sizeof(AuditVerifyJob)
+    ecfg.job_size = #typeof(AuditVerifyJob).size
 
     workers: [2]evented.Worker
     addr := socket.ipv4(127, 0, 0, 1, 0)
@@ -851,5 +851,31 @@ fn test_http_server_optimizations_end_to_end() {
       return
     }
     testing.expect(got_full.status == 200 && bytes.contains(got_full.body, "\"value\":\"tok_full_777\""), "full-encrypted imported secret reads back cleanly")
+  }
+}
+
+fn test_bounded_payload_maps_to_413() {
+  region outer {
+    // Deep/wide JSON array that exhausts a tiny bounded region returns ParseErr.TooLarge -> HTTP 413.
+    payload := "{\"items\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30]}"
+    status: u16 = 0
+    region tiny(limit: 256) {
+      _ = json.parse_borrowed_bytes(payload) catch err {
+        status = json_parse_err_status(err)
+      }
+    }
+    testing.expect_equal(status, http.StatusPayloadTooLarge, "bounded json.parse_borrowed_bytes exhaustion maps to 413")
+    testing.expect_equal(json_parse_err_status(.Invalid(0)), 400, "invalid JSON maps to 400")
+
+    // Bounded base64 decode exhaustion maps to IoErr.Capacity -> HTTP 413.
+    b64_err := io.IoErr.InvalidInput
+    region tiny_b64(limit: 64) {
+      _ = b64_decode("QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB") catch err {
+        b64_err = err
+      }
+    }
+    testing.expect(b64_err == .Capacity, "bounded b64_decode exhaustion returns Capacity")
+    st := DialStore{}
+    testing.expect_equal(store_err_status(&st, .Capacity), http.StatusPayloadTooLarge, "IoErr.Capacity maps to HTTP 413")
   }
 }

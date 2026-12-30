@@ -62,7 +62,7 @@ fn format_share_str(x: usize, y_hex: []const u8) str in region {
   xbuf: [16]u8
   xs := fmt.u64_decimal_to(xbuf[..], x)
   // "dial-share-v1:" (14) + xs + ":" (1) + 64
-  out := #alloc([]u8, 15 + xs.len + 64)
+  out := #alloc_many(u8, 15 + xs.len + 64)
   _ = slice.copy(out[0..14], "dial-share-v1:")
   _ = slice.copy(out[14..14 + xs.len], xs)
   out[14 + xs.len] = ':'
@@ -75,7 +75,7 @@ fn format_share_str(x: usize, y_hex: []const u8) str in region {
 pub fn shamir_split(secret: *const [32]u8, shares_n: u8, threshold_k: u8) []str!io.IoErr in region out {
   if shares_n < 1 || threshold_k < 1 || threshold_k > shares_n { fail .InvalidInput }
   n_len: usize = shares_n
-  shares := #alloc([]str, n_len)
+  shares := #alloc_many(str, n_len)
   // For k == 1 (homelab single-key split), every share carries the raw key at x=1..n
   if threshold_k == 1 {
     hex_k: [64]u8
@@ -89,11 +89,12 @@ pub fn shamir_split(secret: *const [32]u8, shares_n: u8, threshold_k: u8) []str!
   }
 
   k_len: usize = threshold_k
-  // Build one random degree-(k-1) polynomial per secret byte (<= 16.3 KiB, scrubbed on exit)
-  region scratch(label: "dial.shamir.split", limit: 64 * 1024, zero_on_exit: true) {
-    polys := #alloc([]u8, 32 * k_len)
+  // Build one random degree-(k-1) polynomial per secret byte (<= 16.3 KiB, stack-backed & scrubbed on exit)
+  scratch_buf: [16 * 1024 + 512]u8
+  region scratch(scratch_buf[..], label: "dial.shamir.split", zero_on_exit: true) {
+    polys := #alloc_many(u8, 32 * k_len)
     defer zero_bytes(polys)
-    rand_coeffs := #alloc([]u8, 32 * (k_len - 1))
+    rand_coeffs := #alloc_many(u8, 32 * (k_len - 1))
     defer zero_bytes(rand_coeffs)
     random.fill(rand_coeffs) catch { fail .InvalidInput }
     for byte_i in 0..32 {
@@ -198,7 +199,7 @@ pub fn shamir_combine(share_strs: []const str) [32]u8!io.IoErr {
     return shamir_interpolate(parsed_stack[..share_strs.len], weights_stack[..share_strs.len])
   }
   region scratch(label: "dial.shamir.combine", limit: 64 * 1024, zero_on_exit: true) {
-    parsed := #alloc([]ParsedShare, share_strs.len)
+    parsed := #alloc_many(ParsedShare, share_strs.len)
     defer {
       for i in 0..parsed.len { zero_bytes(parsed[i].y[..]) }
     }
@@ -209,7 +210,7 @@ pub fn shamir_combine(share_strs: []const str) [32]u8!io.IoErr {
       seen[p.x] = true
       parsed[i] = p
     }
-    weights := #alloc([]u8, parsed.len)
+    weights := #alloc_many(u8, parsed.len)
     return shamir_interpolate(parsed, weights)
   }
 }

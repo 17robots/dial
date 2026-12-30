@@ -23,8 +23,8 @@ fn h_pki_init(res: *http.Response, req: *const http.Request, st: *DialServerStat
     days: i64 = 3650
     force := false
     if bytes.trim(req.body).len > 0 {
-      parsed := json.parse_borrowed_bytes(req.body) catch {
-        try send_json(res, 400, json_err("invalid JSON"))
+      parsed := json.parse_borrowed_bytes(req.body) catch err {
+        try send_json_parse_err(res, err)
         return
       }
       c := json.get<str>(parsed, "common_name") catch ""
@@ -134,8 +134,8 @@ fn h_pki_ca(res: *http.Response, _req: *const http.Request, st: *DialServerState
 
 fn h_pki_issue(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(label: "dial.http.pki_issue", limit: 512 * 1024, zero_on_exit: true) {
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json(res, 400, json_err("invalid JSON"))
+    parsed := json.parse_borrowed_bytes(req.body) catch err {
+      try send_json_parse_err(res, err)
       return
     }
     cn := strings.trim(json.get<str>(parsed, "common_name") catch "")
@@ -284,8 +284,8 @@ pub fn access_cert_identity(tok_subject: str, is_admin: bool, body_subject: str,
 
 fn h_pki_access_cert(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(label: "dial.http.pki_access_cert", limit: 512 * 1024, zero_on_exit: true) {
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json(res, 400, json_err("invalid JSON"))
+    parsed := json.parse_borrowed_bytes(req.body) catch err {
+      try send_json_parse_err(res, err)
       return
     }
     body_subj := json.get<str>(parsed, "subject") catch ""
@@ -421,8 +421,8 @@ fn h_pki_certs(res: *http.Response, req: *const http.Request, st: *DialServerSta
 
 fn h_pki_revoke(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(label: "dial.http.pki_revoke", limit: 256 * 1024, block: 64 * 1024) {
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json_err(res, 400, "invalid JSON")
+    parsed := json.parse_borrowed_bytes(req.body) catch err {
+      try send_json_parse_err(res, err)
       return
     }
     ser := json_opt_i64(parsed, "serial", 0) catch -1

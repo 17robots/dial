@@ -10,6 +10,7 @@ use "core/slice"
 use "core/encoding/base64"
 use json "core/encoding/json"
 use "core/strings"
+use "core/mem"
 use sq "vendor/sqlite"
 
 pub struct TransitKeyRecord {
@@ -150,12 +151,12 @@ fn transit_cache_store_entry(
         transit_zero_entry(&store.transit_cache.entries[slot])
       }
     }
-    vers := #alloc([]TransitCachedVersion, versions.len)
+    vers := #alloc_many(TransitCachedVersion, versions.len)
     _ = slice.copy(vers, versions)
     store.transit_cache.entries[slot] = .{
       used: true,
-      name: #clone(name),
-      key_type: #clone(key_type),
+      name: mem.clone(name),
+      key_type: mem.clone(key_type),
       is_signing: key_type == TransitTypeEd25519,
       latest_version: latest_version,
       min_decryption_version: min_dec_ver,
@@ -163,7 +164,7 @@ fn transit_cache_store_entry(
       rotated_at: rotated_at,
       versions: vers,
     }
-    store.transit_cache.alloc_bytes += versions.len * #sizeof(TransitCachedVersion) + name.len + key_type.len + 64
+    store.transit_cache.alloc_bytes += versions.len * #typeof(TransitCachedVersion).size + name.len + key_type.len + 64
   }
   return slot
 }
@@ -173,8 +174,8 @@ fn transit_record_from_cached(store: *DialStore, slot: usize) TransitKeyRecord i
     e := &store.transit_cache.entries[slot]
     in out {
       return .{
-        name: #clone(e.name),
-        key_type: #clone(e.key_type),
+        name: mem.clone(e.name),
+        key_type: mem.clone(e.key_type),
         latest_version: e.latest_version,
         min_decryption_version: e.min_decryption_version,
         created_at: e.created_at,
@@ -256,7 +257,7 @@ fn transit_get_cached(store: *DialStore, name: str) usize!io.IoErr {
       if json.is_string(it) && it.key.len > 0 { n += 1 }
       it = it.next
     }
-    tmp_vers := #alloc([]TransitCachedVersion, n)
+    tmp_vers := #alloc_many(TransitCachedVersion, n)
     defer {
       for i in 0..tmp_vers.len {
         zero_bytes(tmp_vers[i].key[..])
@@ -486,11 +487,11 @@ pub fn transit_rotate_key(store: *DialStore, name: str) TransitKeyRecord!io.IoEr
       is_signing = e.is_signing
       old_len = e.versions.len
       in scratch {
-        key_type_copy = #clone(e.key_type)
+        key_type_copy = mem.clone(e.key_type)
       }
     }
 
-    new_vers := #alloc([]TransitCachedVersion, old_len + 1)
+    new_vers := #alloc_many(TransitCachedVersion, old_len + 1)
     defer {
       for i in 0..new_vers.len {
         zero_bytes(new_vers[i].key[..])
@@ -587,7 +588,7 @@ fn transit_encrypt_raw(key: *const [32]u8, name: str, ver: i64, plain: []const u
   env_len := aead_envelope_len(8, plain.len)
   ct_b64_len := base64.encoded_len(env_len)
   prefix_len := 7 + ver_s.len + 1
-  out := #alloc([]u8, prefix_len + ct_b64_len)
+  out := #alloc_many(u8, prefix_len + ct_b64_len)
   _ = slice.copy(out[0..7], "vault:v")
   _ = slice.copy(out[7..7 + ver_s.len], ver_s)
   out[7 + ver_s.len] = ':'
@@ -605,7 +606,7 @@ fn transit_encrypt_raw(key: *const [32]u8, name: str, ver: i64, plain: []const u
     return #cast(str, out)
   }
   region scratch(label: "dial.transit.encrypt_env", block: 64 * 1024) {
-    env_h := #alloc([]u8, env_len)
+    env_h := #alloc_many(u8, env_len)
     env := try aead_seal_bound_to(env_h, key, "transit-data", [name, ver_s], plain)
     _ = base64.encode_to(out[prefix_len..], env)
   }
@@ -678,7 +679,7 @@ fn transit_encrypt_with_key(rv: *const TransitResolvedVersion, name: str, plaint
     }
   }
   region scratch(label: "dial.transit.encrypt_buf", block: 64 * 1024) {
-    plain := base64.decode_str(plaintext_b64) catch { fail .InvalidInput }
+    plain := try b64_decode(plaintext_b64)
     defer zero_bytes(plain)
     in out {
       ct := try transit_encrypt_raw(&rv.ver.key, name, rv.latest_version, plain)
@@ -747,7 +748,7 @@ fn transit_decrypt_bytes_with_key(rv: *const TransitResolvedVersion, name: str, 
   }
 
   region scratch(label: "dial.transit.decrypt_buf", block: 64 * 1024) {
-    ebuf := base64.decode_str(wire.payload) catch { fail .InvalidInput }
+    ebuf := try b64_decode(wire.payload)
     env := #cast(str, ebuf)
     if rv.is_signing && !strings.starts_with(env, "dial-v1:") { fail .Unsupported }
     if ver < rv.min_decryption_version { fail .PermissionDenied }
@@ -834,7 +835,7 @@ fn transit_rewrap_with_keys(keys: *const TransitRewrapResolved, name: str) Trans
   }
 
   region scratch(label: "dial.transit.rewrap_buf", block: 64 * 1024) {
-    ebuf := base64.decode_str(wire.payload) catch { fail .InvalidInput }
+    ebuf := try b64_decode(wire.payload)
     env := #cast(str, ebuf)
     if rv.is_signing && !strings.starts_with(env, "dial-v1:") { fail .Unsupported }
     if ver < rv.min_decryption_version { fail .PermissionDenied }
@@ -887,7 +888,7 @@ fn transit_sign_with_key(rv: *const TransitResolvedVersion, input_b64: str) str!
     ed25519.sign(sig[..], msg, rv.ver.key[..]) catch { fail .InvalidInput }
   } else {
     region scratch(label: "dial.transit.sign_buf", block: 64 * 1024) {
-      msg := base64.decode_str(input_b64) catch { fail .InvalidInput }
+      msg := try b64_decode(input_b64)
       defer zero_bytes(msg)
       ed25519.sign(sig[..], msg, rv.ver.key[..]) catch { fail .InvalidInput }
     }
@@ -896,7 +897,7 @@ fn transit_sign_with_key(rv: *const TransitResolvedVersion, input_b64: str) str!
   vbuf: [24]u8
   ver_s := #cast(str, fmt.i64_decimal_to(vbuf[..], rv.latest_version))
   prefix_len := 7 + ver_s.len + 1
-  out := #alloc([]u8, prefix_len + 88)
+  out := #alloc_many(u8, prefix_len + 88)
   _ = slice.copy(out[0..7], "vault:v")
   _ = slice.copy(out[7..7 + ver_s.len], ver_s)
   out[7 + ver_s.len] = ':'

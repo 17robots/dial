@@ -27,7 +27,7 @@ fn sqlite_open_ro_flags(path_or_uri: str, flags: i32) sq.Database!io.IoErr {
     return raw
   }
   region scratch(label: "dial.sqlite.open_ro", limit: 64 * 1024) {
-    pbuf := #alloc([]u8, path_or_uri.len + 1)
+    pbuf := #alloc_many(u8, path_or_uri.len + 1)
     cpath := cffi.string_into(pbuf, path_or_uri) catch { fail .InvalidInput }
     code := dial_sqlite_open_v2(cpath, &raw, flags, nil)
     if code != 0 {

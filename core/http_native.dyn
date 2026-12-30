@@ -11,6 +11,7 @@ use "std/fs"
 use "std/net/http"
 use "std/net/tls"
 use "std/time"
+use "core/mem"
 
 pub struct NativeHttpResp {
   status: u16,
@@ -69,7 +70,7 @@ pub fn strip_sensitive_headers(headers: []const http.Header) []const http.Header
   }
   if keep == headers.len { return headers }
   if keep == 0 { return [] }
-  out := #alloc([]http.Header, keep)
+  out := #alloc_many(http.Header, keep)
   idx: usize = 0
   for h in headers {
     if !is_sensitive_auth_header(h.name) {
@@ -94,7 +95,7 @@ fn wrap_client_resp(resp: http.ClientResponse) NativeHttpResp {
 }
 
 fn clone_client_resp(resp: *const http.ClientResponse) NativeHttpResp in region {
-  raw := #clone(resp.raw)
+  raw := mem.clone(resp.raw)
   head_len := resp.raw.len
   if resp.raw.len >= resp.body.len { head_len = resp.raw.len - resp.body.len }
   return .{

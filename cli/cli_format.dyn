@@ -128,7 +128,7 @@ fn format_vault_list_table_styled(body: str, empty_msg: str, color: bool) str!io
       url_disp := url
       if url_disp.len == 0 { url_disp = "—" }
 
-      cols := #alloc([]str, 6)
+      cols := #alloc_many(str, 6)
       cols[0] = id
       cols[1] = tdisp
       cols[2] = udisp
@@ -194,7 +194,7 @@ fn format_kv_list_table_styled(body: str, color: bool) str!io.IoErr in region {
       ttl := json.get<i64>(it, "ttl_secs") catch 0
       by := json.get<str>(it, "created_by") catch ""
       if by.len == 0 { by = "—" }
-      cols := #alloc([]str, 5)
+      cols := #alloc_many(str, 5)
       cols[0] = ns
       cols[1] = path
       cols[2] = strings.format("v{}", ver)
@@ -228,7 +228,7 @@ fn format_kv_versions_table_styled(body: str, color: bool) str!io.IoErr in regio
       if by.len == 0 { by = "—" }
       status := "active"
       if del { status = "deleted" }
-      cols := #alloc([]str, 4)
+      cols := #alloc_many(str, 4)
       cols[0] = strings.format("v{}", ver)
       cols[1] = status
       cols[2] = format_duration_human(ttl)
@@ -367,7 +367,7 @@ fn format_transit_list_table(body: str, color: bool) str!io.IoErr in region {
       ktype := json.get<str>(it, "key_type") catch ""
       latest := json.get<i64>(it, "latest_version") catch 0
       mindec := json.get<i64>(it, "min_decryption_version") catch 1
-      cols := #alloc([]str, 4)
+      cols := #alloc_many(str, 4)
       cols[0] = name
       cols[1] = ktype
       cols[2] = strings.format("v{}", latest)
@@ -473,7 +473,7 @@ fn format_pki_certs_table(body: str, color: bool) str!io.IoErr in region {
       if fp_short.len > 16 { fp_short = strings.format("{}…", fp_short[..16]) }
       status := kit.green("active", color)
       if revoked { status = kit.red("revoked", color) }
-      cols := #alloc([]str, 5)
+      cols := #alloc_many(str, 5)
       cols[0] = strings.format("{}", serial)
       cols[1] = cn
       cols[2] = sans
@@ -507,7 +507,7 @@ fn format_tokens_list_table(body: str, color: bool) str!io.IoErr in region {
       } else if exp > 0 {
         status = strings.format("exp:{}", exp)
       }
-      cols := #alloc([]str, 4)
+      cols := #alloc_many(str, 4)
       cols[0] = id
       cols[1] = subj
       cols[2] = pols
@@ -558,7 +558,7 @@ fn format_audit_list_table(body: str, color: bool) str!io.IoErr in region {
       } else if outcome == "denied" || outcome == "error" {
         out_disp = kit.red(outcome, color)
       }
-      cols := #alloc([]str, 6)
+      cols := #alloc_many(str, 6)
       cols[0] = strings.format("{}", id)
       cols[1] = subj
       cols[2] = act
@@ -858,7 +858,7 @@ fn copy_to_clipboard(secret: str) str in region out {
         bg_opts.error = process.redirect(devnull_out.descriptor)
       }
       bg_args: [5]str = ["sh", "-c", script, "dial-clip-clear", want_hash]
-      _ = process.spawn(sh_exe, bg_args[..], bg_opts) catch nil
+      _ = process.spawn(sh_exe, bg_args[..], bg_opts) catch {}
     }
     return ""
   }

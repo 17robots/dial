@@ -6,6 +6,7 @@
 
 use cffi "core/c"
 use "core/strings"
+use "core/mem"
 
 extern fn darwin_dlopen "dlopen"(path: *const u8, flags: i32) rawptr
 extern fn darwin_dlsym "dlsym"(handle: rawptr, name: *const u8) rawptr
@@ -36,7 +37,7 @@ pub fn read_process_environ() []str in region {
     raw := cffi.bytes_from_string(p, 1024 * 1024) catch []
     s := #cast(str, raw)
     if strings.contains(s, "=") {
-      #push(&out_list, #clone(s))
+      #push(&out_list, mem.clone(s))
     }
     idx += 1
   }

@@ -335,7 +335,7 @@ fn format_contexts_table(store: *const kit.ContextStore, color: bool) str in reg
   rows: [..][]const str
   #reserve(&rows, store.entries.len)
   for e in store.entries {
-    row := #alloc([]str, 5)
+    row := #alloc_many(str, 5)
     if e.name == store.current {
       row[0] = kit.green("*", color)
     } else {

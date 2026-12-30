@@ -7,6 +7,7 @@ use "core/crypto/hmac"
 use "core/crypto/sha256"
 use "core/fmt"
 use "core/io"
+use "core/mem"
 use "core/slice"
 use atomic "core/sync/atomic"
 use hex_enc "core/encoding/hex"
@@ -103,6 +104,7 @@ fn webhook_worker_main(s: *const WebhookShared) {
 
   url_buf: [512]u8
   body_buf: [4096]u8
+  work := region(label: "dial.webhook.deliver", limit: 2 * 1024 * 1024, block: 64 * 1024)
   for {
     sync.semaphore_wait(&s.wake)
     q := sync.acquire(&s.queue)
@@ -133,7 +135,8 @@ fn webhook_worker_main(s: *const WebhookShared) {
     q.count -= 1
     sync.release(&s.queue)
 
-    region work(label: "dial.webhook.deliver", limit: 2 * 1024 * 1024, block: 64 * 1024) {
+    #clear(&work)
+    in work {
       url := #cast(str, url_buf[..ulen])
       body := #cast(str, body_buf[..blen])
       if !roots_loaded && url.len >= 8 && strings.equal_ascii_fold(url[..8], "https://") {
@@ -143,8 +146,7 @@ fn webhook_worker_main(s: *const WebhookShared) {
         }
         if loaded { roots_loaded = true }
       }
-      ok := webhook_post(&pool, url, body)
-      if ok {
+      if webhook_post(&pool, url, body) {
         _ = atomic.fetch_add_u64(s.sent, 1, atomic.Relaxed)
       } else {
         n_fail := atomic.fetch_add_u64(s.failed, 1, atomic.Relaxed) + 1
@@ -348,7 +350,7 @@ fn audit_v2_hash(key: *const [32]u8, id: i64, prev_hash: str, ts: i64, subject: 
   hk := hmac.sha256_key(key.*[..])
   defer crypto_core.zeroize_value(&hk)
   buf: [67]u8
-  return #clone(audit_v2_hash_into(&buf, &hk, id, prev_hash, ts, subject, action, path, outcome, detail))
+  return mem.clone(audit_v2_hash_into(&buf, &hk, id, prev_hash, ts, subject, action, path, outcome, detail))
 }
 
 fn audit_legacy_hash_into(dst: *[64]u8, prev_hash: str, ts: i64, subject: str, action: str, path: str, outcome: str, detail: str) str {
@@ -378,7 +380,7 @@ fn audit_legacy_hash_into(dst: *[64]u8, prev_hash: str, ts: i64, subject: str, a
 // The hash earlier releases wrote; kept so their rows still verify.
 fn audit_legacy_hash(prev_hash: str, ts: i64, subject: str, action: str, path: str, outcome: str, detail: str) str in region {
   buf: [64]u8
-  return #clone(audit_legacy_hash_into(&buf, prev_hash, ts, subject, action, path, outcome, detail))
+  return mem.clone(audit_legacy_hash_into(&buf, prev_hash, ts, subject, action, path, outcome, detail))
 }
 
 fn audit_head_mac_into(dst: *[64]u8, key: *const hmac.Sha256Key, last_id: i64, last_hash: str, count: i64) str {
@@ -829,12 +831,12 @@ fn verify_audit_chain_on_db(
       _ = slice.copy(prev_buf[..eh.len], eh)
       expected_prev = #cast(str, prev_buf[..eh.len])
     } else {
-      expected_prev = #clone(eh)
+      expected_prev = mem.clone(eh)
     }
     last_id = id
     checked += 1
   }
-  head_hash := #clone(expected_prev)
+  head_hash := mem.clone(expected_prev)
 
   head := load_audit_head_db(db, head_table_known, head_table_exists) catch {
     return audit_broken(mode, checked, last_id, "failed to read audit head")

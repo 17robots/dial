@@ -72,8 +72,8 @@ fn h_transit_create(res: *http.Response, req: *const http.Request, st: *DialServ
     kt: str = ""
     trimmed_body := bytes.trim(req.body)
     if trimmed_body.len > 0 {
-      parsed := json.parse_borrowed_bytes(trimmed_body) catch {
-        try send_json_err(res, 400, "invalid JSON")
+      parsed := json.parse_borrowed_bytes(trimmed_body) catch err {
+        try send_json_parse_err(res, err)
         return
       }
       if !json.is_object(parsed) {
@@ -151,8 +151,8 @@ fn h_transit_config(res: *http.Response, req: *const http.Request, st: *DialServ
       try send_json_err(res, 400, BadTransitName)
       return
     }
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json_err(res, 400, "invalid JSON")
+    parsed := json.parse_borrowed_bytes(req.body) catch err {
+      try send_json_parse_err(res, err)
       return
     }
     min_ver := json_opt_i64(parsed, "min_decryption_version", 0) catch -1
@@ -279,10 +279,9 @@ fn h_transit_encrypt(res: *http.Response, req: *const http.Request, st: *DialSer
     }
     has_pt := false
     pt_b64: str = ""
-    parsed := json.parse_borrowed_bytes(req.body) catch nil
-    json_ok := parsed != nil
-    if json_ok {
-      pv := json.object_get(parsed, "plaintext")
+    jb := parse_json_body(req.body)
+    if jb.err_status == 0 {
+      pv := json.object_get(jb.val, "plaintext")
       if !json.is_missing(pv) && json.is_string(pv) {
         has_pt = true
         pt_b64 = pv.text
@@ -296,9 +295,9 @@ fn h_transit_encrypt(res: *http.Response, req: *const http.Request, st: *DialSer
       return
     }
     tok := auth.token
-    if !json_ok {
+    if jb.err_status != 0 {
       state_unlock(st)
-      try send_json_err(res, 400, "invalid JSON")
+      try send_json_parse_status(res, jb.err_status)
       return
     }
     if !has_pt {
@@ -340,10 +339,9 @@ fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialSer
       return
     }
     ct: str = ""
-    parsed := json.parse_borrowed_bytes(req.body) catch nil
-    json_ok := parsed != nil
-    if json_ok {
-      ct = json.get<str>(parsed, "ciphertext") catch ""
+    jb := parse_json_body(req.body)
+    if jb.err_status == 0 {
+      ct = json.get<str>(jb.val, "ciphertext") catch ""
     }
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
@@ -353,9 +351,9 @@ fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialSer
       return
     }
     tok := auth.token
-    if !json_ok {
+    if jb.err_status != 0 {
       state_unlock(st)
-      try send_json_err(res, 400, "invalid JSON")
+      try send_json_parse_status(res, jb.err_status)
       return
     }
     resolved := transit_resolve_decrypt_key(st.store, name, ct) catch err {
@@ -392,7 +390,7 @@ fn h_transit_decrypt(res: *http.Response, req: *const http.Request, st: *DialSer
       try send_json(res, 200, #cast(str, resp_buf[..resp_len]))
       return
     }
-    resp_heap := #alloc([]u8, resp_len)
+    resp_heap := #alloc_many(u8, resp_len)
     defer zero_bytes(resp_heap)
     _ = slice.copy(resp_heap[0..22], "{\"data\":{\"plaintext\":\"")
     _ = slice.copy(resp_heap[22..22 + pt_b64_bytes.len], pt_b64_bytes)
@@ -408,10 +406,9 @@ fn h_transit_rewrap(res: *http.Response, req: *const http.Request, st: *DialServ
       return
     }
     ct: str = ""
-    parsed := json.parse_borrowed_bytes(req.body) catch nil
-    json_ok := parsed != nil
-    if json_ok {
-      ct = json.get<str>(parsed, "ciphertext") catch ""
+    jb := parse_json_body(req.body)
+    if jb.err_status == 0 {
+      ct = json.get<str>(jb.val, "ciphertext") catch ""
     }
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
@@ -421,9 +418,9 @@ fn h_transit_rewrap(res: *http.Response, req: *const http.Request, st: *DialServ
       return
     }
     tok := auth.token
-    if !json_ok {
+    if jb.err_status != 0 {
       state_unlock(st)
-      try send_json_err(res, 400, "invalid JSON")
+      try send_json_parse_status(res, jb.err_status)
       return
     }
     keys := transit_resolve_rewrap_keys(st.store, name, ct) catch err {
@@ -462,10 +459,9 @@ fn h_transit_sign(res: *http.Response, req: *const http.Request, st: *DialServer
       return
     }
     inp: str = ""
-    parsed := json.parse_borrowed_bytes(req.body) catch nil
-    json_ok := parsed != nil
-    if json_ok {
-      inp = json.get<str>(parsed, "input") catch ""
+    jb := parse_json_body(req.body)
+    if jb.err_status == 0 {
+      inp = json.get<str>(jb.val, "input") catch ""
     }
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
@@ -475,9 +471,9 @@ fn h_transit_sign(res: *http.Response, req: *const http.Request, st: *DialServer
       return
     }
     tok := auth.token
-    if !json_ok {
+    if jb.err_status != 0 {
       state_unlock(st)
-      try send_json_err(res, 400, "invalid JSON")
+      try send_json_parse_status(res, jb.err_status)
       return
     }
     rv := transit_resolve_sign_key(st.store, name) catch err {
@@ -514,11 +510,10 @@ fn h_transit_verify(res: *http.Response, req: *const http.Request, st: *DialServ
     }
     inp: str = ""
     sig: str = ""
-    parsed := json.parse_borrowed_bytes(req.body) catch nil
-    json_ok := parsed != nil
-    if json_ok {
-      inp = json.get<str>(parsed, "input") catch ""
-      sig = json.get<str>(parsed, "signature") catch ""
+    jb := parse_json_body(req.body)
+    if jb.err_status == 0 {
+      inp = json.get<str>(jb.val, "input") catch ""
+      sig = json.get<str>(jb.val, "signature") catch ""
     }
     tp_buf: [520]u8
     tp := transit_path_into(&tp_buf, name)
@@ -528,9 +523,9 @@ fn h_transit_verify(res: *http.Response, req: *const http.Request, st: *DialServ
       return
     }
     tok := auth.token
-    if !json_ok {
+    if jb.err_status != 0 {
       state_unlock(st)
-      try send_json_err(res, 400, "invalid JSON")
+      try send_json_parse_status(res, jb.err_status)
       return
     }
     resolved := transit_resolve_verify_key(st.store, name, sig) catch err {

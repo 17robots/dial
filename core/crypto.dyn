@@ -19,6 +19,7 @@ use "core/parse"
 use "core/slice"
 use "core/encoding/base64"
 use hex_enc "core/encoding/hex"
+use "core/mem"
 use urls "core/net/url"
 use "core/strings"
 use "std/crypto/random"
@@ -40,7 +41,12 @@ pub fn b64_encode(data: []const u8) str in region {
 }
 
 pub fn b64_decode(s: str) []u8!io.IoErr in region {
-  return base64.decode_str(s) catch { fail .InvalidInput }
+  return base64.decode_str(s) catch err {
+    case err {
+      .TooLarge(_) => { fail .Capacity }
+      _ => { fail .InvalidInput }
+    }
+  }
 }
 
 fn constant_time_equal_str(a: str, b: str) bool {
@@ -112,7 +118,7 @@ fn aead_seal_prefixed_to(dst: []u8, prefix: str, key: *const [32]u8, aad: []cons
   }
 
   region scratch(label: "dial.aead.seal", block: 64 * 1024) {
-    cipher := #alloc([]u8, plain.len)
+    cipher := #alloc_many(u8, plain.len)
     aead.seal(cipher, tag[..], plain, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
     _ = base64.encode_to(dst[off + 17..off + 41], tag[..])
     dst[off + 41] = ':'
@@ -123,7 +129,7 @@ fn aead_seal_prefixed_to(dst: []u8, prefix: str, key: *const [32]u8, aad: []cons
 
 fn aead_seal_prefixed(prefix: str, key: *const [32]u8, aad: []const u8, plain: []const u8) str!io.IoErr in region {
   total := aead_envelope_len(prefix.len, plain.len)
-  out := #alloc([]u8, total)
+  out := #alloc_many(u8, total)
   return try aead_seal_prefixed_to(out, prefix, key, aad, plain)
 }
 
@@ -195,7 +201,7 @@ fn aead_seal_bound_to(dst: []u8, key: *const [32]u8, domain: str, parts: []const
 // Encrypts plaintext into a `dial-v2:` envelope bound to aad_v2(domain, parts).
 pub fn aead_seal_bound(key: *const [32]u8, domain: str, parts: []const str, plain: []const u8) str!io.IoErr in region {
   total := aead_envelope_len(8, plain.len)
-  out := #alloc([]u8, total)
+  out := #alloc_many(u8, total)
   return try aead_seal_bound_to(out, key, domain, parts, plain)
 }
 
@@ -272,7 +278,7 @@ fn aead_open_prefixed(key: *const [32]u8, aad: []const u8, rest: str) []u8!io.Io
   tag := base64.decode_to(tag_buf[..], p2.before) catch { fail .InvalidInput }
   if nonce.len != 12 || tag.len != 16 { fail .InvalidInput }
 
-  plain := base64.decode_str(p2.after) catch { fail .InvalidInput }
+  plain := try b64_decode(p2.after)
   aead.open(plain, plain, tag, aad, key.*[..], nonce) catch {
     zero_bytes(plain)
     fail .PermissionDenied
@@ -332,7 +338,7 @@ fn aead_verify_prefixed(key: *const [32]u8, aad: []const u8, rest: str) !io.IoEr
     return
   }
   region scratch(label: "dial.aead.verify", block: 64 * 1024) {
-    cipher := base64.decode_str(p2.after) catch { fail .InvalidInput }
+    cipher := try b64_decode(p2.after)
     try aead_verify_poly1305(key, nonce, tag, aad, cipher)
   }
 }
@@ -372,7 +378,7 @@ pub fn generate_password(length: usize, symbols: bool) str!io.IoErr in region {
     alphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_=+"
   }
   limit: usize = 256 - (256 % alphabet.len)
-  out := #alloc([]u8, n)
+  out := #alloc_many(u8, n)
   rbuf: [64]u8
   defer zero_bytes(rbuf[..])
   filled: usize = 0
@@ -507,7 +513,7 @@ pub fn hmac_sha1(dst: []u8, key: []const u8, msg: []const u8) {
     sha1_sum(ihash[..], inner_stack[..64 + msg.len])
   } else {
     region scratch(label: "dial.crypto.hmac_sha1", block: 64 * 1024) {
-      inner := #alloc([]u8, 64 + msg.len)
+      inner := #alloc_many(u8, 64 + msg.len)
       defer zero_bytes(inner)
       for i in 0..64 { inner[i] = kblk[i] ^ 0x36 }
       _ = slice.copy(inner[64..], msg)
@@ -587,7 +593,7 @@ fn base32_decode_to(out: []u8, input: str) []u8!io.IoErr {
 
 // RFC 4648 Base32 decoder (case-insensitive, ignores spaces/hyphens/padding).
 pub fn base32_decode(input: str) []u8!io.IoErr in region {
-  out := #alloc([]u8, (input.len * 5) / 8 + 1)
+  out := #alloc_many(u8, (input.len * 5) / 8 + 1)
   return try base32_decode_to(out, input)
 }
 
@@ -616,18 +622,18 @@ pub struct TotpCode {
 
 struct TotpParams {
   secret: str,
-  period: i64,
-  digits: usize,
-  alg: u8, // 1 = SHA1, 2 = SHA256, 3 = SHA512
+  period: i64 = 30,
+  digits: usize = 6,
+  alg: u8 = 1, // 1 = SHA1, 2 = SHA256, 3 = SHA512
 }
 
 fn parse_totp_params(raw: str) TotpParams!io.IoErr {
   t := strings.trim(raw)
-  if !strings.starts_with(t, "otpauth://") { return .{ secret: t, period: 30, digits: 6, alg: 1 } }
+  if !strings.starts_with(t, "otpauth://") { return .{ secret: t } }
   q := strings.cut(t, "?")
   if !q.found { fail .InvalidInput }
   query := strings.cut(q.after, "#").before
-  out := TotpParams{ secret: "", period: 30, digits: 6, alg: 1 }
+  out: TotpParams
   sp := strings.splitter(query, "&")
   for strings.next(&sp) {
     kv := strings.cut(sp.item, "=")
@@ -732,7 +738,7 @@ pub fn totp_at(secret_or_uri: str, unix_secs: i64) TotpCode!io.IoErr in region {
   defer zero_bytes(buf[..])
   tc := try totp_at_into(&buf, secret_or_uri, unix_secs)
   return .{
-    code: #clone(tc.code),
+    code: mem.clone(tc.code),
     remaining_secs: tc.remaining_secs,
     period: tc.period,
   }
@@ -756,7 +762,7 @@ pub fn mint_bearer_token(key: *const [32]u8, token_id: str, subject: str) str!io
   _ = hex_enc.encode_to(nonce_hex[..], nonce_raw[..])
 
   body_len := 5 + token_id.len + 1 + subject.len + 1 + 24
-  out := #alloc([]u8, body_len + 1 + 32)
+  out := #alloc_many(u8, body_len + 1 + 32)
   _ = slice.copy(out[0..5], "dlt1.")
   p: usize = 5
   _ = slice.copy(out[p..p + token_id.len], token_id)

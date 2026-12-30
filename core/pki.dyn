@@ -283,7 +283,7 @@ pub fn pem_encode(label: str, der: []const u8) str in region {
   lines: usize = 0
   if b64_len != 0 { lines = (b64_len + 63) / 64 }
   total := 17 + label.len + b64_len + lines + 15 + label.len
-  out := #alloc([]u8, total)
+  out := #alloc_many(u8, total)
   is_priv := strings.contains(label, "PRIVATE")
   if b64_len <= 1024 {
     b64_stack: [1024]u8
@@ -389,7 +389,7 @@ fn sign_x509_ed25519(
     region scratch(der_stack[..], label: "dial.pki.sign_der") {
       der := try sign_x509_ed25519_in_region(serial, issuer_cn, subject_cn, subject_pub, signer_seed, not_before, not_after, is_ca, sans)
       in out {
-        copy := #alloc([]u8, der.len)
+        copy := #alloc_many(u8, der.len)
         _ = slice.copy(copy, der)
         return copy
       }
@@ -398,7 +398,7 @@ fn sign_x509_ed25519(
   region scratch(from: &out, label: "dial.pki.sign_der", block: 64 * 1024) {
     der := try sign_x509_ed25519_in_region(serial, issuer_cn, subject_cn, subject_pub, signer_seed, not_before, not_after, is_ca, sans)
     in out {
-      copy := #alloc([]u8, der.len)
+      copy := #alloc_many(u8, der.len)
       _ = slice.copy(copy, der)
       return copy
     }
@@ -466,10 +466,10 @@ pub fn pki_issue_cert(
   if ttl == 0 { ttl = 86400 }
   eff_sans: []str
   if sans.len > 0 {
-    eff_sans = #alloc([]str, sans.len)
+    eff_sans = #alloc_many(str, sans.len)
     for i in 0..sans.len { eff_sans[i] = sans[i] }
   } else if common_name.len > 0 {
-    eff_sans = #alloc([]str, 1)
+    eff_sans = #alloc_many(str, 1)
     eff_sans[0] = common_name
   }
 
@@ -509,7 +509,7 @@ fn pki_format_access_cert_json(payload: []const u8, ca_seed: *const [32]u8, exp:
   exp_s := fmt.i64_decimal_to(ebuf[..], exp)
   // {"payload_b64":"<pb64>","signature":"<88>","algorithm":"ed25519","expires_at":<exp>}
   total := 16 + pb64_len + 15 + 88 + 37 + exp_s.len + 1
-  out := #alloc([]u8, total)
+  out := #alloc_many(u8, total)
   p: usize = 0
   _ = slice.copy(out[p..p + 16], "{\"payload_b64\":\"")
   p += 16

@@ -14,6 +14,7 @@ use crypto_core "core/crypto/core"
 use "core/crypto/hmac"
 use "core/fmt"
 use "core/io"
+use "core/mem"
 use "core/parse"
 use "core/slice"
 use atomic "core/sync/atomic"
@@ -175,6 +176,37 @@ fn send_json_err(res: *http.Response, status: u16, msg: str) !io.IoErr {
     }
   }
   try send_json(res, status, body)
+}
+
+fn json_parse_err_status(err: parse.ParseErr) u16 {
+  case err {
+    .TooLarge(_) => { return http.StatusPayloadTooLarge }
+    _ => { return 400 }
+  }
+}
+
+struct ParsedJsonBody {
+  val: *const json.Value,
+  err_status: u16,
+}
+
+fn parse_json_body(body: []const u8) ParsedJsonBody in region {
+  val := json.parse_borrowed_bytes(body) catch err {
+    return .{ err_status: json_parse_err_status(err) }
+  }
+  return .{ val: val }
+}
+
+fn send_json_parse_status(res: *http.Response, status: u16) !io.IoErr {
+  if status == http.StatusPayloadTooLarge {
+    try send_json_err(res, http.StatusPayloadTooLarge, "payload too large")
+  } else {
+    try send_json_err(res, 400, "invalid JSON")
+  }
+}
+
+fn send_json_parse_err(res: *http.Response, err: parse.ParseErr) !io.IoErr {
+  try send_json_parse_status(res, json_parse_err_status(err))
 }
 
 fn json_err(msg: str) str in region {
@@ -358,6 +390,7 @@ fn store_err_status(store: *const DialStore, err: io.IoErr) u16 {
     .NotFound => { return 404 }
     .PermissionDenied => { return 403 }
     .AlreadyExists => { return 409 }
+    .Capacity => { return http.StatusPayloadTooLarge }
     .InvalidInput => { return 400 }
     .Unsupported => { return 400 }
     _ => { return 500 }
@@ -366,6 +399,7 @@ fn store_err_status(store: *const DialStore, err: io.IoErr) u16 {
 
 fn store_err_msg(status: u16, what: str) str {
   if status == 503 { return "vault is sealed" }
+  if status == http.StatusPayloadTooLarge { return "payload too large" }
   return what
 }
 
@@ -549,8 +583,8 @@ fn h_init(res: *http.Response, req: *const http.Request, st: *DialServerState) !
     has_tk := false
     body := bytes.trim(req.body)
     if body.len > 0 {
-      parsed := json.parse_borrowed_bytes(body) catch {
-        try send_json(res, 400, json_err("invalid JSON"))
+      parsed := json.parse_borrowed_bytes(body) catch err {
+        try send_json_parse_err(res, err)
         return
       }
       if !json.is_object(parsed) {
@@ -619,8 +653,8 @@ fn clear_server_unseal(st: *DialServerState) {
 
 fn h_unseal(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(label: "dial.http.unseal", limit: 256 * 1024, zero_on_exit: true) {
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json(res, 400, json_err("invalid JSON"))
+    parsed := json.parse_borrowed_bytes(req.body) catch err {
+      try send_json_parse_err(res, err)
       return
     }
     share := strings.trim(json.get<str>(parsed, "share") catch "")
@@ -656,23 +690,28 @@ fn h_unseal(res: *http.Response, req: *const http.Request, st: *DialServerState)
       return
     }
     thr: usize = st.store.threshold_k
+    duplicate := false
     for prev in st.pending_shares {
       pp := parse_shamir_share(prev) catch .{}
       defer zero_bytes(pp.y[..])
       if pp.x == ps.x {
-        prog := st.pending_shares.len
-        state_unlock(st)
-        try send_json(res, 400, json_err(strings.format("share {} was already submitted (unseal progress {}/{})", ps.x, prog, thr)))
-        return
+        duplicate = true
+        break
       }
     }
+    if duplicate {
+      prog := st.pending_shares.len
+      state_unlock(st)
+      try send_json(res, 400, json_err(strings.format("share {} was already submitted (unseal progress {}/{})", ps.x, prog, thr)))
+      return
+    }
     in st.unseal_mem {
-      #push(&st.pending_shares, #clone(share))
+      #push(&st.pending_shares, mem.clone(share))
     }
     prog := st.pending_shares.len
     atomic.store_u32(&st.unseal_prog_atomic, #cast(u32, prog), atomic.Release)
     if prog >= thr {
-      shares_copy := #clone(st.pending_shares[..])
+      shares_copy := mem.clone(st.pending_shares[..])
       ok := unseal_vault_with_shares(st.store, shares_copy) catch false
       // Reset pending shares after every attempt: which share was wrong is unknowable.
       clear_server_unseal(st)
@@ -686,7 +725,7 @@ fn h_unseal(res: *http.Response, req: *const http.Request, st: *DialServerState)
           st.unseal_cooldown_until = now + delay
         }
         record_audit(st.store, "system", "vault_unseal", "sys/unseal", "denied", "invalid shares") catch {}
-        refusal := #clone(st.store.unseal_refusal)
+        refusal := mem.clone(st.store.unseal_refusal)
         state_unlock(st)
         if refusal.len > 0 {
           try send_json(res, 409, json_err(strings.format("{} (vault stays sealed; progress reset)", refusal)))
@@ -960,7 +999,7 @@ fn h_kv_get(res: *http.Response, req: *const http.Request, st: *DialServerState)
         return
       }
     }
-    buf := #alloc([]u8, rec.value_bytes.len * 2 + rec.namespace.len + rec.path.len + 256)
+    buf := #alloc_many(u8, rec.value_bytes.len * 2 + rec.namespace.len + rec.path.len + 256)
     defer zero_bytes(buf)
     w := json.writer(buf)
     write_kv_get_json(&w, &rec)
@@ -1030,8 +1069,8 @@ fn h_kv_versions(res: *http.Response, req: *const http.Request, st: *DialServerS
 
 fn h_kv_put(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(label: "dial.http.kv_put", limit: 4 * 1024 * 1024, block: 64 * 1024) {
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json_err(res, 400, "invalid JSON")
+    parsed := json.parse_borrowed_bytes(req.body) catch err {
+      try send_json_parse_err(res, err)
       return
     }
     if !json.is_object(parsed) {
@@ -1124,8 +1163,8 @@ fn h_kv_import(res: *http.Response, req: *const http.Request, st: *DialServerSta
       try send_json_err(res, auth0.status, auth0.msg)
       return
     }
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json_err(res, 400, "invalid JSON")
+    parsed := json.parse_borrowed_bytes(req.body) catch err {
+      try send_json_parse_err(res, err)
       return
     }
     if !json.is_object(parsed) {
@@ -1232,8 +1271,10 @@ fn h_kv_import(res: *http.Response, req: *const http.Request, st: *DialServerSta
       return
     }
     tok := auth.token
+    auth_chk := region(from: &req_mem, label: "dial.http.kv_import_auth")
     for i in 1..entries.len {
-      region auth_chk(from: &req_mem, label: "dial.http.kv_import_auth") {
+      #clear(&auth_chk)
+      in auth_chk {
         p_i := kv_full_path_into(&fp_buf, ns, entries[i].key) catch strings.format("{}/{}", ns, entries[i].key)
         if !policy_allows(tok.policies, "write", p_i) {
           record_audit(st.store, tok.subject, "policy_denied", p_i, "denied", "write") catch {}
@@ -1297,8 +1338,8 @@ fn h_kv_import(res: *http.Response, req: *const http.Request, st: *DialServerSta
 
 fn h_kv_delete(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(label: "dial.http.kv_delete", limit: 256 * 1024, block: 64 * 1024) {
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json_err(res, 400, "invalid JSON")
+    parsed := json.parse_borrowed_bytes(req.body) catch err {
+      try send_json_parse_err(res, err)
       return
     }
     ns := json.get<str>(parsed, "namespace") catch "default"
@@ -1399,8 +1440,8 @@ fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *DialServerS
 
 fn h_token_create(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(label: "dial.http.token_create", limit: 256 * 1024, zero_on_exit: true) {
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json(res, 400, json_err("invalid JSON"))
+    parsed := json.parse_borrowed_bytes(req.body) catch err {
+      try send_json_parse_err(res, err)
       return
     }
     subj := strings.trim(json.get<str>(parsed, "subject") catch "")
@@ -1485,8 +1526,8 @@ fn h_token_create(res: *http.Response, req: *const http.Request, st: *DialServer
 
 fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *DialServerState) !io.IoErr {
   region req_mem(label: "dial.http.token_revoke", limit: 256 * 1024, block: 64 * 1024) {
-    parsed := json.parse_borrowed_bytes(req.body) catch {
-      try send_json(res, 400, json_err("invalid JSON"))
+    parsed := json.parse_borrowed_bytes(req.body) catch err {
+      try send_json_parse_err(res, err)
       return
     }
     tid := json.get<str>(parsed, "id") catch ""
@@ -1711,7 +1752,7 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
           db_path = #cast(str, db_path_buf[..p_len])
         } else if p_len > 0 {
           in req_mem {
-            db_path = #clone(st.store.db_path)
+            db_path = mem.clone(st.store.db_path)
           }
         }
       }
@@ -1806,8 +1847,10 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
       json.object_begin(&w)
       json.key(&w, "items")
       json.array_begin(&w)
+      item_sec := region(label: "dial.http.vault_item_sec", limit: 64 * 1024, zero_on_exit: true)
       for i in 0..raw_rows.len {
-        region item_sec(label: "dial.http.vault_item_sec", limit: 64 * 1024, zero_on_exit: true) {
+        #clear(&item_sec)
+        in item_sec {
           it := vault_decrypt_raw_item(&mk, &raw_rows[i], false) catch {
             zero_bytes(mk[..])
             try send_json_err(res, 500, "failed to read vault items")
@@ -1852,8 +1895,8 @@ fn h_fallback(res: *http.Response, req: *const http.Request, st: *DialServerStat
 
     if p == "/v1/vault/items" && req.method == "POST" {
       region post_sec(label: "dial.http.vault_post", limit: 768 * 1024, zero_on_exit: true) {
-        parsed := json.parse_borrowed_bytes(req.body) catch {
-          try send_json(res, 400, json_err("invalid JSON"))
+        parsed := json.parse_borrowed_bytes(req.body) catch err {
+          try send_json_parse_err(res, err)
           return
         }
         if !json.is_object(parsed) {
@@ -2055,10 +2098,9 @@ fn dial_dispatch(res: *http.Response, req: *const http.Request, table: *http.Rou
 }
 
 pub fn parse_bind_ipv4(bind_addr: str, port: u16) socket.Ipv4Address!io.IoErr {
-  region scratch(label: "dial.net.parse_bind", limit: 64 * 1024) {
-    spec := strings.format("{}:{}", strings.trim(bind_addr), port)
-    return try socket.parse_ipv4(spec)
-  }
+  buf: [128]u8
+  spec := fmt.format_to(buf[..], "{}:{}", strings.trim(bind_addr), port) catch { fail .InvalidInput }
+  return try socket.parse_ipv4(spec)
 }
 
 pub fn serve_dial(store: *DialStore, cfg: *const DialServerConfig) !io.IoErr {
@@ -2068,7 +2110,7 @@ pub fn serve_dial(store: *DialStore, cfg: *const DialServerConfig) !io.IoErr {
   }
   if cfg.audit_webhook.len > 0 {
     in store.mem {
-      store.audit_webhook_url = #clone(cfg.audit_webhook)
+      store.audit_webhook_url = mem.clone(cfg.audit_webhook)
     }
     audit_webhook_start(store)
   }
@@ -2094,7 +2136,7 @@ pub fn serve_dial(store: *DialStore, cfg: *const DialServerConfig) !io.IoErr {
     in store.mem {
       if store.auto_unseal_mode.len > 0 {
         in st.meta_mem {
-          st.auto_mode_initial = #clone(store.auto_unseal_mode)
+          st.auto_mode_initial = mem.clone(store.auto_unseal_mode)
         }
       }
     }
@@ -2138,7 +2180,7 @@ pub fn serve_dial(store: *DialStore, cfg: *const DialServerConfig) !io.IoErr {
     }
     run_cfg := ecfg
     run_cfg.pool = verify_pool
-    run_cfg.job_size = #sizeof(AuditVerifyJob)
+    run_cfg.job_size = #typeof(AuditVerifyJob).size
 
     api_tls := ApiTls{}
     scheme: str = "http"

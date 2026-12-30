@@ -14,6 +14,7 @@ use hex_enc "core/encoding/hex"
 use "core/strings"
 use "std/crypto/random"
 use "std/fs"
+use "core/mem"
 use sq "vendor/sqlite"
 
 const DialSchemaSql: str = "CREATE TABLE IF NOT EXISTS seal_meta (id INTEGER PRIMARY KEY CHECK (id = 1), canary_enc TEXT NOT NULL, shares_n INTEGER NOT NULL, threshold_k INTEGER NOT NULL, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS seal_auto (id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT NOT NULL, wrapped_mk TEXT NOT NULL, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS kv_secrets (namespace TEXT NOT NULL, path TEXT NOT NULL, version INTEGER NOT NULL, value_enc TEXT NOT NULL, ttl_secs INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (namespace, path, version)); CREATE INDEX IF NOT EXISTS idx_kv_secrets_deleted ON kv_secrets(deleted); CREATE TABLE IF NOT EXISTS transit_keys (name TEXT PRIMARY KEY, key_type TEXT NOT NULL, latest_version INTEGER NOT NULL, min_decryption_version INTEGER NOT NULL DEFAULT 1, versions_enc TEXT NOT NULL, created_at INTEGER NOT NULL, rotated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS pki_ca (name TEXT PRIMARY KEY, common_name TEXT NOT NULL, cert_pem TEXT NOT NULL, cert_der_b64 TEXT NOT NULL, key_seed_enc TEXT NOT NULL, pub_key_b64 TEXT NOT NULL, fingerprint TEXT NOT NULL, serial_seq INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS pki_certs (serial INTEGER PRIMARY KEY, ca_name TEXT NOT NULL, common_name TEXT NOT NULL, sans TEXT NOT NULL, fingerprint TEXT NOT NULL, not_before INTEGER NOT NULL, not_after INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, subject TEXT NOT NULL, policies TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_tokens_subject ON tokens(subject); CREATE TABLE IF NOT EXISTS personal_items (id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, username TEXT NOT NULL, url TEXT NOT NULL, folder TEXT NOT NULL, secret_enc TEXT NOT NULL, totp_enc TEXT NOT NULL, notes_enc TEXT NOT NULL, favorite INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_personal_items_owner ON personal_items(owner); CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT NOT NULL, action TEXT NOT NULL, path TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', entry_hash TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS audit_head (id INTEGER PRIMARY KEY CHECK (id = 1), last_id INTEGER NOT NULL, last_hash TEXT NOT NULL, entry_count INTEGER NOT NULL, mac TEXT NOT NULL);"
@@ -277,7 +278,7 @@ pub fn open_store(db_path: str) DialStore!io.IoErr {
     stmts := #alloc(sq.Cache)
     stmts.* = sq.cache(db)
     store.stmts = stmts
-    store.db_path = #clone(db_path)
+    store.db_path = mem.clone(db_path)
   }
   return #take(&store)
 }
@@ -364,7 +365,7 @@ pub fn open_store_read_only(db_path: str) DialStore!io.IoErr {
     stmts := #alloc(sq.Cache)
     stmts.* = sq.cache(db)
     store.stmts = stmts
-    store.db_path = #clone(db_path)
+    store.db_path = mem.clone(db_path)
   }
   return #take(&store)
 }
@@ -615,7 +616,7 @@ pub fn enable_auto_unseal_key(store: *DialStore, mode: str, wrap_key: *const [32
     _ = try sq.step(&prep.statement)
   }
   in store.mem {
-    store.auto_unseal_mode = #clone(mode)
+    store.auto_unseal_mode = mem.clone(mode)
   }
   record_audit(store, "system", "auto_unseal_enable", "sys/auto-unseal", "ok", mode) catch {}
 }
@@ -643,7 +644,7 @@ pub fn auto_unseal_with_key(store: *DialStore, mode: str, wrap_key: *const [32]u
   ok := try unseal_vault_with_key(store, &mk)
   if ok {
     in store.mem {
-      store.auto_unseal_mode = #clone(mode)
+      store.auto_unseal_mode = mem.clone(mode)
     }
     record_audit(store, "system", "auto_unseal", "sys/auto-unseal", "ok", mode) catch {}
   }
@@ -712,7 +713,7 @@ pub fn lookup_token(store: *DialStore, raw_token: str) TokenRecord!io.IoErr in r
     id: sq.text_str(stmt, 0),
     subject: sq.text_str(stmt, 1),
     policies: sq.text_str(stmt, 2),
-    token_hash: #clone(th),
+    token_hash: mem.clone(th),
     expires_at: exp,
     revoked: false,
     created_at: sq.integer(stmt, 5),
@@ -744,7 +745,7 @@ pub fn check_token_authorized_hash(store: *DialStore, token_hash_hex: str, cap: 
   tok := TokenRecord{
     id: sq.text_str(stmt, 0),
     subject: sq.text_str(stmt, 1),
-    policies: #clone(pols),
+    policies: mem.clone(pols),
     expires_at: exp,
     revoked: false,
     created_at: sq.integer(stmt, 5),
@@ -1484,7 +1485,7 @@ pub fn vault_upsert_item(store: *const DialStore, item: *const PersonalItemRecor
   if id.len == 0 {
     rraw: [8]u8
     random.fill(rraw[..]) catch { fail .InvalidInput }
-    id_buf := #alloc([]u8, 20)
+    id_buf := #alloc_many(u8, 20)
     _ = slice.copy(id_buf[0..4], "itm_")
     _ = hex_enc.encode_to(id_buf[4..20], rraw[..])
     id = #cast(str, id_buf)
@@ -1502,7 +1503,7 @@ pub fn vault_upsert_item(store: *const DialStore, item: *const PersonalItemRecor
           sq.done(oq)
           fail .PermissionDenied
         }
-        owner = #clone(existing)
+        owner = mem.clone(existing)
       }
     }
     sq.done(oq)

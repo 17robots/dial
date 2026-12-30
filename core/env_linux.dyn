@@ -3,6 +3,7 @@
 
 use "core/strings"
 use "std/fs"
+use "core/mem"
 
 pub fn read_process_environ() []str in region out {
   out_list: [..]str
@@ -17,7 +18,7 @@ pub fn read_process_environ() []str in region out {
           entry := #cast(str, raw[start..i])
           if strings.contains(entry, "=") {
             in out {
-              #push(&out_list, #clone(entry))
+              #push(&out_list, mem.clone(entry))
             }
           }
         }
@@ -28,7 +29,7 @@ pub fn read_process_environ() []str in region out {
       entry := #cast(str, raw[start..])
       if strings.contains(entry, "=") {
         in out {
-          #push(&out_list, #clone(entry))
+          #push(&out_list, mem.clone(entry))
         }
       }
     }

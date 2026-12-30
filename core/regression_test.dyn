@@ -110,7 +110,7 @@ fn test_sealed_store_refuses_every_operation() {
   region {
     store := fresh_store()
     defer close_store(&store)
-    _ = kv_put(&store, "prod", "x", "v", 0, "root") catch 0
+    _ = kv_put(&store, "prod", "x", "v", 0, "root") catch {}
     seal_vault(&store)
 
     refused := 0
@@ -613,7 +613,7 @@ fn test_aead_bindings_are_unambiguous_and_old_ciphertexts_open() {
     defer close_store(&store)
 
     // ns "a:b" + path "c" and ns "a" + path "b:c" had the same v1 binding "kv:a:b:c:v1".
-    _ = kv_put(&store, "a:b", "c", "first", 0, "root") catch 0
+    _ = kv_put(&store, "a:b", "c", "first", 0, "root") catch {}
     q := sq.prepare_str(store.db, "SELECT value_enc FROM kv_secrets WHERE namespace = 'a:b'") catch {
       testing.expect(false, "select")
       return
@@ -788,7 +788,7 @@ fn test_rolled_back_canary_is_refused() {
         testing.expect(false, "open")
         return
       }
-      _ = init_vault(&st, 1, 1, "") catch .{}
+      _ = init_vault(&st, 1, 1, "") catch {}
       mk = st.master_key
       old_canary = aead_seal_str(&mk, "seal_meta:canary", CanaryPlaintext) catch ""
       exec_sql(&st, strings.format("UPDATE seal_meta SET canary_enc = '{}';", old_canary))
@@ -805,7 +805,7 @@ fn test_rolled_back_canary_is_refused() {
       }
       ok := unseal_vault_with_key(&st, &mk) catch false
       testing.expect(ok && st.audit_pinned, "the legacy vault unseals and is upgraded")
-      _ = kv_put(&st, "prod", "db", "s3cret", 0, "root") catch 0
+      _ = kv_put(&st, "prod", "db", "s3cret", 0, "root") catch {}
       record_audit(&st, "root", "kv_write", "prod/db", "ok", "v1") catch {}
       close_store(&st)
     }
@@ -896,7 +896,7 @@ fn test_token_subjects_are_not_shared_by_default_and_empty_owns_nothing() {
   region {
     store := fresh_store()
     defer close_store(&store)
-    _ = create_token_raw(&store, "t-a", "svc", "read", "raw-a", 0) catch .{}
+    _ = create_token_raw(&store, "t-a", "svc", "read", "raw-a", 0) catch {}
     used := subject_in_use(&store, "svc") catch false
     free := subject_in_use(&store, "other") catch true
     testing.expect(used && !free, "an active token's subject is in use")
@@ -925,7 +925,7 @@ fn test_offline_verify_opens_read_only() {
         testing.expect(false, "open")
         return
       }
-      _ = init_vault(&st, 1, 1, "") catch .{}
+      _ = init_vault(&st, 1, 1, "") catch {}
       // An earlier release's file: no audit_head table, unkeyed rows, a v1 canary.
       old_canary := aead_seal_str(&st.master_key, "seal_meta:canary", CanaryPlaintext) catch ""
       exec_sql(&st, strings.format("UPDATE seal_meta SET canary_enc = '{}';", old_canary))
@@ -1124,7 +1124,7 @@ fn test_secret_input_equals_syntax_and_bind_ipv4_and_auth_check() {
 
     store := fresh_store()
     defer close_store(&store)
-    _ = create_token_raw(&store, "t-ro", "reader", "read:prod", "raw-ro-tok", 0) catch .{}
+    _ = create_token_raw(&store, "t-ro", "reader", "read:prod", "raw-ro-tok", 0) catch {}
     c401 := check_token_authorized(&store, "bogus", "read", "prod/x") catch .{}
     c403 := check_token_authorized(&store, "raw-ro-tok", "write", "prod/x") catch .{}
     c200 := check_token_authorized(&store, "raw-ro-tok", "read", "prod/x") catch .{}
@@ -1148,12 +1148,12 @@ fn test_secret_input_equals_syntax_and_bind_ipv4_and_auth_check() {
     testing.expect(kv_nf && tok_nf && cert_nf, "missing delete/revoke returns NotFound")
 
     // Transit empty plaintext + min_decryption_version enforcement.
-    _ = transit_create_key(&store, "k-min", TransitTypeAead) catch .{}
+    _ = transit_create_key(&store, "k-min", TransitTypeAead) catch {}
     e_empty := transit_encrypt(&store, "k-min", "") catch .{}
     d_empty := transit_decrypt(&store, "k-min", e_empty.ciphertext) catch "ERR"
     testing.expect(e_empty.ciphertext.len > 0 && d_empty == "", "transit encrypts and decrypts empty plaintext")
-    _ = transit_rotate_key(&store, "k-min") catch .{}
-    _ = transit_update_min_decryption_version(&store, "k-min", 2) catch .{}
+    _ = transit_rotate_key(&store, "k-min") catch {}
+    _ = transit_update_min_decryption_version(&store, "k-min", 2) catch {}
     blocked := false
     for _ in 0..1 {
       _ = transit_decrypt(&store, "k-min", e_empty.ciphertext) catch err {
